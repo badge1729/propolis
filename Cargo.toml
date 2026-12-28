@@ -1,0 +1,53 @@
+[package]
+name = "propolis"
+default-run = "propolis"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "A persistent mathematical research workspace with Lean verification"
+repository = "https://github.com/badge1729/propolis"
+readme = "README.md"
+keywords = ["lean", "mathematics", "proofs", "mcp"]
+categories = ["command-line-utilities", "science"]
+include = [
+    "src/**", "lean/Verify.lean", "lean-toolchain", "examples/**", "tests/**",
+    "README.md", "AGENTS.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "SECURITY.md",
+    "LICENSE", "Cargo.lock", "Propolis.vbs", "scripts/check.ps1",
+]
+
+[dependencies]
+anyhow = "1"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+clap = { version = "4.5", features = ["derive"] }
+fs2 = "0.4"
+hex = "0.4"
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+debug = 1
