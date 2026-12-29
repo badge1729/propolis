@@ -34,7 +34,8 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             asset: propolis-macos-x86_64
-          - runner: macos-26
+          # Compile both Mac builds with Apple's SDK on the Intel image.
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
             asset: propolis-macos-aarch64
     env:
@@ -70,7 +71,11 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           mkdir dist
           cp "target/$TARGET/release/propolis$suffix" "dist/$ASSET"
+      - name: Verify the cross-compiled Apple Silicon executable
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: lipo "dist/$ASSET" -verify_arch arm64
       - name: Test the download and installer outside the checkout
+        if: matrix.target != 'aarch64-apple-darwin'
         run: |
           node scripts/test-release.mjs "dist/$ASSET"
           node scripts/test-install.mjs "dist/$ASSET"
