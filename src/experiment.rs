@@ -84,6 +84,20 @@ impl Budget<'_> {
     }
 }
 
+fn executable_hash(mut file: impl Read, budget: &Budget) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        budget.check()?;
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(hex::encode(hash.finalize())),
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 // Bound producer memory as well as the bytes retained by the consumer.
 type Chunk = (bool, io::Result<Vec<u8>>);
 
@@ -235,10 +249,8 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
                 &version.stdout
             };
             meta["version"] = json!(text(banner).trim());
-        } else if let Ok(mut file) = std::fs::File::open(&tool) {
-            let mut hash = Sha256::new();
-            io::copy(&mut file, &mut hash)?;
-            meta["binaryHash"] = json!(hex::encode(hash.finalize()));
+        } else if let Ok(file) = std::fs::File::open(&tool) {
+            meta["binaryHash"] = json!(executable_hash(file, &budget)?);
         }
         // A seekable stdin avoids blocked writer threads when a program
         // ignores a large pinned input. No input or code in the command line.
@@ -336,6 +348,28 @@ mod tests {
         let result = run(&path, &request, &AtomicBool::new(false)).unwrap();
         assert_eq!(project.path().read_dir().unwrap().count(), 0);
         result
+    }
+
+    #[test]
+    fn executable_hash_checks_the_budget_on_interrupted_reads() {
+        struct Interrupt<'a>(&'a AtomicBool);
+        impl Read for Interrupt<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let budget = Budget {
+            cancel: &cancel,
+            deadline: Instant::now() + Duration::from_secs(1),
+            timeout_ms: 1000,
+        };
+        let bytes = vec![42; 16_385];
+        assert_eq!(executable_hash(&bytes[..], &budget).unwrap(), digest(bytes));
+        let error = executable_hash(Interrupt(&cancel), &budget).unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
     }
 
     #[test]

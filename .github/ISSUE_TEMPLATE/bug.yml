@@ -1,0 +1,28 @@
+name: Report a bug
+description: Show how to reproduce unexpected behavior in Propolis.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For vulnerabilities, follow the [security policy](https://github.com/badge1729/propolis/security/policy).
+        Use synthetic data. Omit private research, credentials, local paths, endpoint files and databases.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What went wrong?
+      description: Compare what you expected with what happened. Include the exact error if available.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Share the shortest sequence of commands, JSON requests or viewer actions that triggers the problem.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Propolis version and operating system
+      description: Include `propolis --version` or the commit, your OS and the client you used, if known.
+      placeholder: propolis 0.3.0, Windows 11 x64, Claude Code via MCP

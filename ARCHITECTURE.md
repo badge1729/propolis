@@ -4,22 +4,16 @@ One project owns a SQLite database, a service and its workers. Each conjecture h
 
 ## Request path
 
-```text
-   CLI / JSON Lines / MCP            Windows viewer
-             │                          │ read only
-             └──────── local service ───┘
-                            │
-  embedded Rust ──► Workspace::handle
-                            │
-                   validate and normalize
-                     ┌──────┴──────┐
-                   query          write
-                     │             │
-                  project state + store
-                            │
-                   SQLite + objects
-                            ↕
-                  Lean and program workers
+```mermaid
+flowchart TD
+    cli["CLI, JSON Lines, MCP"] --> service["Project service"]
+    viewer["Windows viewer"] -->|read only| service
+    service --> ws["Workspace"]
+    rust["Embedded Rust"] --> ws
+    ws --> store["Store"]
+    ws <-->|jobs and results| workers["Lean and program workers"]
+    store --> db[("SQLite and objects")]
+    viewer -.->|committed snapshots| db
 ```
 
 | Boundary | Responsibility |

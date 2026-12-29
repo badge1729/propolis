@@ -2,7 +2,7 @@ name: Checks
 
 on:
   push:
-    branches-ignore: ['release/v*.*.*']
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -58,3 +58,11 @@ jobs:
       - name: Check Propolis
         shell: pwsh
         run: ./scripts/check.ps1 -Full:$IsLinux
+      - name: Test the standalone executable and installer
+        shell: bash
+        run: |
+          cargo build --locked --release --bin propolis
+          exe=target/release/propolis
+          if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
+          node scripts/test-release.mjs "$exe"
+          node scripts/test-install.mjs "$exe"

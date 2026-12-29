@@ -35,6 +35,10 @@ try {
         cargo test --locked --release
     }
     Assert-PropolisCheckPassed 'Rust tests'
+    if ($Full) {
+        cargo run --locked --release --example handoff
+        Assert-PropolisCheckPassed 'Two-agent handoff'
+    }
 
     foreach ($module in Get-ChildItem -LiteralPath src/ui -Filter '*.js' -File) {
         node --check $module.FullName

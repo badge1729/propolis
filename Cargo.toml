@@ -11,10 +11,10 @@ readme = "README.md"
 keywords = ["lean", "mathematics", "proofs", "mcp"]
 categories = ["command-line-utilities", "science"]
 include = [
-    "src/**", "lean/Verify.lean", "lean-toolchain", "examples/**", "tests/**",
+    "src/**", "lean/Verify.lean", "lean-toolchain", "examples/**", "tests/**", "docs/**",
     "README.md", "AGENTS.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "SECURITY.md",
     "LICENSE", "Cargo.lock", "build.rs", "scripts/check.ps1",
-    "scripts/install.sh", "scripts/install.ps1", "skills/propolis/SKILL.md",
+    "scripts/install.sh", "scripts/install.ps1", "scripts/test-*.mjs", "skills/propolis/SKILL.md",
 ]
 
 [dependencies]

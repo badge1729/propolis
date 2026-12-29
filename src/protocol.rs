@@ -72,7 +72,7 @@ fn operation(name: &Value) -> Result<Op> {
     let raw = name.as_str().context("Expected an operation name")?;
     ensure!(
         raw != "import",
-        "For format-1 migration use Propolis 0.2.0. See README.md."
+        "For format-1 migration use Propolis 0.2.0. See docs/operations.md#older-notebooks."
     );
     Op::deserialize(name)
         .map_err(|_| anyhow::anyhow!("Unknown operation {raw:.64}. Send {{\"op\":\"schema\"}}."))
@@ -535,12 +535,23 @@ mod tests {
 
     #[test]
     fn agent_guide_requests_use_the_public_schema() -> Result<()> {
-        for block in include_str!("../AGENTS.md").split("```jsonl").skip(1) {
-            let (examples, _) = block.split_once("```").context("Unclosed JSONL block")?;
-            for line in examples.trim().lines() {
-                let mut example = serde_json::from_str(line)?;
-                normalize(&mut example).with_context(|| format!("Invalid example {line}"))?;
+        for (path, guide) in [
+            ("AGENTS.md", include_str!("../AGENTS.md")),
+            ("SKILL.md", include_str!("../skills/propolis/SKILL.md")),
+        ] {
+            let mut count = 0;
+            for block in guide.split("```jsonl").skip(1) {
+                let (examples, _) = block
+                    .split_once("```")
+                    .with_context(|| format!("Unclosed JSONL block in {path}"))?;
+                for line in examples.trim().lines() {
+                    let context = || format!("Invalid example in {path}: {line}");
+                    let mut example = serde_json::from_str(line).with_context(context)?;
+                    normalize(&mut example).with_context(context)?;
+                    count += 1;
+                }
             }
+            assert!(count > 0, "Missing JSONL examples in {path}");
         }
         Ok(())
     }

@@ -29,7 +29,8 @@ fn visible(entry: &DirEntry) -> bool {
         const HIDDEN: u32 = 0x2;
         const REPARSE_POINT: u32 = 0x400;
         if !entry
-            .metadata()
+            .path()
+            .symlink_metadata()
             .is_ok_and(|meta| meta.file_attributes() & (HIDDEN | REPARSE_POINT) == 0)
         {
             return false;

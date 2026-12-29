@@ -1,42 +1,44 @@
-# Windows desktop host
+# Windows desktop
 
-Run `propolis ui --project DIR` on Windows x64. The desktop is optional. Agents can work without opening a window or installing WebView2.
+Follow an investigation while agents work. The read-only viewer ships in `propolis.exe` for Windows x64. Only the viewer needs the Microsoft Edge WebView2 Runtime.
 
-The Windows executable includes the WinForms host, renderer, icon, WebView2 libraries and licenses. The [Rust launcher](windows.rs) extracts them on first desktop use under `%LOCALAPPDATA%\Propolis Workspace\Desktop\<build hash>`. Later launches check the files against the embedded copies. If an asset is damaged, the launcher unpacks a fresh copy alongside it so other windows can keep running.
+Double-click `propolis.exe` and press **Ctrl+O** to choose a workspace, or open a project directly. Replace `DIR` with the directory the agent used.
 
-Building from source uses the [Cargo build script](../../build.rs) and the Windows .NET Framework 4.x C# compiler to compile [the host](Propolis.cs). The downloaded executable needs no compiler or Node installation.
+```powershell
+propolis ui --project DIR
+```
 
-The window embeds the installed Microsoft Edge WebView2 runtime. It maps the bundled interface to a reserved virtual hostname inside the process. There is no HTTP listener. Only messages from the local top-level page are forwarded. Closing the input pipe closes the window. WebView2 stores the profile under `%LOCALAPPDATA%\Propolis Workspace\WebView2`.
+Use `propolis ui --library DIR` to discover projects up to two levels below a trusted directory. **Watching workspace** means the viewer reads committed updates directly from disk. Earlier Lean checks remain historical in this mode. In-memory sessions have no database to watch.
 
-The [Rust monitor](bridge.rs) sends the workspace catalog on discovery and read-only snapshots of the selected investigation as it changes. The renderer can select an investigation, pause, resume or refresh its catalog. It cannot submit edits or jobs. The monitor resolves opaque selection IDs against a local catalog, ignores late snapshots from previous selections and preserves the selected investigation across updates.
+## Navigate an investigation
 
-Use `propolis ui --library DIR` to discover databases in a trusted directory, its immediate projects and one level of project groups. The viewer prefers the local project, then a single live investigation, then the most recently updated research workspace if no service is available. **Ctrl+O** refreshes the list. “Watching workspace” means the viewer follows committed updates directly without starting a service. Prior Lean checks remain historical until a live service can confirm them. In-memory sessions have no shared database to watch.
+Start at **Objective**. Choose **Work areas** to see each approach and its handoff, or **Agents** to group records by the author of the current revision. Filter by area, type or agent. The switch beside **Document** and **Map** pauses updates in this window while agents keep working.
 
-To check a live render, run `propolis ui --project DIR --capture preview.png`. A hidden window saves a PNG once the renderer reports that its first scene has painted and exits. To run the renderer unit tests with Node 22.7 or newer, use `node --test 'src/desktop/*.test.mjs'` in the checkout.
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+O | Refresh the workspace list and switch investigations |
+| Ctrl+K or / | Search all records, including source and output |
+| Alt+Left / Alt+Right | Go back or forward, restoring reading positions |
+| Ctrl+B / Ctrl+J | Toggle the sidebar or Details pane |
+| Esc | Go back in a menu or close it |
 
-The compiler embeds `Propolis.ico` as the Windows application icon. It contains the transparent [Propolis mark](../ui/mark.svg) at 11 sizes from 16 to 256 pixels. The icon is part of the host cache key. The window uses the executable icon at startup with the Windows application ID `Propolis.Workspace.Desktop`.
+Drag a divider to resize a pane or focus it and use the left and right arrow keys. Double-click or press **Enter** to reset its width.
 
-## Desktop controls
+## Trace a result on the map
 
-The toolbar, selection, menus, settings and map controls share one dark [Moerat Liquid Glass](https://moerat.dev/liquid-glass/switch) scene. Document / Map, Work areas / Agents and Workspace / Connections use the same segmented control and amber lens. The switch beside Document / Map follows workspace updates when on and pauses the display when off. The agent keeps working in either state.
+1. Open **Map → Workspace** to see every record matching the filters, including unlinked work. Hover or focus a card to highlight its links. Arrows point to references. Coral dashes mark stale references.
+2. Select a card and choose **Connections** to see all direct neighbors, even those outside the filter. Select a neighbor to follow the next link.
+3. Choose **Read document** to inspect the evidence. For a checked proof, read its status and look under **Lean verification** for the theorem, replay mode and axioms.
 
-File and navigation selections use a Moerat spring to reveal amber glass in place behind the selected label. Grouped tools share a moving highlight. Popup items fade individually. Buttons use the library's press response and glass panes spring from their trigger. The desktop respects the system's reduced motion preference.
+Drag or scroll to pan. Hold **Ctrl** while scrolling to zoom at the pointer. With the map focused, use the arrow keys to pan, **+** and **−** to zoom, and **0** to fit the map.
 
-Drag either divider to resize its sidebar. Double-click to reset it. Keyboard users can focus a divider, adjust with the arrow keys and press Enter to reset it. Widths are saved locally.
+## Development
 
-Use Alt+Left and Alt+Right to revisit documents and restore reading positions. Ctrl+K searches the whole workspace, including source and output. Ctrl+O switches investigations.
+The [build script](../../build.rs) compiles the [WinForms host](Propolis.cs) with the .NET Framework 4.x C# compiler. The [launcher](windows.rs) extracts the host and renderer under `%LOCALAPPDATA%\Propolis Workspace\Desktop`. WebView2 serves bundled files locally without an HTTP listener. The [Rust monitor](bridge.rs) sends the workspace list and read-only snapshots to the window.
 
-The sidebar, Objective page and Workspace map share the same grouping. **Work areas** groups named lines of inquiry, with handoffs and approaches first. Records without an area fall into sections by role. **Agents** groups records by the author of each current revision. Use the filter to narrow by area, type or contributor. The details pane lists contributors, connections, running work and records needing attention.
-
-## Reading the map
-
-**Workspace** shows every matching record, including disconnected work. Arrows point to references. A statement points to the attempts on it. Coral dashes flag stale references. Hover or focus a card to trace direct connections. Selecting it updates Details and keeps the map open.
-
-**Connections** shows all direct neighbors of the selection, including those outside the current filter. A card can have several relationships or be part of a cycle. Select a neighbor to move along a path. **Read document** opens the selected record. The verification record in the document gives the exact proof result. A link alone says nothing about validity.
-
-Drag, scroll or use arrow keys to pan. Ctrl+wheel zooms around the pointer. With the map focused, use + and − to zoom or 0 to fit the entire view. Back and Forward revisit selections and map modes.
-
-The [control source](../../tools/desktop/controls.jsx) and [motion helpers](../../tools/desktop/motion.js) live in `tools/desktop`. Run `npm ci --ignore-scripts` and `npm run build` in that directory after editing the controls. Keep the generated [bundle](../ui/controls.js) and [licenses](../ui/third-party.txt) together. The [renderer](../ui/app.js), [map](../ui/map.js), [viewport](../ui/viewport.js) and [styles](../ui/style.css) are maintained directly in `src/ui`. Rebuild the Rust binaries after changing any embedded files.
+- Edit the [renderer](../ui/app.js), [map](../ui/map.js), [viewport](../ui/viewport.js) and [styles](../ui/style.css) directly. For [controls](../../tools/desktop/controls.jsx), run `npm ci --ignore-scripts` and `npm run build` in `tools/desktop`. Keep the [generated bundle](../ui/controls.js) and [notices](../ui/third-party.txt) together.
+- Run `node --test 'src/desktop/*.test.mjs'` from the repository root with Node 22.7 or later. Rebuild the Rust executable after changing embedded files.
+- Run `propolis ui --project DIR --capture preview.png` with the rebuilt executable to save the first rendered scene and exit.
 
 ## Redistributables
 

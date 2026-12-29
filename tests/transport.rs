@@ -130,11 +130,11 @@ fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
 }
 
 #[test]
-fn readme_walkthrough_gives_a_new_agent_a_handoff() {
+fn getting_started_walkthrough_gives_a_new_agent_a_handoff() {
     let p = Project::new();
-    let walkthrough = include_str!("../README.md")
+    let walkthrough = include_str!("../docs/getting-started.md")
         .split_once("```jsonl")
-        .expect("README quickstart")
+        .expect("Getting started walkthrough")
         .1
         .split_once("```")
         .unwrap()

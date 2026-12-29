@@ -1,35 +1,43 @@
-# Developing Propolis
+# Contributing to Propolis
 
-Use stable Rust 1.95 or newer with rustfmt, Clippy and a C compiler for bundled SQLite. CI uses Rust 1.95.0. The tests also exercise Python 3, Node.js 24, rustc and the platform shell. On Windows x64 use MSVC and the .NET Framework 4.x compiler. The Windows build embeds a precompiled desktop host. Tests verify cache recovery without opening a window. Install Elan and the version in [lean-toolchain](lean-toolchain) for live verification.
+For a bug report, share the smallest example you can reproduce in a disposable project. Keep private research, credentials, endpoint files and databases out of issues and pull requests. Report vulnerabilities through [Security](SECURITY.md).
 
-## Build locally
+## Build from source
+
+Use Rust 1.95 or newer and a C compiler for bundled SQLite. Windows x64 builds also use MSVC and the .NET Framework 4.x C# compiler to embed the viewer.
+
+Run all commands from the repository root.
 
 ```sh
 cargo build --locked --release --bin propolis
 ```
 
-Use `target/release/propolis` (`propolis.exe` on Windows). For a local release rehearsal, pass its path to `node scripts/test-release.mjs` and `node scripts/test-install.mjs`. Both tests use temporary directories. The second replaces HTTP requests with fixtures.
+The executable is `target/release/propolis` (`propolis.exe` on Windows). The build uses checked-in desktop assets.
 
-## Check a change
+## Test a change
 
-Run from the repository root in PowerShell. [CI](.github/workflows/ci.yml) runs the default suite on Windows and the full suite on Linux.
+For the default suite, install rustfmt, Clippy, Python 3 and Node.js 24. Run the following in PowerShell or use the [individual commands](scripts/check.ps1) in your shell.
 
 ```powershell
 ./scripts/check.ps1
 ```
 
-The script checks formatting, denies Clippy and rustdoc warnings, runs release tests with Cargo.lock, checks the syntax of every desktop module and tests the renderer. The full run includes live Lean tests, one at a time. The handoff example also exercises a restart between two agents.
+The script checks formatting, Clippy, rustdoc, release-mode Rust tests, JavaScript syntax and renderer tests. [CI](.github/workflows/ci.yml) also tests the standalone executable and installer on Linux and Windows. Linux adds three live Lean tests, the handoff example and a desktop asset comparison.
+
+Use disposable projects for tests. Lean and experiments run with your local privileges, even in memory mode.
+
+### Live Lean checks
+
+For changes to Lean, jobs, inputs or proof status, use Elan to install the [pinned toolchain](lean-toolchain). The full suite includes the [handoff example](examples/handoff.rs), which resumes an investigation after a restart, certifies a proof and exports it.
 
 ```powershell
+elan toolchain install (Get-Content lean-toolchain)
 ./scripts/check.ps1 -Full
-cargo run --locked --release --example handoff
 ```
 
-From another shell, run the [same commands](scripts/check.ps1) directly. Use temporary projects for fixtures. Programs and Lean run with local privileges, including in memory mode. Never run destructive test cases against a research project.
+### Desktop controls
 
-## Regenerate the desktop controls
-
-The Rust build embeds the checked-in assets. If you change the [controls or their dependencies](tools/desktop/), rebuild them from the repository root and include the bundle and license changes in the same pull request.
+If you change the [controls or their dependencies](tools/desktop/), rebuild and include the updated bundle and license notices. See the [desktop guide](src/desktop/README.md) for viewer and WebView2 checks.
 
 ```sh
 npm --prefix tools/desktop ci --ignore-scripts
@@ -37,14 +45,20 @@ npm --prefix tools/desktop run build
 git diff -- src/ui/controls.js src/ui/third-party.txt
 ```
 
-CI checks that a clean install reproduces the bundle and notices. See the [desktop guide](src/desktop/README.md) for the Windows host and WebView2 update procedure.
+### Installers and releases
 
-## Review a change
+Run these checks against the local build, adding `.exe` on Windows. They use temporary directories and simulate installer downloads.
 
-- Start with the smallest change that solves the actual problem. Keep JSON shortcuts at the [protocol boundary](src/protocol.rs), domain decisions in the [model](src/model.rs), orchestration in the [workspace](src/workspace.rs) and persistence in the [store](src/store.rs). Prefer one path for the CLI, MCP and library. This follows [Google’s guidance on design, complexity and testing](https://google.github.io/eng-practices/review/reviewer/looking-for.html).
-- Keep the [agent guide](AGENTS.md), schemas and public examples consistent. Use meaningful errors, document failure modes, and run examples as tests where practical. See the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/checklist.html).
-- Put private invariants next to their implementation and exercise public workflows in [tests](tests/). For a regression, reproduce the failure and verify the fix. For storage changes, test migration, rollback and reopening. See [Rust test organization](https://doc.rust-lang.org/book/ch11-03-test-organization.html).
-- Preserve the distinction between saved evidence, stale work and current verification. Run the full suite for changes affecting Lean, jobs, inputs or proof status. For desktop changes, check selection, refresh and rendering on Windows.
-- Follow the [Rust Style Guide](https://doc.rust-lang.org/style-guide/) with rustfmt. Explain why each unsafe operation is valid at the call site. Keep [Clippy’s CI checks](https://doc.rust-lang.org/clippy/continuous_integration/index.html) enabled.
-- Review dependency features and lockfile changes. Check [RustSec advisories](https://rustsec.org/) when updating dependencies. Keep workflow permissions minimal and pin actions by full commit as described in [GitHub’s security guidance](https://docs.github.com/en/actions/reference/security/secure-use).
-- Share a minimal example with synthetic data. Keep private research, service endpoints and local database files out of issues, logs and commits. See [Security](SECURITY.md) for private reporting.
+```sh
+node scripts/test-release.mjs target/release/propolis
+node scripts/test-install.mjs target/release/propolis
+```
+
+A manual run of the [release workflow](.github/workflows/release.yml) checks the builds without publishing. To publish, the workflow requires a push to a `release/vX.Y.Z` branch. The commit must be on `main` and the version must match `Cargo.toml`.
+
+## Open a pull request
+
+Explain the problem, the behavior that changed and how you verified it. See [Architecture](ARCHITECTURE.md) for where each part belongs.
+
+- For a bug fix, add a test that reproduces the failure. Cover migration, rollback and reopening when changing storage.
+- For a public interface change, update the affected schemas, [agent guide](AGENTS.md) and examples.

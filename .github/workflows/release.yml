@@ -119,14 +119,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp scripts/install.sh scripts/install.ps1 dist/
+          cp scripts/install.sh scripts/install.ps1 LICENSE dist/
           cd dist
           assets=(propolis-windows-x86_64.exe propolis-linux-{x86_64,aarch64}
-                  propolis-macos-{x86_64,aarch64} install.sh install.ps1)
+                  propolis-macos-{x86_64,aarch64} install.sh install.ps1 LICENSE)
           sha256sum "${assets[@]}" > SHA256SUMS
           test "$(grep -Ec '^[a-f0-9]{64}  [^ ]+$' SHA256SUMS)" -eq "${#assets[@]}"
           sha256sum --check SHA256SUMS
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Propolis $RELEASE_TAG" \
-            --notes "[Agent quickstart]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/README.md) · Each platform has a standalone binary. Use the installers for a reusable per-user setup." \
+            --notes "[Installation and quickstart]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/getting-started.md) · [Agent guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/AGENTS.md)" \
             "${assets[@]}" SHA256SUMS
