@@ -34,7 +34,7 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             asset: propolis-macos-x86_64
-          - runner: macos-15
+          - runner: macos-26
             target: aarch64-apple-darwin
             asset: propolis-macos-aarch64
     env:
