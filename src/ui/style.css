@@ -26,7 +26,6 @@ p{overflow-wrap:anywhere;white-space:pre-wrap}
 h1{font:400 clamp(28px,2.3vw,37px)/1.2 var(--book);letter-spacing:-.033em;overflow-wrap:anywhere;min-width:0;text-wrap:balance}
 h2{font-weight:600;font-size:16px;letter-spacing:-.3px}
 h3{font-size:14px;line-height:1.45;font-weight:600;letter-spacing:-.15px;margin:24px 0 10px}
-h3 span{font-size:13px;color:var(--sub);font-weight:400;padding-left:5px}
 #app{display:grid;grid-template-columns:var(--left-col,var(--left)) minmax(0,1fr) var(--right-col,var(--right));grid-template-rows:56px minmax(0,1fr);height:100vh;
   --left:228px;--right:316px;--tool:32px;--slide:cubic-bezier(.2,.82,.22,1)}
 #app.hide-left{--left-col:0px}
@@ -59,7 +58,7 @@ body:has(#notice:not(:empty),#plane) #feedback{bottom:72px}
 #inspector{grid-area:1/3/3/4;border-left:1px solid var(--line);display:flex;flex-direction:column}
 header{container-type:inline-size;grid-area:1/2/2/3;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 15px 0 17px;position:relative;z-index:2;gap:9px}
 main{min-width:0;container-type:inline-size;position:relative;grid-area:2/2/3/3;display:flex;flex-direction:column;overflow:hidden;min-height:0}
-#navigation,.controls,.bar,.titleline,.meta,.editorbar,.tree-heading,.brand,.inspector-heading,.author,.options{display:flex;align-items:center}
+#navigation,.controls,.bar,.titleline,.meta,.editorbar,.tree-heading,.brand,.inspector-heading,.options{display:flex;align-items:center}
 #navigation{flex:1;min-width:0;gap:10px}
 #navigation>button:not(.project),.iconbtn{
   width:var(--tool);height:var(--tool);flex:none;border-radius:50%;color:#d1d1d6;display:inline-flex;justify-content:center;align-items:center
@@ -148,7 +147,6 @@ kbd{font-size:11px}
 .entry .signal{max-width:48%}
 .folder span:not(.avatar){overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .folder .avatar,.leaf .avatar,.node .avatar{width:17px;height:17px;font-size:10px}
-.agent-list{position:relative;isolation:isolate}
 .contributor.selected,.contributor.selected:hover{background:transparent;color:var(--glass-label)}
 .navitem.selected,.leaf.selected{background:transparent;color:var(--glass-label)}
 .leaf.selected .forall,.leaf.selected svg,.navitem.selected svg{color:var(--glass-icon)}
@@ -177,9 +175,6 @@ article>.flag{margin-top:13px}
 .focus h3{margin:0 0 4px;color:#e4c48a}
 .math,.proposition{font:19px/1.55 'Cambria Math',Cambria,Georgia,serif;overflow-wrap:anywhere}
 .math{font-size:clamp(21px,1.65vw,26px);line-height:1.45;color:#f7f3ec;white-space:pre-wrap}
-.math i{font-family:var(--book);font-style:italic}
-.term{display:inline-block;max-width:100%}
-.roman{font-size:.91em}
 .editor{margin-top:20px}
 .editor:has(.editorbar){background:#18181a;border:1px solid #ffffff12;border-radius:13px}
 /* Reserve the toolbar plus its padding and border even before the portal mounts. */
@@ -251,7 +246,6 @@ code{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;paddin
 .empty{display:flex;align-items:flex-start;justify-content:center;flex-direction:column;gap:8px;color:var(--sub);font-size:13px;padding:26px 4px}
 .empty strong{color:var(--ink);font-size:15px;font-weight:500}
 .empty>.icon{color:#e4b66d;margin-bottom:4px}
-#plane>.empty{margin:10% auto;max-width:300px;padding:24px;cursor:default}
 .empty h1{color:var(--ink);margin-bottom:12px}
 
 /* Keep controls outside the pan surface so they never obscure records. */
@@ -328,9 +322,7 @@ code{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;paddin
 #detail h2{margin-right:auto;font-size:15px;line-height:1.3;min-width:0;overflow-wrap:anywhere}
 #detail p{margin:12px 0;font-size:13.5px;line-height:1.6}
 #detail p.quiet{color:var(--sub);font-size:12.5px}
-#detail .math{margin:12px 0;font-size:20px}
 #detail h3{margin:20px 0 6px;font-size:13px;color:#cecdd0}
-#detail pre{font-size:12.5px}
 #detail .iconbtn{flex:none}
 .link,.searchbox{display:flex;align-items:center;gap:8px;font-size:13.5px}
 .link{padding:9px 8px;width:100%;border-radius:13px;justify-content:space-between}
@@ -352,7 +344,6 @@ code{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;paddin
 .done{float:right;min-width:76px}
 .pane-content:after{content:'';display:block;clear:both}
 .proposition{margin:22px 0}
-.proposition~.quiet{margin-top:26px}
 #sheet[data-view=search] .pane-content{display:flex;flex-direction:column;overflow:hidden;padding-bottom:4px}
 #count{font-size:12px;color:#d8c69d;margin:2px 8px 6px;font-variant-numeric:tabular-nums}
 #matches{overflow:auto;overscroll-behavior:contain;min-height:0;scroll-padding:5px;margin-right:-6px;padding-right:3px}

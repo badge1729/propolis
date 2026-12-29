@@ -63,10 +63,10 @@ fn focused_reads_follow_current_inputs_without_loading_other_objects() -> Result
         db.append(&r, "created")?;
     }
     db.db.execute("DELETE FROM attachments", [])?;
-    assert_eq!(db.heads(None, true)?.len(), 1);
-    assert_eq!(db.heads(Some("root"), true)?.len(), 1);
-    assert!(db.heads(Some("missing"), false)?.is_empty());
-    assert!(db.heads(Some("root"), false).is_err());
+    assert_eq!(db.catalog()?.len(), 1);
+    assert_eq!(db.head_revision("root", "root")?, 1);
+    assert!(db.heads("missing")?.is_empty());
+    assert!(db.heads("root").is_err());
     let ids = |id| -> Result<_> {
         Ok(db
             .focused("root", id)?
@@ -84,6 +84,16 @@ fn focused_reads_follow_current_inputs_without_loading_other_objects() -> Result
     );
     assert_eq!(ids("counter")?, ["root", "counter"]);
     assert!(ids("unknown")?.is_empty());
+    // A create needs only the linked heads and their inputs. Duplicates
+    // must not surface twice and a link to the root must not fetch proofs.
+    assert!(db.inputs("root", &[])?.is_empty());
+    let links = db.inputs("root", &["root", "helper", "helper", "missing"])?;
+    assert_eq!(
+        links.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["root", "base", "helper"]
+    );
+    assert!(db.inputs("other", &["root", "base"])?.is_empty());
+    assert!(db.inputs("root", &["independent"]).is_err());
     counter.revision = 2;
     counter.version = 2;
     counter.links[0].id = "premise".into();
@@ -95,6 +105,27 @@ fn focused_reads_follow_current_inputs_without_loading_other_objects() -> Result
     let graph = Graph::new(db.focused("root", "root")?);
     assert!(graph.stale.contains("proof"));
     assert!(!graph.stale.contains("root"));
+    Ok(())
+}
+
+#[test]
+fn numbering_is_local_numeric_and_independent_of_record_contents() -> Result<()> {
+    let db = Store::open(Path::new("."), true)?;
+    assert_eq!(db.next_id("root")?, "@1");
+    for id in ["@9", "@12", "@018", "@0003", "@+44", "@22a", "abc"] {
+        let mut note = record("note", id, &[]);
+        note.content = "x".repeat(9000);
+        db.append(&note, "created")?;
+    }
+    db.db.execute("DELETE FROM attachments", [])?;
+    assert_eq!(db.next_id("root")?, "@19");
+    assert_eq!(db.head_revision("root", "@018")?, 1);
+    assert!(db.head_revision("other", "@018").is_err());
+    assert_eq!(db.next_id("other")?, "@1");
+    db.append(&record("note", "@18446744073709551614", &[]), "created")?;
+    assert_eq!(db.next_id("root")?, "@18446744073709551615");
+    db.append(&record("note", "@18446744073709551615", &[]), "created")?;
+    assert!(db.next_id("root").is_err());
     Ok(())
 }
 
@@ -118,8 +149,8 @@ fn certificate_uses_latest_success_for_this_epoch_environment_and_version() -> R
     ] {
         let mut j = job(id, &r);
         j[key] = json!(value);
-        db.submit(&j, &json!({"body":id}))?;
-        db.update_job(&mut j, "finished", Some(&json!({"status":outcome})))?;
+        db.submit(&mut j, &json!({"body":id}))?;
+        db.finish_job(&mut j, &json!({"status":outcome}))?;
     }
     r.revision = 2;
     let latest = db.latest(&r)?.unwrap();
@@ -143,18 +174,18 @@ fn objective_seal_commits_and_rolls_back_with_the_successful_result() -> Result<
     db.append(&goal, "created")?;
     let mut j = job("validation", &goal);
     j["objectiveVersion"] = json!(1);
-    db.submit(&j, &json!({}))?;
-    let tx = db.db.unchecked_transaction()?;
-    db.update_in_transaction(&mut j, "finished", Some(&json!({"status":"valid"})))?;
+    db.submit(&mut j, &json!({}))?;
+    let tx = db.transaction()?;
+    db.finish_job(&mut j.clone(), &json!({"status":"valid"}))?;
     assert!(db.sealed(&goal)?);
     tx.rollback()?;
     assert!(!db.sealed(&goal)?);
-    db.update_job(&mut j, "failed", Some(&json!({"status":"failed"})))?;
+    db.finish_job(&mut j, &json!({"status":"failed"}))?;
     assert!(!db.sealed(&goal)?);
     let mut proof = job("proof", &record("proof", "@1", &[("proves", "root")]));
     proof["objectiveVersion"] = json!(1);
-    db.submit(&proof, &json!({}))?;
-    db.update_job(&mut proof, "finished", Some(&json!({"status":"checked"})))?;
+    db.submit(&mut proof, &json!({}))?;
+    db.finish_job(&mut proof, &json!({"status":"checked"}))?;
     assert!(db.sealed(&goal)?);
     goal.version = 2;
     assert!(!db.sealed(&goal)?);
@@ -180,8 +211,8 @@ fn schema_one_backfill_is_atomic_and_uses_the_checked_proof_revision() -> Result
         proof.content = "x".repeat(9000);
         db.append(&proof, "created")?;
         let mut j = job(&goal.id, &proof);
-        db.submit(&j, &json!({}))?;
-        db.update_job(&mut j, "finished", Some(&json!({"status":"checked"})))?;
+        db.submit(&mut j, &json!({}))?;
+        db.finish_job(&mut j, &json!({"status":"checked"}))?;
         proof.links[0].id = last.into();
         proof.version = 2;
         proof.revision = 2;
@@ -192,8 +223,8 @@ fn schema_one_backfill_is_atomic_and_uses_the_checked_proof_revision() -> Result
     conditional.root.clone_from(&other.root);
     db.append(&conditional, "created")?;
     let mut check = job("conditional", &conditional);
-    db.submit(&check, &json!({}))?;
-    db.update_job(&mut check, "finished", Some(&json!({"status":"checked"})))?;
+    db.submit(&mut check, &json!({}))?;
+    db.finish_job(&mut check, &json!({"status":"checked"}))?;
     db.db.execute_batch(
         "DROP TABLE sealed; DROP TABLE head_inputs; DROP INDEX certificates; PRAGMA user_version=1;",
     )?;
@@ -263,7 +294,7 @@ fn rejects_misdirected_records_and_damaged_objects_before_reuse() -> Result<()> 
     )?;
     assert!(db.record("root", "@2", 1).is_err());
     assert!(db.focused("root", "@2").is_err());
-    assert!(db.heads(None, false).is_err());
+    assert!(db.heads("root").is_err());
     let value = serde_json::to_value(&first)?;
     let key = db.packed(&value)?;
     let path = db
@@ -283,10 +314,10 @@ fn recovery_preserves_all_job_states_on_failure_and_never_loads_requests() -> Re
     let db = Store::open(temp.path(), false)?;
     let r = record("proof", "@1", &[("proves", "root")]);
     let mut first = job("a", &r);
-    let second = job("b", &r);
-    db.submit(&first, &json!({}))?;
-    db.update_job(&mut first, "running", None)?;
-    db.submit(&second, &json!({}))?;
+    let mut second = job("b", &r);
+    db.submit(&mut first, &json!({}))?;
+    db.mark_running(&mut first)?;
+    db.submit(&mut second, &json!({}))?;
     db.db.execute("UPDATE jobs SET request='#missing'", [])?;
     db.db
         .execute("UPDATE jobs SET metadata='{}' WHERE id='b'", [])?;
@@ -335,7 +366,7 @@ fn archived_job_rejects_changed_input_and_misdirected_metadata() -> Result<()> {
     let mut j = job("a", &r);
     let req = json!({"draft":"trivial"});
     j["inputHash"] = json!(digest(serde_json::to_vec(&req)?));
-    db.submit(&j, &req)?;
+    db.submit(&mut j, &req)?;
     assert_eq!(db.job("a", true)?["request"], req);
     db.db
         .execute("UPDATE jobs SET request='{}' WHERE id='a'", [])?;
@@ -355,8 +386,8 @@ fn indexed_job_state_and_metadata_must_agree_for_every_reader() -> Result<()> {
     let db = Store::open(Path::new("."), true)?;
     let proof = record("proof", "@1", &[("proves", "root")]);
     let mut saved = job("a", &proof);
-    db.submit(&saved, &json!({}))?;
-    db.update_job(&mut saved, "finished", Some(&json!({"status":"checked"})))?;
+    db.submit(&mut saved, &json!({}))?;
+    db.finish_job(&mut saved, &json!({"status":"checked"}))?;
     for (field, replacement) in [
         ("root", json!("other")),
         ("subject", json!("@2")),
@@ -370,7 +401,7 @@ fn indexed_job_state_and_metadata_must_agree_for_every_reader() -> Result<()> {
             .execute("UPDATE jobs SET metadata=?1", [mismatched.to_string()])?;
         assert!(db.job("a", false).is_err(), "{field}");
         assert!(db.latest(&proof).is_err(), "{field}");
-        assert!(db.job_metadata("root=?1", ["root"]).is_err(), "{field}");
+        assert!(db.jobs_for("root", None, 10, 0).is_err(), "{field}");
         assert!(db.certificate(&proof, "epoch", "env").is_err(), "{field}");
     }
     Ok(())
@@ -385,9 +416,9 @@ fn a_valid_result_from_another_job_cannot_be_reused_as_a_proof() -> Result<()> {
         db.append(&proof, "created")?;
         for id in ["a", "b"] {
             let mut j = job(id, &proof);
-            db.submit(&j, &json!({}))?;
+            db.submit(&mut j, &json!({}))?;
             let result = json!({"status":"checked", "source":id.repeat(size)});
-            db.update_job(&mut j, "finished", Some(&result))?;
+            db.finish_job(&mut j, &result)?;
             let reply = db.job(id, false)?;
             assert_eq!(reply["result"], result);
             assert!(reply.get("resultHash").is_none());
@@ -398,6 +429,7 @@ fn a_valid_result_from_another_job_cannot_be_reused_as_a_proof() -> Result<()> {
             [],
         )?;
         assert!(db.job("b", false).is_err());
+        assert!(db.latest_result(&proof).is_err());
         assert!(db.certificate(&proof, "epoch", "env").is_err());
         let graph = Graph::new(db.focused("root", "@1")?);
         assert!(graph.stale.is_empty());
@@ -415,6 +447,36 @@ fn a_valid_result_from_another_job_cannot_be_reused_as_a_proof() -> Result<()> {
         )?;
         assert!(db.job("a", false).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn a_retired_job_cannot_be_revived_by_a_late_worker() -> Result<()> {
+    let db = Store::open(Path::new("."), true)?;
+    let mut j = job("late", &record("proof", "@1", &[("proves", "root")]));
+    j["objectiveVersion"] = json!(1);
+    let req = json!({"source": "x".repeat(9000)});
+    db.submit(&mut j, &req)?;
+    assert_eq!(j["inputHash"], digest(serde_json::to_vec(&req)?));
+    let (mut worker, request) = db.pick("lean")?.unwrap();
+    assert_eq!(request, req);
+    assert!(db.busy()?);
+    assert!(
+        db.finish_job(&mut j, &json!({"status":"cancelled"}))
+            .is_err()
+    );
+    db.mark_running(&mut worker)?;
+    let mut late = worker.clone();
+    db.finish_job(&mut worker, &json!({"status":"superseded"}))?;
+    assert!(!db.busy()?);
+    assert!(
+        db.finish_job(&mut late, &json!({"status":"checked"}))
+            .is_err()
+    );
+    assert!(db.mark_running(&mut worker).is_err());
+    assert_eq!(db.job("late", false)?["status"], "superseded");
+    assert!(!db.sealed(&record("problem", "root", &[]))?);
+    assert_eq!(db.events("root", None, 10)?.len(), 4);
     Ok(())
 }
 

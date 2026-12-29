@@ -5,6 +5,30 @@ use serde_json::json;
 use tempfile::tempdir;
 
 #[test]
+fn unrelated_large_records_do_not_participate_in_new_writes() -> Result<()> {
+    let project = tempdir()?;
+    let w = Workspace::open(project.path(), false)?;
+    let root = w.handle(json!({"op":"write","objective":"Parity"}))?;
+    let first = w.handle(json!({"op":"write","content":"x".repeat(16000)}))?;
+    let objects = project.path().join(".propolis/objects");
+    let attachment = std::fs::read_dir(objects)?.next().unwrap()?.path();
+    std::fs::write(attachment, "broken test fixture")?;
+    let short = w.handle(json!({"op":"write","role":"approach","content":"Consider odd integers.","related":[root["root"]]}))?;
+    assert_eq!(short["id"], "@2");
+    assert!(
+        w.handle(json!({"op":"write","content":"Missing premise","inputs":[first["id"]]}))
+            .is_err()
+    );
+    let next = w.handle(json!({"op":"write","role":"handoff","content":"Check both cases.","related":[short["id"]]}))?;
+    assert_eq!(next["id"], "@3");
+    assert_eq!(
+        w.handle(json!({"op":"read","id":"@3"}))?["content"],
+        "Check both cases."
+    );
+    Ok(())
+}
+
+#[test]
 fn failed_planning_leaves_no_root_record_event_or_job() -> Result<()> {
     let dir = tempdir()?;
     let w = Workspace::open(dir.path(), true)?;

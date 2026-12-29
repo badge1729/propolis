@@ -87,6 +87,49 @@ fn lines(command: &mut Command, stdin: impl AsRef<[u8]>) -> Vec<Value> {
 }
 
 #[test]
+fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
+    let mut p = Project::new();
+    p.project = p.project.join("Fresh investigation");
+    let failed = p.cli().args(["open", "  "]).output().unwrap();
+    assert!(!failed.status.success());
+    assert!(!p.project.exists());
+    let first = p.run(&["open", "Odd squares"]);
+    assert!(p.project.join(".propolis/workspace.sqlite3").is_file());
+    assert!(p.project.join(".propolis/.gitignore").is_file());
+    assert!(!p.project.join("lean-toolchain").exists());
+    assert_eq!(first["project"], p.project.to_str().unwrap());
+    let root = first["root"].as_str().unwrap();
+    assert_ne!(p.run(&["open", "A separate project"])["root"], root);
+    let mut agent = Command::new(EXE);
+    agent
+        .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
+        .args(
+            first["agentArgs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap()),
+        )
+        .args(["--agent", "planner"]);
+    let replies = lines(
+        &mut agent,
+        r#"{"op":"write","area":"Parity","role":"handoff","content":"Find an even factor."}"#,
+    );
+    assert_eq!(replies[0]["root"], root);
+    assert_eq!(replies[0]["agent"], "planner");
+    p.run(&["stop"]);
+    let second = p.run(&["open", "Odd squares"]);
+    assert_eq!(second["root"], root);
+    assert_eq!(second["areas"][0]["handoff"], replies[0]["id"]);
+    let read = p.run(&["request", "--root", root, r#"{"op":"read","id":"@1"}"#]);
+    assert_eq!(read["content"], "Find an even factor.");
+    assert_eq!(
+        p.run(&["open"])["investigations"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
 fn readme_walkthrough_gives_a_new_agent_a_handoff() {
     let p = Project::new();
     let walkthrough = include_str!("../README.md")
@@ -300,6 +343,56 @@ fn foreground_service_detects_conflicts_and_can_be_restarted_after_a_crash() {
     server.wait().unwrap();
     assert_eq!(p.run(&["list"])["investigations"], json!([]));
     assert_eq!(p.run(&["stop"])["status"], "stopped");
+}
+
+#[test]
+fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
+    let p = Project::new();
+    let first = p.run(&["request", r#"{"op":"write","objective":"Parity"}"#]);
+    let second = p.run(&["request", r#"{"op":"write","objective":"Bounds"}"#]);
+    let root = first["root"].as_str().unwrap();
+    let requests = format!(
+        "{}\n{}\n{}",
+        json!({}),
+        json!({"op":"write","area":"Residues","content":"Try mod 8."}),
+        json!({"root":second["root"]})
+    );
+    let responses = lines(
+        p.cli().args(["agent", "--root", root, "--agent", "alice"]),
+        requests,
+    );
+    assert_eq!(responses[0]["objective"], "Parity");
+    assert_eq!(responses[1]["agent"], "alice");
+    assert_eq!(responses[1]["root"], root);
+    assert_eq!(responses[2]["objective"], "Bounds");
+    assert_eq!(
+        p.run(&["status"])["investigations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let config = p.run(&["config", "--root", root, "--agent", "bob"]);
+    let args = config["mcpServers"]["propolis-workspace"]["args"]
+        .as_array()
+        .unwrap();
+    let mut command = Command::new(EXE);
+    command
+        .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
+        .args(args.iter().map(|a| a.as_str().unwrap()));
+    let reply = lines(
+        &mut command,
+        concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"propolis_run","arguments":{"op":"read","id":"@1"}}}"#
+        ),
+    );
+    assert_eq!(
+        reply[1]["result"]["structuredContent"]["content"],
+        "Try mod 8."
+    );
 }
 
 #[test]

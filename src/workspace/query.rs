@@ -9,7 +9,7 @@ use crate::{
     store::Store,
     views,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ impl Workspace {
         let shared = &self.shared;
         let env = match op {
             Op::Export => lean::fingerprint(&shared.project)?,
-            Op::Snapshot | Op::Context | Op::Graph | Op::Find | Op::Search | Op::Library => {
+            Op::Snapshot | Op::Context | Op::Graph | Op::Search | Op::Library => {
                 lean::fingerprint(&shared.project).unwrap_or_default()
             }
             _ => String::new(),
@@ -28,26 +28,25 @@ impl Workspace {
         let db = &state.db;
         let roots = db.root_ids()?;
         if op == Op::List || (op == Op::Context && q.get("root").is_none() && roots.len() != 1) {
-            let catalog = db.heads(None, true)?;
+            let catalog = db.catalog()?;
             drop(state);
             return reading::list(&catalog, &q);
         }
         if op == Op::Library {
             let mut rows = vec![];
             for root in roots {
-                let graph = Graph::new(db.heads(Some(&root), false)?);
+                let graph = Graph::new(db.heads(&root)?);
                 rows.extend(graph.enrich(db, &shared.epoch, &env)?);
             }
             drop(state);
             q["root"] = json!("");
             return views::query(&shared.project, &q, &rows, &[]);
         }
-        let root =
-            if matches!(op, Op::Find | Op::Search) && roots.is_empty() && q.get("root").is_none() {
-                String::new()
-            } else {
-                select_root(&roots, &q)?
-            };
+        let root = if op == Op::Search && roots.is_empty() && q.get("root").is_none() {
+            String::new()
+        } else {
+            select_root(&roots, &q)?
+        };
         match op {
             Op::Read => {
                 drop(state);
@@ -61,12 +60,14 @@ impl Workspace {
             Op::Jobs => db.jobs(&root, &q),
             Op::Export => db.export(&root, &q, &shared.epoch, &env),
             _ => {
-                let graph = Graph::new(db.heads(Some(&root), false)?);
+                let graph = Graph::new(db.heads(&root)?);
                 let rows = graph.enrich(db, &shared.epoch, &env)?;
-                let events = if matches!(op, Op::Context | Op::Snapshot) {
-                    db.events(&root, None, 40)?
-                } else {
-                    vec![]
+                let events = match op {
+                    Op::Context if q.get("since").is_none() && q["detail"] != true => {
+                        db.events(&root, None, 1)?
+                    }
+                    Op::Snapshot | Op::Context => db.events(&root, None, 40)?,
+                    _ => vec![],
                 };
                 drop(state);
                 q["root"] = json!(root);
@@ -140,29 +141,18 @@ impl Workspace {
 
 impl Store {
     fn jobs(&self, root: &str, q: &Value) -> Result<Value> {
-        let jobs = self.job_metadata(
-            "root=?1 AND (?2 IS NULL OR subject=?2)
-             ORDER BY rowid DESC LIMIT ?3 OFFSET ?4",
-            rusqlite::params![
-                root,
-                q["id"].as_str(),
-                q["limit"].as_i64().unwrap_or(30).min(250),
-                q["offset"].as_i64().unwrap_or(0)
-            ],
+        let jobs = self.jobs_for(
+            root,
+            q["id"].as_str(),
+            q["limit"].as_i64().unwrap_or(30).min(250),
+            q["offset"].as_i64().unwrap_or(0),
         )?;
         Ok(json!({"root":root,"jobs":jobs}))
     }
 
     fn history(&self, root: &str, q: &Value) -> Result<Value> {
         let id = required(q, "id")?;
-        let total: i64 = self
-            .db
-            .query_row(
-                "SELECT revision FROM heads WHERE root=?1 AND id=?2",
-                [root, id],
-                |row| row.get(0),
-            )
-            .with_context(|| format!("Unknown record {id} in this investigation"))?;
+        let total = self.head_revision(root, id)?;
         let end = total - q["offset"].as_i64().unwrap_or(0).min(total);
         let limit = q["limit"].as_i64().unwrap_or(20).min(100);
         let mut history = vec![];
@@ -184,8 +174,8 @@ impl Store {
         row["status"] = json!("historical");
         let mut job = match job {
             Some(id) => self.job(id, false)?,
-            None => match self.latest(&record)? {
-                Some(meta) => self.job(required(&meta, "id")?, false)?,
+            None => match self.latest_result(&record)? {
+                Some(job) => job,
                 None => return Ok(row),
             },
         };
@@ -219,7 +209,7 @@ impl Store {
                     Some("replayed" | "refuted" | "conditional")
                 )
                 && receipt["freshReplay"] == true,
-            "Run certify on this proof revision before export"
+            "Check this proof revision with certify:true before export"
         );
         ensure!(
             receipt["environment"] == env

@@ -32,11 +32,10 @@
 #![recursion_limit = "256"]
 pub mod desktop;
 pub mod experiment;
-mod jobs;
 pub mod lean;
-mod legacy;
 mod model;
 mod plan;
+mod process;
 mod protocol;
 mod reading;
 mod store;
@@ -44,9 +43,9 @@ pub mod transport;
 mod views;
 mod workspace;
 
-pub use jobs::Workspace;
 pub use model::{Link, Record};
 pub use protocol::{demo, guide, schema};
+pub use workspace::Workspace;
 
 /// Content addresses and execution receipts use the same lowercase SHA-256 encoding.
 fn digest(bytes: impl AsRef<[u8]>) -> String {

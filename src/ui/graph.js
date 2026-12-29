@@ -44,7 +44,6 @@ export function activitySummary(items){
 // one record, even when both appear in the new snapshot.
 export function changedDocuments(previous,items){
   return items.filter(item=>{
-    if(item.synthetic)return false;
     const old=previous.byId.get(item.id);
     if(!old||item.revision!==old.revision)return true;
     return item.kind!=='draft'&&item.content!==old.content;
@@ -61,84 +60,50 @@ export function activityEvents(data,{items,byId}){
     return {item,who:e.agent||item?.agent,at:e.at,status:e.status||e.type||'Updated',
       title:e.title||item?.title||e.reason};
   });
-  for(const item of items)if(!seen.has(item)&&!item.synthetic){
+  for(const item of items)if(!seen.has(item)){
     stream.push({item,who:item.agent,at:item.updated,status:item.revision>1?'Updated':'Added',title:item.title});
   }
   return stream.reverse().sort((a,b)=>date(b.at)-date(a.at));
 }
 
-function documents(data,projected){
+// The service and read-only observer both send propolis/2 projections.
+// Rust resolves pin validity, proof authority and legacy imports before the
+// renderer sees them. Never infer mathematical validity from revision numbers.
+function documents(data){
   const byId=new Map();
-  for(const item of data.items??[]){
-    const receipt=item.check??data.checks?.[item.id];
-    const check=receipt?.revision==null||receipt.revision===item.revision?receipt:undefined;
-    const status=item.status||check?.status||item.result?.status||(item.executing?'running':'saved');
-    byId.set(item.id,{...item,check,status:item.stale?'stale':status});
+  function add(item){
+    if(item.stale||item.status==='stale'){
+      item.stale=true;
+      item.status='stale';
+    }
+    if(item.stale||item.check?.revision!=null&&item.check.revision!==item.revision)delete item.check;
+    byId.set(item.id,item);
   }
+  for(const item of data.items??[])add({...item});
   for(const book of data.notebooks??[]){
-    const research=book.research||book.target;
-    if(projected||research||book.draft){
-      const check=book.check??data.checks?.[book.id];
-      const imports=book.imports??[];
-      const from=book.from??[...(book.definitions??[]),...(book.proofs??[]),...imports.filter(p=>p?.id)];
-      byId.set(book.id,{...book,kind:'draft',title:book.goal||research?.split('\n')[0]||'Proof notebook',
-        agent:book.agent||data.agent,content:book.draft??'',research,from,check,
-        prose:book.content||book.body,
-        imports:imports.filter(p=>typeof p==='string'),status:book.status||check?.status||'unchecked'});
-    }
-    for(const note of book.notes??[]){
-      // A note number belongs to one notebook, not the entire project.
-      const id=book.id===data.root?'#'+note.id:book.id+'#'+note.id;
-      byId.set(id,{...note,id,kind:'text',agent:note.agent||book.agent||data.agent,
-        content:note.text??note.content,status:note.stale?'stale':'saved'});
-    }
+    add({...book,kind:'draft',title:book.title||book.goal,content:book.draft??'',prose:book.content});
   }
   return byId;
 }
 
-// One record can reference the same document both as a historical lead
-// and as a required input. Merge only relations with identical pins.
-function dependencies(items,byId,projected){
-  const inputs=new Map(),users=new Map(items.map(i=>[i.id,[]]));
-  const invalid=new Set();
+// Merge relations only at the same pin. A historical lead and a current
+// requirement can reference the same record without invalidating each other.
+function dependencies(items,byId){
+  const inputs=new Map(),uses=new Map(items.map(i=>[i.id,[]]));
   for(const item of items){
-    const refs=new Map();
-    for(const pin of item.from??[]){
-      const id=typeof pin==='string'?pin:pin?.id;
+    const refs=new Map(),sources=new Set();
+    for(const {id,revision,rel,changed,stale:outdated} of item.from??[]){
       if(!id||id===item.id)continue;
-      const source=byId.get(id),revision=pin.revision;
-      const stale=!source||(projected?!!pin.stale:revision!=null&&revision!==source.revision);
-      const key=JSON.stringify([id,revision,stale,!!pin.changed]);
+      const stale=!!outdated||!byId.has(id);
+      const key=JSON.stringify([id,revision,stale,!!changed]);
       const prior=refs.get(key);
       if(prior){
-        if(pin.rel)prior.rel=[prior.rel,pin.rel].filter(Boolean).join(' · ');
-        continue;
-      }
-      const ref={id,revision,stale,rel:pin.rel,changed:pin.changed};
-      refs.set(key,ref);
-      if(stale){
-        if(!projected)invalid.add(item.id);
-      }else users.get(id).push({id:item.id,ref});
+        if(rel)prior.rel=[prior.rel,rel].filter(Boolean).join(' · ');
+      }else refs.set(key,{id,revision,rel,changed,stale});
+      if(!stale)sources.add(id);
     }
     inputs.set(item.id,[...refs.values()]);
-    if(item.stale||item.status==='stale')invalid.add(item.id);
-  }
-  // Notebooks and area entries can arrive in either order. Invalidate their
-  // dependents once, without coloring other current inputs as outdated.
-  for(const id of invalid){
-    const item=byId.get(id);
-    item.stale=true;
-    item.status='stale';
-    delete item.check;
-    if(projected)continue;
-    for(const user of users.get(id)){
-      user.ref.stale=true;
-      invalid.add(user.id);
-    }
-  }
-  const uses=new Map();
-  for(const [id,rows] of users){
-    uses.set(id,[...new Set(rows.filter(r=>!r.ref.stale).map(r=>r.id))]);
+    for(const id of sources)uses.get(id).push(item.id);
   }
   return {inputs,uses};
 }
@@ -146,9 +111,9 @@ function dependencies(items,byId,projected){
 // A proof of ¬P or Q → P must never be presented as establishing P.
 function attachPropositions(items,byId){
   for(const proof of items){
-    if(proof.type!=='proof'||proof.stale||!proof.conclusion)continue;
+    if(proof.type!=='proof'||proof.stale||!proof.conclusion||proof.conclusion.stale)continue;
     const goal=byId.get(proof.conclusion.id);
-    const required=(proof.from??[]).filter(l=>l.rel==='requires').map(l=>byId.get(l.id)?.research);
+    const required=(proof.from??[]).filter(l=>l.rel==='requires').map(l=>!l.stale&&byId.get(l.id)?.research);
     if(!goal?.research||required.some(p=>!p))continue;
     const target=proof.conclusion.rel==='refutes'?'¬ (\n'+goal.research+'\n)':goal.research;
     proof.proposition=required.map(p=>'(\n'+p+'\n) →\n').join('')+target;
@@ -157,10 +122,9 @@ function attachPropositions(items,byId){
 }
 
 export function graph(data){
-  const projected=data.format==='propolis/2';
-  const byId=documents(data,projected);
+  const byId=documents(data);
   const items=[...byId.values()].sort((a,b)=>date(b.updated)-date(a.updated)||(b.sequence??0)-(a.sequence??0));
-  const {inputs,uses}=dependencies(items,byId,projected);
+  const {inputs,uses}=dependencies(items,byId);
   attachPropositions(items,byId);
   return {items,byId,inputs,uses,goals:items.filter(i=>i.kind==='draft')};
 }

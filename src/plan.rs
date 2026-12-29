@@ -1,22 +1,11 @@
 //! Convert a pinned dependency graph into a single reproducible job.
 //! Conditional proofs prove an implication. Open premises never become axioms.
-use crate::{Link, Record, lean, model::Graph, store::Store};
+use crate::{Record, lean, model::Graph, store::Store};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 impl Graph {
-    // Follow editorial changes, but never retarget a proof to different mathematics.
-    fn current_input(&self, link: &Link) -> Result<&Record> {
-        let record = self.current(&link.id)?;
-        ensure!(
-            record.version == link.version,
-            "Changed Lean input {}",
-            link.id
-        );
-        Ok(record)
-    }
-
     fn statement(&self, r: &Record) -> Result<Value> {
         let link = r.target().context("Expected a proof")?;
         let goal = self.current_input(link)?;
@@ -59,28 +48,16 @@ impl Graph {
         }
         // A fixed objective owns an immutable snapshot of its entire definition
         // chain. Other declarations follow their current, version-checked heads.
-        let pinned = pinned || (r.kind == "problem" && !r.formal.is_empty());
-        for link in r
-            .links
-            .iter()
-            .filter(|l| matches!(l.rel.as_str(), "uses" | "requires" | "proves" | "refutes"))
-        {
-            let historical;
-            let dependency = if pinned {
-                historical = db.record(&r.root, &link.id, link.revision)?;
-                ensure!(
-                    link.rel == "uses"
-                        && historical.kind == "definition"
-                        && historical.version == link.version,
-                    "Invalid objective definition {} at revision {}",
-                    link.id,
-                    link.revision
-                );
-                &historical
+        for link in r.links.iter().filter(|l| l.rel == "uses" || l.is_claim()) {
+            let frozen = pinned || r.frozen_input(link);
+            let snapshot;
+            let dependency = if frozen {
+                snapshot = link.frozen_definition(db, &r.root)?;
+                &snapshot
             } else {
                 self.current_input(link)?
             };
-            self.donors(db, dependency, pinned, visited, out, depth + 1)?;
+            self.donors(db, dependency, frozen, visited, out, depth + 1)?;
         }
         visited.insert(r.id.clone(), r.version);
         if r.is_goal() {
@@ -106,39 +83,52 @@ impl Graph {
         for link in r.refs("input") {
             // Only read the pinned parent and its result. No other proof,
             // job or graph projection participates in program input.
-            self.current_input(link)?;
-            let parent = db.record(&r.root, &link.id, link.revision)?;
+            let head = self.current_input(link)?;
+            let snapshot;
+            let parent = if head.revision == link.revision {
+                head
+            } else {
+                snapshot = db.record(&r.root, &link.id, link.revision)?;
+                &snapshot
+            };
             ensure!(
                 parent.version == link.version,
                 "Experiment input version mismatch"
             );
             let result = if parent.kind == "experiment" {
-                let job = db.latest(&parent)?.context("Missing input job")?;
+                let mut job = db.latest_result(parent)?.context("Missing input job")?;
                 ensure!(
-                    job["outcome"] == "finished",
+                    job["outcome"] == "finished" && job["result"]["status"] == "finished",
                     "Experiment {} has no completed result",
                     link.id
                 );
-                db.job(job["id"].as_str().context("Missing input job ID")?, false)?["result"].take()
+                job["result"].take()
             } else {
                 Value::Null
             };
-            inputs.push(json!({
+            let mut input = json!({
                 "id":link.id,"revision":link.revision,"version":link.version,
                 "kind":parent.kind,"content":parent.content,"formal":parent.formal,
-                "scope":parent.scope,"result":result
-            }));
+                "scope":parent.scope
+            });
+            input["result"] = result;
+            inputs.push(input);
         }
-        Ok(json!({
-            "language":r.language,"source":r.content,"inputs":inputs,
-            "timeoutMs":q["timeoutMs"].as_u64().unwrap_or(30000),
-            "outputLimit":q["outputLimit"].as_u64().unwrap_or(262144)
-        }))
+        let mut spec = json!({
+            "language":r.language,"source":r.content,
+            "timeoutMs":q["timeoutMs"].as_u64().unwrap_or(crate::experiment::DEFAULT_TIME),
+            "outputLimit":q["outputLimit"].as_u64().unwrap_or(crate::experiment::DEFAULT_OUTPUT)
+        });
+        spec["inputs"] = Value::Array(inputs);
+        Ok(spec)
     }
 
     pub fn plan(&self, db: &Store, r: &Record, q: &Value, mode: &str) -> Result<Value> {
         ensure!(r.is_lean(), "Check a statement, proof or Lean document");
         let mut visited = HashMap::new();
+        let mut include = |record: &Record, sources: &mut Vec<Value>| {
+            self.donors(db, record, false, &mut visited, sources, 0)
+        };
         let mut defs = vec![];
         let mut helpers = vec![];
         let mut spec = if r.is_goal() {
@@ -147,22 +137,11 @@ impl Graph {
                 "Set a formal proposition on {} first",
                 r.id
             );
-            self.donors(db, r, false, &mut visited, &mut defs, 0)?;
+            include(r, &mut defs)?;
             json!({"target":r.formal,"modules":r.modules,"statementOnly":true})
         } else if r.kind == "proof" {
-            for l in r
-                .links
-                .iter()
-                .filter(|l| matches!(l.rel.as_str(), "proves" | "refutes" | "requires"))
-            {
-                self.donors(
-                    db,
-                    self.current_input(l)?,
-                    false,
-                    &mut visited,
-                    &mut defs,
-                    0,
-                )?;
+            for l in r.links.iter().filter(|l| l.is_claim()) {
+                include(self.current_input(l)?, &mut defs)?;
             }
             self.statement(r)?
         } else {
@@ -170,27 +149,30 @@ impl Graph {
         };
         if !r.is_goal() {
             for l in r.refs("uses") {
-                self.donors(
-                    db,
-                    self.current_input(l)?,
-                    false,
-                    &mut visited,
-                    &mut helpers,
-                    0,
-                )?;
+                include(self.current_input(l)?, &mut helpers)?;
             }
         }
         spec["mode"] = json!(mode);
-        spec["definitions"] = json!(defs);
-        spec["helpers"] = json!(helpers);
-        spec["timeoutMs"] = json!(q["timeoutMs"].as_u64().unwrap_or(120000));
+        spec["definitions"] = Value::Array(defs);
+        spec["helpers"] = Value::Array(helpers);
+        spec["timeoutMs"] = json!(q["timeoutMs"].as_u64().unwrap_or(lean::DEFAULT_TIME));
         Ok(spec)
     }
-    pub fn discharge(&self, proof: &Record, q: &Value, rows: &[Value]) -> Result<Value> {
-        let accepted =
-            |r: &Record, s: &str| rows.iter().any(|x| x["id"] == r.id && x["status"] == s);
+    pub fn discharge(
+        &self,
+        proof: &Record,
+        q: &Value,
+        db: &Store,
+        epoch: &str,
+        env: &str,
+    ) -> Result<Value> {
+        // Project only the selected proofs. Other programs and verification
+        // attempts cannot contribute to this implication.
+        let accepted = |r: &Record, status: &str| -> Result<bool> {
+            Ok(self.row(db, epoch, env, &r.id)?["status"] == status)
+        };
         ensure!(
-            proof.kind == "proof" && accepted(proof, "conditional"),
+            proof.kind == "proof" && accepted(proof, "conditional")?,
             "Check the conditional proof first"
         );
         let premises = q["with"]
@@ -211,7 +193,7 @@ impl Graph {
             let other = self.current(pin.as_str().context("Expected proof ID")?)?;
             ensure!(
                 other.kind == "proof"
-                    && accepted(other, "replayed")
+                    && accepted(other, "replayed")?
                     && other
                         .target()
                         .is_some_and(|l| l.id == premise.id && l.rel == "proves"),
@@ -234,6 +216,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Link;
 
     fn record(id: &str, kind: &str) -> Record {
         Record {
@@ -274,7 +257,7 @@ mod tests {
         base.version = 2;
         base.content = "def a := 2".into();
         db.append(&base, "edit")?;
-        let graph = Graph::new(db.heads(Some("root"), false)?);
+        let graph = Graph::new(db.heads("root")?);
         let plan = |r: &Record| graph.plan(&db, r, &json!({}), "development");
         let spec = plan(&objective)?;
         assert_eq!(spec["statementOnly"], true);
@@ -308,22 +291,45 @@ mod tests {
         proof.links.push(pin(&premise, "requires"));
         let mut helper = record("@3", "proof");
         helper.links.push(pin(&premise, "proves"));
-        let rows = [
-            json!({"id":proof.id,"status":"conditional"}),
-            json!({"id":helper.id,"status":"replayed"}),
-        ];
+        let db = Store::open(std::path::Path::new("."), true)?;
+        // A different malformed proof has no bearing on the selected inputs.
+        let unrelated = record("@4", "proof");
+        for r in [&proof, &helper, &unrelated] {
+            let mut job = json!({
+                "id":r.id, "root":r.root, "subject":r.id, "lane":"lean",
+                "revision":1, "version":1, "epoch":"epoch", "environment":"env", "status":"queued"
+            });
+            db.submit(&mut job, &json!({}))?;
+            db.finish_job(&mut job, &json!({"status":"checked"}))?;
+        }
         let request = json!({"with":[helper.id]});
         goal.revision = 2;
-        let graph = Graph::new(vec![goal.clone(), premise.clone(), helper.clone()]);
-        let spec = graph.discharge(&proof, &request, &rows)?;
+        let graph = Graph::new(vec![
+            goal.clone(),
+            premise.clone(),
+            helper.clone(),
+            proof.clone(),
+            unrelated,
+        ]);
+        assert!(
+            graph
+                .discharge(&proof, &request, &db, "old", "env")
+                .is_err()
+        );
+        assert!(
+            graph
+                .discharge(&proof, &request, &db, "epoch", "other")
+                .is_err()
+        );
+        let spec = graph.discharge(&proof, &request, &db, "epoch", "env")?;
         assert_eq!(
             spec["links"][0],
             json!({"rel":"refutes","id":"root","revision":2})
         );
         goal.version = 2;
         assert!(
-            Graph::new(vec![goal, premise, helper])
-                .discharge(&proof, &request, &rows)
+            Graph::new(vec![goal, premise, helper, proof.clone()])
+                .discharge(&proof, &request, &db, "epoch", "env")
                 .is_err()
         );
         Ok(())

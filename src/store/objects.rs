@@ -3,15 +3,14 @@
 use super::{Store, digest};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{fs, io::Write};
 use tempfile::NamedTempFile;
 
 const INLINE_LIMIT: usize = 8192;
 
 impl Store {
-    pub(super) fn packed(&self, value: &Value) -> Result<String> {
+    pub(super) fn packed(&self, value: &impl Serialize) -> Result<String> {
         let data = serde_json::to_string(value)?;
         if data.len() < INLINE_LIMIT {
             return Ok(data);

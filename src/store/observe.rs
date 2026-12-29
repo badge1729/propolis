@@ -32,9 +32,9 @@ impl Store {
 
     pub(crate) fn observed_roots(project: &Path) -> Result<Vec<Value>> {
         let reader = Self::observer(project)?;
-        let _tx = reader.db.unchecked_transaction()?;
+        let _tx = reader.transaction()?;
         let mut roots = Vec::new();
-        for root in reader.heads(None, true)? {
+        for root in reader.catalog()? {
             let last = reader.events(&root.id, None, 1)?.pop();
             let updated = last
                 .as_ref()
@@ -53,7 +53,7 @@ impl Store {
         since: Option<u64>,
     ) -> Result<Option<Value>> {
         let reader = Self::observer(project)?;
-        let tx = reader.db.unchecked_transaction()?;
+        let tx = reader.transaction()?;
         if let Some(cursor) = since {
             let latest: Option<i64> = reader.db.query_row(
                 "SELECT max(seq) FROM events WHERE root=?1",
@@ -65,7 +65,7 @@ impl Store {
             }
         }
         let events = reader.events(root, None, 40)?;
-        let graph = Graph::new(reader.heads(Some(root), false)?);
+        let graph = Graph::new(reader.heads(root)?);
         // Only the running verifier knows its epoch and Lean environment.
         // Use an independent epoch so old checks remain historical.
         let rows = graph.enrich(&reader, &uuid::Uuid::new_v4().to_string(), "")?;
@@ -100,7 +100,7 @@ mod tests {
         let writer = Store::open(project, false)?;
         writer.append(&root(), "start")?;
         writer.submit(
-            &json!({
+            &mut json!({
                 "id":"wait", "root":"r", "subject":"r", "revision":1, "version":1,
                 "status":"queued", "lane":"lean", "updated":"2026-01-02"
             }),
@@ -139,8 +139,8 @@ mod tests {
             "id":"done", "root":"r", "subject":"r", "revision":1, "version":1,
             "status":"queued", "lane":"lean", "epoch":"old", "environment":"old"
         });
-        writer.submit(&job, &json!({}))?;
-        writer.update_job(&mut job, "finished", Some(&json!({"status":"checked"})))?;
+        writer.submit(&mut job, &json!({}))?;
+        writer.finish_job(&mut job, &json!({"status":"checked"}))?;
         let frame = Store::observed_snapshot(project, "r", None)?.unwrap();
         let goal = &frame["notebooks"][0];
         assert_eq!(goal["previouslyChecked"], true);

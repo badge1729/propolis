@@ -19,7 +19,7 @@ fn queued_checks_coalesce_only_for_identical_requests() -> Result<()> {
     let r = sample("definition");
     let mut req = json!({"mode":"development", "source":"def x := 3", "timeoutMs":1000});
     // Hold the scheduler lock to make the concurrent submissions deterministic.
-    let tx = s.db.db.unchecked_transaction()?;
+    let tx = s.db.transaction()?;
     let id = ws.enqueue(&s.db, &r, "env", "alice", &req)?;
     assert_eq!(ws.enqueue(&s.db, &r, "env", "bob", &req)?, id);
     assert!(ws.enqueue(&s.db, &r, "changed", "bob", &req).is_err());
@@ -40,10 +40,12 @@ fn changed_queue_payload_is_rejected_before_launch() -> Result<()> {
         let request = json!({"language":"shell","source":"echo original"});
         let id = ws.enqueue(&s.db, &r, "", "agent", &request)?;
         let changed = json!({"language":"shell","source":"echo wrong > launched"});
-        s.db.db.execute(
+        let tx = s.db.transaction()?;
+        tx.execute(
             "UPDATE jobs SET request=?1 WHERE id=?2",
             rusqlite::params![changed.to_string(), id],
         )?;
+        tx.commit()?;
         id
     };
     ws.shared.ready.notify_all();
@@ -69,7 +71,9 @@ fn job_completion_distinguishes_supersession_from_storage_failure() -> Result<()
     other.id = "@2".into();
     other.content = "x".repeat(10000);
     s.db.append(&other, "created")?;
-    s.db.db.execute("DELETE FROM attachments", [])?;
+    let tx = s.db.transaction()?;
+    tx.execute("DELETE FROM attachments", [])?;
+    tx.commit()?;
     let job = json!({"root":"root","subject":"@1","version":1,"lane":"program"});
     let result = || Ok(json!({"status":"finished"}));
     assert_eq!(s.outcome(&job, result(), false)?["status"], "finished");
@@ -81,7 +85,9 @@ fn job_completion_distinguishes_supersession_from_storage_failure() -> Result<()
     subject.content = "y".repeat(10000);
     subject.revision = 3;
     s.db.append(&subject, "edited")?;
-    s.db.db.execute("DELETE FROM attachments", [])?;
+    let tx = s.db.transaction()?;
+    tx.execute("DELETE FROM attachments", [])?;
+    tx.commit()?;
     assert!(s.outcome(&job, result(), false).is_err());
     Ok(())
 }

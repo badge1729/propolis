@@ -1,42 +1,25 @@
-use crate::{Record, experiment, lean, model::Graph, now, store::Store};
+//! Run jobs without the writer lock, then commit only current results.
+use super::{Shared, State, Workspace};
+use crate::{
+    Record, experiment, lean,
+    model::Graph,
+    now,
+    store::{Store, job_active},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
-    path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) struct State {
-    pub db: Store,
-    pub stopping: bool,
-    running: HashMap<String, Arc<AtomicBool>>,
-}
-pub(crate) struct Shared {
-    pub project: PathBuf,
-    pub epoch: String,
-    inner: Mutex<State>,
-    pub ready: Condvar,
-}
-/// One project database and its workers. Share this handle between clients
-/// with an `Arc`. Dropping the last owner shuts down outstanding work.
-pub struct Workspace {
-    pub(crate) shared: Arc<Shared>,
-    workers: Mutex<Vec<JoinHandle<()>>>,
-}
-
-pub(crate) fn active(status: &Value) -> bool {
-    matches!(status.as_str(), Some("running" | "starting" | "queued"))
-}
 
 fn current(graph: &Graph, job: &Value) -> Result<bool> {
     let subject = job["subject"].as_str().context("Missing job subject")?;
@@ -48,12 +31,9 @@ fn current(graph: &Graph, job: &Value) -> Result<bool> {
 impl State {
     /// Withdraw queued work in the editing transaction. Signal active
     /// processes only after the corresponding changes have committed.
-    pub fn withdraw(&self, root: &str, graph: &Graph) -> Result<Vec<Arc<AtomicBool>>> {
+    pub(super) fn withdraw(&self, root: &str, graph: &Graph) -> Result<Vec<Arc<AtomicBool>>> {
         let mut flags = Vec::new();
-        for mut job in self.db.job_metadata(
-            "root=?1 AND status IN ('queued','running','starting')",
-            [root],
-        )? {
+        for mut job in self.db.pending_jobs(Some(root))? {
             if current(graph, &job)? {
                 continue;
             }
@@ -61,11 +41,8 @@ impl State {
             if let Some(flag) = self.running.get(id) {
                 flags.push(flag.clone());
             } else {
-                self.db.update_in_transaction(
-                    &mut job,
-                    "superseded",
-                    Some(&json!({"status":"superseded"})),
-                )?;
+                self.db
+                    .finish_job(&mut job, &json!({"status":"superseded"}))?;
             }
         }
         Ok(flags)
@@ -78,7 +55,7 @@ impl State {
         let subject = job["subject"].as_str().context("Missing job subject")?;
         let graph = Graph::new(
             self.db
-                .focused(root, subject)
+                .inputs(root, &[subject])
                 .context("Checking job inputs")?,
         );
         if !current(&graph, job)? {
@@ -100,43 +77,18 @@ impl State {
 
     fn finish(&self, job: &mut Value, mut result: Value, start: Instant) -> Result<()> {
         result["elapsedMs"] = json!(start.elapsed().as_millis());
-        let status = result["status"]
-            .as_str()
-            .filter(|s| matches!(*s, "failed" | "cancelled" | "superseded"))
-            .unwrap_or("finished");
-        if let Err(e) = self.db.update_job(job, status, Some(&result)) {
+        if let Err(e) = self.db.finish_job(job, &result) {
             // A small metadata-only failure can still commit when saving a
             // large result failed (for example, an unavailable blob store).
             let fallback = json!({"status":"failed","elapsedMs":result["elapsedMs"],
                 "error":format!("Cannot store worker output: {e:#}")});
-            self.db.update_job(job, "failed", Some(&fallback))?;
+            self.db.finish_job(job, &fallback)?;
         }
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<()> {
-        self.stopping = true;
-        for flag in self.running.values() {
-            flag.store(true, Ordering::Release);
-        }
-        let tx = self.db.db.unchecked_transaction()?;
-        for mut job in self.db.job_metadata("status='queued'", [])? {
-            self.db.update_in_transaction(
-                &mut job,
-                "cancelled",
-                Some(&json!({"status":"cancelled"})),
-            )?;
-        }
-        tx.commit()?;
         Ok(())
     }
 }
 
 impl Shared {
-    pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn execute(
         &self,
         job: &mut Value,
@@ -145,10 +97,6 @@ impl Shared {
         prover: Option<&mut lean::Lean>,
     ) -> Result<Value> {
         ensure!(!cancel.load(Ordering::Acquire), "Job withdrawn");
-        ensure!(
-            job["inputHash"] == crate::digest(serde_json::to_vec(request)?),
-            "Queued request does not match its input hash"
-        );
         let Some(prover) = prover else {
             return experiment::run(&self.project, request, cancel);
         };
@@ -162,13 +110,13 @@ impl Shared {
                 !s.stopping && !cancel.load(Ordering::Acquire),
                 "Job withdrawn"
             );
-            s.db.update_job(job, "running", None)?;
+            s.db.mark_running(job)?;
             self.ready.notify_all();
             Ok(())
         })
     }
 
-    fn worker(&self, lane: &str) {
+    pub(super) fn worker(&self, lane: &str) {
         let mut prover = (lane == "lean").then(lean::Lean::default);
         loop {
             let mut s = self.lock();
@@ -218,71 +166,7 @@ impl Shared {
 }
 
 impl Workspace {
-    /// Open an existing project directory. With `memory` enabled, revisions
-    /// and jobs live only in this handle. External processes can still write files.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the directory is missing, another writer owns the database,
-    /// schema recovery fails or a worker thread cannot start.
-    pub fn open(project: &std::path::Path, memory: bool) -> Result<Self> {
-        let project = std::path::absolute(project)?;
-        ensure!(project.is_dir(), "Project directory does not exist");
-        let db = Store::open(&project, memory)?;
-        let shared = Arc::new(Shared {
-            project,
-            epoch: Uuid::new_v4().to_string(),
-            ready: Condvar::new(),
-            inner: Mutex::new(State {
-                db,
-                stopping: false,
-                running: HashMap::new(),
-            }),
-        });
-        let mut workspace = Self {
-            shared,
-            workers: Mutex::new(vec![]),
-        };
-        for lane in ["lean", "program", "program"] {
-            let shared = workspace.shared.clone();
-            let thread = thread::Builder::new()
-                .name(lane.into())
-                .spawn(move || shared.worker(lane))?;
-            workspace
-                .workers
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(thread);
-        }
-        Ok(workspace)
-    }
-    /// Returns true while work is queued or running, or the queue cannot be inspected.
-    pub fn busy(&self) -> bool {
-        self.shared
-            .lock()
-            .db
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('starting','running','queued'))",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(true)
-    }
-    /// Stop accepting work, cancel pending jobs and join the workers.
-    pub fn shutdown(&self) {
-        if let Err(e) = self.shared.lock().stop() {
-            eprintln!("Cannot persist shutdown cancellations: {e:#}");
-        }
-        self.shared.ready.notify_all();
-        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        for worker in workers.drain(..) {
-            if worker.join().is_err() {
-                eprintln!("Workspace worker stopped unexpectedly");
-            }
-        }
-    }
-    pub(crate) fn wait(&self, id: &str, timeout: Option<u64>, full: bool) -> Result<Value> {
+    pub(super) fn wait(&self, id: &str, timeout: Option<u64>, full: bool) -> Result<Value> {
         let start = Instant::now();
         let timeout = timeout.map(Duration::from_millis);
         let mut s = self.shared.lock();
@@ -295,7 +179,7 @@ impl Workspace {
                     || s.running.contains_key(id),
                 "Worker for {id} exited without storing a result"
             );
-            if !active(&job["status"])
+            if !job_active(&job["status"])
                 || s.stopping
                 || timeout.is_some_and(|limit| start.elapsed() >= limit)
             {
@@ -315,19 +199,19 @@ impl Workspace {
                 .0;
         }
     }
-    pub(crate) fn cancel(&self, id: &str) -> Result<Value> {
+    pub(super) fn cancel(&self, id: &str) -> Result<Value> {
         let s = self.shared.lock();
         let mut j = s.db.job(id, false)?;
         if let Some(flag) = s.running.get(id) {
             flag.store(true, Ordering::Release);
             j["cancelling"] = json!(true);
         } else if j["status"] == "queued" {
-            s.db.update_job(&mut j, "cancelled", Some(&json!({"status":"cancelled"})))?;
+            s.db.finish_job(&mut j, &json!({"status":"cancelled"}))?;
         }
         self.shared.ready.notify_all();
         Ok(j)
     }
-    pub(crate) fn enqueue(
+    pub(super) fn enqueue(
         &self,
         db: &Store,
         r: &Record,
@@ -347,14 +231,13 @@ impl Workspace {
         } else {
             None
         };
-        let input_hash = crate::digest(serde_json::to_vec(req)?);
         if let Some(job) = db.latest(r)?
-            && active(&job["status"])
+            && job_active(&job["status"])
         {
             ensure!(
                 lane == "lean"
                     && job["environment"] == env
-                    && job["inputHash"] == input_hash
+                    && job["inputHash"] == crate::digest(serde_json::to_vec(req)?)
                     && job["objectiveVersion"] == json!(objective_version),
                 "Job {} is already active",
                 job["id"]
@@ -363,19 +246,14 @@ impl Workspace {
         }
         let id = Uuid::new_v4().to_string();
         let submitted = now();
-        let job = json!({
+        let mut job = json!({
             "id":id, "root":r.root, "subject":r.id, "revision":r.revision,
             "version":r.version, "title":r.title, "agent":agent, "lane":lane,
             "objectiveVersion":objective_version, "mode":req["mode"], "epoch":self.shared.epoch,
             "environment":env, "status":"queued", "submitted":submitted, "updated":submitted,
-            "timeoutMs":req["timeoutMs"], "inputHash":input_hash
+            "timeoutMs":req["timeoutMs"]
         });
-        db.submit(&job, req)?;
+        db.submit(&mut job, req)?;
         Ok(id)
-    }
-}
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        self.shutdown()
     }
 }

@@ -1,14 +1,16 @@
 # Windows desktop host
 
-Run `propolis ui --project DIR` or open `Propolis.vbs` from the checkout. The shortcut uses the independent `propolis-desktop` executable and the neighboring `research` folder. Build just the viewer with `cargo build --locked --release --bin propolis-desktop`. This leaves the agent executable in place. If the viewer is missing, the launcher builds it with Cargo.
+Run `propolis ui --project DIR` on Windows x64. The desktop is optional. Agents can work without opening a window or installing WebView2.
 
-The [Rust launcher](../desktop/windows.rs) bundles the WinForms host, renderer, icon, WebView2 libraries and licenses in the Propolis executable. It compiles `Propolis.cs` with the built-in Windows .NET Framework 4.x compiler on first use. The executable and its private dependencies live under `%LOCALAPPDATA%\Propolis Workspace\Desktop\<build hash>`. Later launches check the cached files and reuse the executable. Launching the desktop requires no Node installation.
+The Windows executable includes the WinForms host, renderer, icon, WebView2 libraries and licenses. The [Rust launcher](windows.rs) extracts them on first desktop use under `%LOCALAPPDATA%\Propolis Workspace\Desktop\<build hash>`. Later launches check the files against the embedded copies. If an asset is damaged, the launcher unpacks a fresh copy alongside it so other windows can keep running.
+
+Building from source uses the [Cargo build script](../../build.rs) and the Windows .NET Framework 4.x C# compiler to compile [the host](Propolis.cs). The downloaded executable needs no compiler or Node installation.
 
 The window embeds the installed Microsoft Edge WebView2 runtime. It maps the bundled interface to a reserved virtual hostname inside the process. There is no HTTP listener. Only messages from the local top-level page are forwarded. Closing the input pipe closes the window. WebView2 stores the profile under `%LOCALAPPDATA%\Propolis Workspace\WebView2`.
 
-The [Rust monitor](../desktop.rs) sends read-only snapshots to the host over a JSON line stream. The renderer can select an investigation, pause, resume or refresh its catalog. It cannot submit edits or jobs. The monitor resolves opaque selection IDs against a local catalog, ignores late snapshots from previous selections and preserves the selected investigation across updates.
+The [Rust monitor](bridge.rs) sends the workspace catalog on discovery and read-only snapshots of the selected investigation as it changes. The renderer can select an investigation, pause, resume or refresh its catalog. It cannot submit edits or jobs. The monitor resolves opaque selection IDs against a local catalog, ignores late snapshots from previous selections and preserves the selected investigation across updates.
 
-Use `propolis-desktop --library DIR` to discover databases in a trusted directory, its immediate projects and one level of project groups. The viewer prefers the local project, then a single live investigation, then the most recently updated research workspace if no service is available. **Ctrl+O** refreshes the list. “Watching workspace” means the viewer follows committed updates directly without starting a service. Prior Lean checks remain historical until a live service can confirm them. In-memory sessions have no shared database to watch.
+Use `propolis ui --library DIR` to discover databases in a trusted directory, its immediate projects and one level of project groups. The viewer prefers the local project, then a single live investigation, then the most recently updated research workspace if no service is available. **Ctrl+O** refreshes the list. “Watching workspace” means the viewer follows committed updates directly without starting a service. Prior Lean checks remain historical until a live service can confirm them. In-memory sessions have no shared database to watch.
 
 To check a live render, run `propolis ui --project DIR --capture preview.png`. A hidden window saves a PNG once the renderer reports that its first scene has painted and exits. To run the renderer unit tests with Node 22.7 or newer, use `node --test 'src/desktop/*.test.mjs'` in the checkout.
 

@@ -2,34 +2,24 @@
 use super::{Index, archived, array, label, result, stale, text};
 use serde_json::{Value, json};
 
-fn proof_for<'a>(db: &Index<'a>, target: &Value) -> Option<&'a Value> {
-    // Prefer a complete argument for this exact target. Include unresolved
-    // alternatives as independent documents instead of losing draft work.
-    db.incoming(text(target, "id"))
-        .iter()
-        .filter(|(r, l)| {
-            r["kind"] == "proof"
-                && !stale(r)
-                && matches!(text(l, "rel"), "proves" | "refutes")
-                && db.pin(l)["stale"] != true
-        })
-        .map(|(r, _)| *r)
-        .max_by_key(|r| match text(r, "status") {
-            "replayed" | "refuted" => 3,
-            "conditional" => 2,
-            _ => 1,
-        })
-}
-
 fn object(db: &Index<'_>, row: &Value) -> Value {
     let mut out = json!({
         "type":row["kind"], "id":row["id"], "title":label(row),
         "revision":row["revision"], "version":row["version"],
         "agent":row["agent"], "area":text(row,"area"), "updated":row["updated"],
         "status":row["status"], "stale":stale(row), "content":text(row,"content"),
-        "from":array(row,"links").iter().map(|l|db.pin(l)).collect::<Vec<_>>(),
         "imports":array(row,"modules"),
     });
+    let mut from = Vec::new();
+    for link in array(row, "links") {
+        let pin = db.pin(link);
+        if matches!(text(link, "rel"), "proves" | "refutes") {
+            out["conclusion"] = pin;
+        } else {
+            from.push(pin);
+        }
+    }
+    out["from"] = Value::Array(from);
     for key in ["scope", "tag", "name", "sequence", "previouslyChecked"] {
         if !row[key].is_null() && row[key] != "" {
             out[key] = row[key].clone();
@@ -74,6 +64,61 @@ fn object(db: &Index<'_>, row: &Value) -> Value {
     out
 }
 
+// Reverse conclusion edges for the map and select the strongest current
+// draft in the same pass. A stale attempt stays visible as a separate file.
+fn notebook(db: &Index<'_>, row: &Value, mut book: Value) -> Value {
+    book["goal"] = book["title"].clone();
+    book["research"] = json!(text(row, "formal"));
+    book["lab"] = db.root["id"].clone();
+    book["definitions"] = Value::Array(
+        array(&book, "from")
+            .iter()
+            .filter(|pin| pin["rel"] == "uses")
+            .cloned()
+            .collect(),
+    );
+
+    let mut proofs = Vec::new();
+    let mut rank = 0;
+    let mut draft = None;
+    for &(attempt, link) in db.incoming(text(row, "id")) {
+        let rel = text(link, "rel");
+        if !matches!(rel, "proves" | "refutes") {
+            continue;
+        }
+        let invalid = stale(attempt) || db.pin(link)["stale"] == true;
+        let mut role = "attempted_by";
+        if !invalid && attempt["kind"] == "proof" {
+            let (score, relation) = match (text(attempt, "status"), rel) {
+                ("replayed", "proves") => (3, "proved_by"),
+                ("refuted", "refutes") => (3, "refuted_by"),
+                ("conditional", _) => (2, "attempted_by"),
+                _ => (1, "attempted_by"),
+            };
+            role = relation;
+            if score >= rank {
+                rank = score;
+                draft = Some(attempt);
+            }
+        }
+        proofs.push(json!({
+            "id":attempt["id"], "revision":attempt["revision"], "version":attempt["version"],
+            "rel":role, "stale":invalid
+        }));
+    }
+    book["from"]
+        .as_array_mut()
+        .unwrap()
+        .extend_from_slice(&proofs);
+    book["proofs"] = Value::Array(proofs);
+    book["draft"] = json!(draft.map_or("", |proof| text(proof, "content")));
+    if let Some(proof) = draft {
+        book["draftId"] = proof["id"].clone();
+        book["draftAgent"] = proof["agent"].clone();
+    }
+    book
+}
+
 pub(super) fn snapshot(db: &Index<'_>, events: &[Value]) -> Value {
     let mut items = vec![];
     let mut notebooks = vec![];
@@ -89,65 +134,14 @@ pub(super) fn snapshot(db: &Index<'_>, events: &[Value]) -> Value {
             pending += 1;
         }
         match text(row, "kind") {
-            "statement" | "problem" => {
-                value["goal"] = json!(label(row));
-                value["research"] = json!(text(row, "formal"));
-                value["lab"] = db.root["id"].clone();
-                value["draft"] = json!("");
-                value["definitions"] = json!(
-                    array(&value, "from")
-                        .iter()
-                        .filter(|l| l["rel"] == "uses")
-                        .collect::<Vec<_>>()
-                );
-                let mut proofs = vec![];
-                // Reverse the conclusion edges only in this projection. This
-                // puts the statement above alternative proofs in the map.
-                for (attempt, link) in db.incoming(text(row, "id")) {
-                    if matches!(text(link, "rel"), "proves" | "refutes") {
-                        let invalid = stale(attempt) || db.pin(link)["stale"] == true;
-                        let role = match (
-                            invalid,
-                            text(attempt, "kind"),
-                            text(attempt, "status"),
-                            text(link, "rel"),
-                        ) {
-                            (false, "proof", "replayed", "proves") => "proved_by",
-                            (false, "proof", "refuted", "refutes") => "refuted_by",
-                            _ => "attempted_by",
-                        };
-                        proofs.push(json!({"id":attempt["id"],"revision":attempt["revision"],"version":attempt["version"],"rel":role,"stale":invalid}));
-                    }
-                }
-                value["from"]
-                    .as_array_mut()
-                    .unwrap()
-                    .extend(proofs.iter().cloned());
-                value["proofs"] = json!(proofs);
-                if let Some(proof) = proof_for(db, row) {
-                    value["draft"] = json!(text(proof, "content"));
-                    value["draftId"] = proof["id"].clone();
-                    value["draftAgent"] = proof["agent"].clone();
-                }
-                notebooks.push(value);
-            }
+            "statement" | "problem" => notebooks.push(notebook(db, row, value)),
             kind => {
-                if let Some(target) = array(row, "links")
-                    .iter()
-                    .find(|l| matches!(text(l, "rel"), "proves" | "refutes"))
-                {
-                    value["conclusion"] = db.pin(target);
-                }
                 value["kind"] = json!(match kind {
                     "definition" | "proof" => "lean",
                     "artifact" => "artifact",
                     "experiment" => text(row, "language"),
                     _ => "text",
                 });
-                value["from"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|p| !matches!(text(p, "rel"), "proves" | "refutes"));
                 items.push(value);
             }
         }
@@ -161,10 +155,16 @@ pub(super) fn snapshot(db: &Index<'_>, events: &[Value]) -> Value {
             event
         })
         .collect();
-    json!({
+    // Move the arrays. Serializing them through json! would duplicate the
+    // contents of every document, diagnostic and experiment in memory.
+    let mut out = json!({
         "format":"propolis/2", "root":db.root["id"], "active":db.root["id"],
         "objective":label(db.root), "target":text(db.root,"formal"),
         "agent":db.root["agent"],"updated":updated, "pending":pending,
-        "items":items, "notebooks":notebooks, "checks":{}, "events":activity,
-    })
+        "checks":{},
+    });
+    out["items"] = Value::Array(items);
+    out["notebooks"] = Value::Array(notebooks);
+    out["events"] = Value::Array(activity);
+    out
 }

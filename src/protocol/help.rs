@@ -4,30 +4,32 @@ use crate::{Workspace, model::PRIMITIVES};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
-/// The MCP entry point stays short. The runtime validates additional options
-/// using the same per-operation definitions exposed through op=schema.
+/// Common arguments are visible up front. Ask for the operation's schema
+/// before using advanced fields such as explicit dependency links.
 pub fn schema() -> Value {
-    let write = &SPECS[&Op::Write]["properties"];
+    let mut properties = json!({
+        "op":{"type":"string","default":"context","examples":PRIMARY}
+    });
+    for (op, fields) in [
+        (Op::Context, "root agent area id budget detail"),
+        (Op::Schema, "for"),
+        (Op::Search, "query"),
+        (
+            Op::Write,
+            "objective title kind role content related inputs formal proves lean",
+        ),
+        (Op::Edit, "revision append"),
+        (Op::Run, "python"),
+        (Op::Check, "certify"),
+    ] {
+        for key in fields.split_whitespace() {
+            properties[key] = SPECS[&op]["properties"][key].clone();
+        }
+    }
     json!({
         "type":"object",
-        "description":"Send {} to resume. Share a root and area, use a distinct agent and give each record a short title. Use guide for examples or schema for more options. Trusted local code only.",
-        "properties":{
-            "op":{"type":"string","examples":PRIMARY,"default":"context","description":"context, search, read, write, edit, run, check or export"},
-            "root":{"type":"string","description":"Investigation ID when several are open"},
-            "id":{"type":"string","description":"Record ID, e.g. @1"},
-            "revision":{"type":"integer","minimum":1,"description":"Current revision for edits or execution of saved records"},
-            "query":{"type":"string"},"budget":SPECS[&Op::Read]["properties"]["budget"],
-            "detail":{"type":"boolean","description":"Return the full record"},
-            "objective":{"type":"string","description":"Start another investigation with this title"},
-            "agent":write["agent"],"area":write["area"],"title":write["title"],
-            "role":write["role"],"related":write["related"],"inputs":write["inputs"],
-            "links":write["links"],"content":{"type":"string"},
-            "kind":{"type":"string","examples":PRIMITIVES,"description":"Defaults to document, inferred from content fields"},
-            "formal":{"type":"string","description":"Lean proposition"},"proves":{"type":"string","description":"ID of target statement"},
-            "python":{"type":"string","description":"Program to run and save in one step"},
-            "lean":{"type":"string","description":"Lean declarations to save or check"},
-            "append":{"type":"string"},"certify":{"type":"boolean","description":"Use on check for fresh verification before export"}
-        },
+        "description":"Send {} to resume or {\"op\":\"open\",\"objective\":\"...\"} to create or join by title. Use {\"op\":\"guide\"} for examples or {\"op\":\"schema\",\"for\":\"write\"} for all fields of an operation.",
+        "properties":properties,
         "additionalProperties":true
     })
 }
@@ -37,26 +39,20 @@ pub fn guide() -> Value {
     json!({
         "operations":PRIMARY,"kinds":PRIMITIVES,
         "workflow":[
-            "Send {} for a handoff. Share one root per conjecture. Set a stable agent name per contributor. Use write with objective only for a new investigation.",
-            "Check areas before starting. Reuse a short area for each line of inquiry and give every record a descriptive title. Open its contextRequest to see the work already done.",
-            "Start an approach. Link related work to it. Use inputs for evidence that should go stale on change. Keep a handoff updated with the finding, obstacle and next step.",
-            "Write with content for prose, formal for a statement, or proves/refutes and content for a proof. Roles, tags and scope are optional.",
-            "Edit by ID and current revision. Use addLinks and removeLinks to preserve unrelated dependencies. Read with detail:true for the full record.",
-            "Run trusted programs only. Inputs and results are saved. Lean and programs have local privileges.",
-            "Check a statement to validate its type. A checked proof of the objective locks the target. Use certify:true on a proof check before export. Inspect direction, root and assumptions.",
-            "Send {\"op\":\"schema\",\"for\":\"write\"} to see write options. Send {\"op\":\"schema\"} to discover advanced operations.",
-            "The examples assume a new investigation. Replace ROOT with the returned UUID. Use the actual record IDs, revisions and observed results."
+            "Send {} to resume, or open with an objective to join by exact title. Share a root per conjecture. Follow an area's contextRequest before adding work.",
+            "Use a stable agent name and a specific title. Link related work with related and dependencies with inputs. Update the area's handoff by id and revision.",
+            "Run only trusted code. Programs and Lean have local privileges. Validate statements with check. Certify proofs before export and inspect the target and assumptions.",
+            "For options send {\"op\":\"schema\",\"for\":\"write\"}. In this example replace ROOT, IDs and revisions with returned values. Confirm results before recording them."
         ],
         "examples":[
-            {"op":"write","agent":"lead","objective":"Sum of consecutive naturals","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
-            {"op":"write","root":"ROOT","agent":"lead","area":"Pairing","role":"approach","title":"Regroup the two copies of n","content":"Compare n + (n + 1) with 2n + 1.","related":["ROOT"]},
-            {"op":"run","root":"ROOT","agent":"lab","area":"Pairing","title":"Compare the first twelve sums","related":["@1"],"python":"print(all(n+(n+1) == 2*n+1 for n in range(12)))"},
-            {"op":"write","root":"ROOT","agent":"lab","role":"observation","title":"All twelve sums agree","inputs":["@2"],"scope":"0 ≤ n < 12","content":"The finite check returned True."},
-            {"op":"write","root":"ROOT","agent":"lab","area":"Pairing","role":"handoff","title":"Prove the general identity","related":["@1","@3"],"content":"The sample agrees. The general case remains open. Expand 2*n, then reassociate."},
+            {"op":"write","agent":"lead","objective":"Consecutive sums","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
+            {"op":"write","root":"ROOT","agent":"lead","area":"Pairing","role":"approach","title":"Group the two copies of n","content":"Expand 2*n and reassociate.","related":["ROOT"]},
+            {"op":"run","root":"ROOT","agent":"lab","title":"Test twelve sums","related":["@1"],"python":"print(all(n+(n+1) == 2*n+1 for n in range(12)))"},
+            {"op":"write","root":"ROOT","agent":"lab","role":"handoff","title":"Prove the identity","related":["@1"],"inputs":["@2"],"content":"The first twelve cases agree. Prove the general case by regrouping."},
             {"op":"context","root":"ROOT","area":"Pairing"},
-            {"op":"check","root":"ROOT","agent":"algebra","area":"Pairing","title":"Expand and reassociate","proves":"ROOT","related":["@1"],"content":"intro n\nrw [Nat.two_mul, Nat.add_assoc]","certify":true},
-            {"op":"export","root":"ROOT","id":"@5","revision":1},
-            {"op":"edit","root":"ROOT","agent":"algebra","id":"@4","revision":1,"title":"Review the proof of the general identity","content":"The argument is in @5. Verify its target and assumptions before reuse.","related":["@5"]}
+            {"op":"check","root":"ROOT","agent":"algebra","title":"Expand and reassociate","proves":"ROOT","related":["@1"],"content":"intro n\nrw [Nat.two_mul, Nat.add_assoc]","certify":true},
+            {"op":"export","root":"ROOT","id":"@4","revision":1},
+            {"op":"edit","root":"ROOT","agent":"algebra","id":"@3","revision":1,"title":"Review the identity","content":"Review the target and assumptions of @4.","related":["@4"]}
         ]
     })
 }

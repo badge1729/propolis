@@ -44,9 +44,12 @@ CREATE TABLE sealed(
 
 const INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS root_heads ON heads(root,id,revision) WHERE id=root;
+CREATE INDEX IF NOT EXISTS numbered_heads ON heads(root, length(ltrim(id,'@0')), ltrim(id,'@0'))
+    WHERE substr(id,1,2) GLOB '@[0-9]';
 CREATE INDEX IF NOT EXISTS activity ON events(root,seq);
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(lane,status);
 CREATE INDEX IF NOT EXISTS jobs_subject ON jobs(root,subject,version);
+CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(root) WHERE status IN ('queued','starting','running');
 CREATE INDEX IF NOT EXISTS certificates ON jobs(
     root,subject,version,json_extract(metadata,'$.epoch'),json_extract(metadata,'$.environment')
 ) WHERE lane='lean' AND status='finished'
@@ -64,7 +67,7 @@ impl Store {
         self.db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.transaction()?;
         if version == 0 {
             tx.execute_batch(TABLES)?;
         }

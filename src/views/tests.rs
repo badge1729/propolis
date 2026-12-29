@@ -226,6 +226,47 @@ fn context_preserves_goal_and_focused_premises_through_unrelated_activity() -> R
 }
 
 #[test]
+fn a_busy_area_cannot_bury_the_handoff_or_verification_warnings() -> Result<()> {
+    let mut rows = example();
+    rows.push(
+        json!({"id":"@8","kind":"handoff","area":"Parity","revision":1,
+        "title":"Find the even factor","content":"Check the parity obligation.",
+        "links":[{"id":"@1","rel":"related","revision":1,"version":1}]}),
+    );
+    rows.push(
+        json!({"id":"@9","kind":"experiment","area":"Parity","status":"stale",
+        "legacy_result":{"output":"Do not present this old run."}}),
+    );
+    for id in 10..130 {
+        rows.push(
+            json!({"id":format!("@{id}"),"kind":"experiment","status":"finished",
+            "area":"Sampling","revision":1,"title":"Another sample",
+            "result":{"output":"Finite evidence.".repeat(25)}}),
+        );
+    }
+    let view = query(
+        Path::new("."),
+        &json!({"op":"context","root":"root"}),
+        &rows,
+        &[],
+    )?;
+    assert!(view.to_string().chars().count() <= 4096);
+    assert_eq!(view["target"], rows[0]["formal"]);
+    assert_eq!(view["handoffs"][0]["id"], "@8");
+    assert_eq!(
+        view["handoffs"][0]["links"][0]["readRequest"]["revision"],
+        2
+    );
+    assert_eq!(view["needsAttention"][0]["id"], "@9");
+    assert!(view["needsAttention"][0]["output"].is_null());
+    assert_eq!(view["openStatements"][0]["id"], "@1");
+    assert_eq!(view["negativeFindings"][0]["id"], "@3");
+    assert_eq!(view["reviews"][0]["evidence"], "opinion");
+    assert_eq!(view["truncated"], true);
+    Ok(())
+}
+
+#[test]
 fn browse_and_read_requests_use_primitive_kinds_and_keep_the_filter() -> Result<()> {
     let records = example();
     let c = query(
@@ -250,7 +291,7 @@ fn browse_and_read_requests_use_primitive_kinds_and_keep_the_filter() -> Result<
     for (kind, total) in [("program", 1), ("statement", 2), ("proof", 1)] {
         let hits = query(
             Path::new("."),
-            &json!({"op":"find","root":"root","kind":kind}),
+            &json!({"op":"search","root":"root","kind":kind}),
             &records,
             &[],
         )?;
@@ -271,7 +312,10 @@ fn only_fresh_replays_offer_an_export() -> Result<()> {
     );
     let q = json!({"op":"context","root":"root"});
     let pending = query(Path::new("."), &q, &records, &[])?;
-    assert_eq!(pending["solutions"][0]["nextRequest"]["op"], "certify");
+    assert_eq!(
+        pending["solutions"][0]["nextRequest"],
+        json!({"root":"root","op":"check","id":"@8","revision":2,"certify":true})
+    );
     records[8]["check"] = json!({"verification":{"freshReplay":true,"root":true}});
     let ready = query(Path::new("."), &q, &records, &[])?;
     assert_eq!(
@@ -328,7 +372,7 @@ fn search_prioritizes_current_declarations_and_excludes_hidden_sources() -> Resu
         fs::write(dir.path().join(d).join("Test.lean"), "consecutive_even")?;
     }
     let records = example();
-    let q = json!({"op":"find","root":"root","query":"consecutive even","limit":1});
+    let q = json!({"op":"search","root":"root","query":"consecutive even","limit":1});
     let first = query(dir.path(), &q, &records, &[])?;
     assert_eq!(first["total"], 2);
     assert_eq!(first["hits"][0]["pin"], json!({"id":"@6","revision":3}));
@@ -338,7 +382,7 @@ fn search_prioritizes_current_declarations_and_excludes_hidden_sources() -> Resu
     assert_eq!(second["hits"][0]["leadOnly"], true);
     let old = query(
         dir.path(),
-        &json!({"op":"find","root":"root","query":"thirty cases"}),
+        &json!({"op":"search","root":"root","query":"thirty cases"}),
         &records,
         &[],
     )?;
@@ -367,7 +411,7 @@ fn source_search_ranks_names_and_signatures_ahead_of_mentions() -> Result<()> {
     let find = |q: &str| {
         query(
             dir.path(),
-            &json!({"op":"find","query":q,"limit":1}),
+            &json!({"op":"search","query":q,"limit":1}),
             &[],
             &[],
         )
@@ -432,7 +476,7 @@ fn cross_investigation_library_and_stale_search_never_issue_pins() -> Result<()>
     records[6]["stale"] = json!(true);
     let hits = query(
         Path::new("."),
-        &json!({"op":"find","root":"root","query":"consecutive","projectFiles":false}),
+        &json!({"op":"search","root":"root","query":"consecutive","projectFiles":false}),
         &records,
         &[],
     )?;

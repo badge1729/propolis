@@ -15,22 +15,16 @@ const paths={
   agent:'M16 8a4 4 0 11-8 0 4 4 0 118 0M4 20a8 6.5 0 0116 0',
   agents:'M13 8a3.5 3.5 0 11-7 0 3.5 3.5 0 117 0M2 19a7 5.5 0 0115 0M16 5a3 3 0 010 6M18 14q4 1 4 5',
   wrap:'M4 6h16M4 12h13a3 3 0 010 6h-5m3-3-3 3 3 3M4 18h4',
-  doc:'M5 3.5h14v17H5zM9 9h6M9 13h5',
-  arrow:'M5 12h14M13 6l6 6-6 6',
   layers:'M3 8l9-5 9 5-9 5zM3 12l9 5 9-5M3 16l9 5 9-5',
   fold:'M5 9l7-6 7 6M5 15l7 6 7-6',
-  open:'M21 12a9 9 0 11-18 0 9 9 0 1118 0M14.4 12a2.4 2.4 0 11-4.8 0 2.4 2.4 0 114.8 0',
   history:'M3 10a9 9 0 11.7 6M3 4v6h6m3-3v5l3 2',
   workspace:'M8 3h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 8v4M6.5 16v-4h11v4',
-  activity:'M3 5v5h5M3.5 10A9 9 0 112.9 15M12 7v5l3 2',
   target:'M21 12a9 9 0 11-18 0 9 9 0 1118 0M16 12a4 4 0 11-8 0 4 4 0 118 0',
-  verified:'M21 12a9 9 0 11-18 0 9 9 0 1118 0M8 12l2.7 2.7L16 9',
   fit:'M3 9V4h5M16 4h5v5M21 15v5h-5M3 15v5h5',
   plus:'M5 12h14M12 5v14',minus:'M5 12h14',
   left:'M14 5l-7 7 7 7',
   map:'M10 6a3 3 0 11-6 0 3 3 0 116 0M20 11a3 3 0 11-6 0 3 3 0 116 0M10 18a3 3 0 11-6 0 3 3 0 116 0M9.6 7.5l4.5 2.3m.5 3L9.4 16',
-  down:'M6 9l6 6 6-6',right:'M9 6l6 6-6 6',up:'M6 15l6-6 6 6',
-  expand:'M7 4h13v13M20 4L4 20',
+  down:'M6 9l6 6 6-6',right:'M9 6l6 6-6 6',
   close:'M6 6l12 12M18 6L6 18',check:'M4 12l5 5L20 6',
   settings:'M10 2.7h4l.8 2.5 2.3 1.3 2.6-.5 2 3.5-1.8 2v2l1.7 1.7-2 3.4-2.5-.5-2.4 1.4-.7 2.1h-4l-.7-2.1-2.4-1.4-2.5.5-2-3.4L4 13.4v-2L2.3 9.5l2-3.5 2.6.5 2.3-1.3ZM15.4 12a3.4 3.4 0 11-6.8 0 3.4 3.4 0 116.8 0',
   file:'M5 2.5h9L19.5 8v13.5H5zM14 3v5h5M9 12h6m-6 4h4',
@@ -58,7 +52,7 @@ const state={root:'',goal:'',links:false,inspect:'',agent:'',area:'',type:'',gro
   contrast:get('contrast')==='1',seconds:get('seconds')==='1',reverse:false};
 const view=mapViewport(paintControls);
 const closedGroups=new Set(),past=[],future=[];
-let data,info,items=[],goals=[],agents=[],index,online=true,selected,drawer,paneHistory=[];
+let data,info,catalog={},items=[],goals=[],agents=[],index,online=true,selected,drawer,paneHistory=[];
 const host=window.chrome?.webview;
 const controls=mountControls($('#controls'),{
   paths,matches,
@@ -90,14 +84,15 @@ const controls=mountControls($('#controls'),{
 const sizePanels=setupPanels($('#app'),state,get,set);
 const hideHint=setupHints($('#hint'),controls.showHint);
 const agentName=a=>!a?'Unknown':/^[0-9a-f]{8}$/.test(a)?(a===data.agent?'Lead':String(a).slice(0,6)):String(a);
-const itemName=i=>i?displayTitle(i,index.byId):'Untitled';
+const itemName=i=>i?.displayName||'Untitled';
 const recordId=i=>/^[@#]/.test(i.id)?i.id:'';
 const tagName=i=>i.tag?.replaceAll('_',' ')||'';
 const labels={problem:'Problem',statement:'Statement',definition:'Definition',argument:'Argument',
   proof:'Proof',observation:'Observation',approach:'Approach',construction:'Construction',
   reference:'Reference',review:'Review',handoff:'Handoff',note:'Note'};
 const kind=i=>labels[i.type]||({lean:'Lean',text:'Note',artifact:'Artifact',python:'Python',javascript:'JavaScript',shell:'Shell',rust:'Rust',draft:'Notebook',goal:'Goal'})[i.kind]||'Item';
-const statusName=s=>({unchecked:'Unchecked',error:'Error',finished:'Finished',completed:'Completed',replayed:'Replayed',checked:'Checked',interrupted:'Unfinished',timeout:'Timed out',queued:'Queued',checking:'Checking',saved:'Saved',open:'Open',pending:'Pending',repair:'Repair',failed:'Failed',limited:'Limited',running:'Running',stale:'Stale',exploring:'Exploring',starting:'Starting',cancelled:'Cancelled',certified:'Certified',proved:'Proved',refuted:'Refuted',conditional:'Conditional',blocked:'Blocked',draft:'Draft',conflict:'Conflict',superseded:'Superseded'})[s]||s||'Saved';
+const statusName=s=>({interrupted:'Unfinished',timeout:'Timed out'})[s]||
+  (s?s[0].toUpperCase()+s.slice(1):'Saved');
 const time=at=>!at||isNaN(Date.parse(at))?'—':new Date(at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',...(state.seconds?{second:'2-digit'}:{})});
 const date=at=>!at||isNaN(Date.parse(at))?'':new Date(at).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
 function chip(s){
@@ -115,15 +110,16 @@ const list=xs=>xs.map(x=>esc(x.name??x)).join(', ');
 function prepare(){
   index=graph(data);
   ({items,goals}=index);
-  index.network=mapConnections(index);
+  index.summary=activitySummary(items);
+  for(const item of items)item.displayName=displayTitle(item,index.byId);
   agents=[...new Set([data.agent,...items.map(i=>i.agent)].filter(Boolean))].sort();
   resolveSelection();
 }
 // Navigation changes the selection without rebuilding the snapshot graph.
 function resolveSelection(){
-  selected=goals.find(g=>g.id===state.goal)||goals.find(g=>g.id===data.root)||goals[0];
+  const goal=index.byId.get(state.goal);
+  selected=goal?.kind==='draft'?goal:index.byId.get(data.root)||goals[0];
   if(!index.byId.has(state.inspect))state.inspect='';
-
 }
 
 const reduceMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -163,7 +159,7 @@ function navigate(id,mode='document',remember=true,goal,position){
     future.length=0;
   }
   if(goal!==undefined)state.goal=goal;
-  else if(goals.some(g=>g.id===id))state.goal=id;
+  else if(index.byId.get(id)?.kind==='draft')state.goal=id;
   state.inspect=id;
   state.links=links;
   state.mode=mode;
@@ -212,8 +208,14 @@ function render(){
   if(!painted)requestAnimationFrame(()=>app.classList.add('ready'));
   $('#notice').textContent=info.connecting?'Connecting…':!online?'Source unavailable. Reconnecting… Choose another workspace to switch.':data.fault||
     (data.truncated?'Some earlier records are unavailable.':'');
+  // Reuse the same filtered rows and sidebar markup while navigating.
+  const key=JSON.stringify([state.groupBy,state.area,state.type,state.agent]);
+  if(index.list?.key!==key){
+    const visible=items.filter(matching);
+    index.list={key,visible,groups:organize(visible,state.groupBy)};
+  }
   if(state.mode==='map'&&!matching(index.byId.get(chosen())||{})){
-    state.inspect=items.find(matching)?.id||'';
+    state.inspect=index.list.visible[0]?.id||'';
   }
   explorer();
   if(state.mode==='document'&&!state.inspect)state.inspect=chosen()||'';
@@ -241,11 +243,8 @@ function matching(i){
   return (!state.area||workArea(i)===state.area)&&(!state.type||kind(i)===state.type)&&(!state.agent||state.agent===i.agent);
 }
 let moveSelection,moveNavigation;
-function explorer(){
-  const groups=organize(items.filter(matching),state.groupBy);
-  const action=(act,label,ico)=>button(act,icon(ico,17)+'<span>'+esc(label)+'</span>',label,'navitem');
-  const filter=state.type||state.agent||state.area;
-  const folder=groups.map(({id,name,rows})=>{
+function folders(groups){
+  return groups.map(({id,name,rows})=>{
     const byAgent=id.startsWith('agent:');
     const label=byAgent?agentName(name):name;
     const symbol=byAgent?avatar(name):icon(id==='objective'?'target':'folder',16);
@@ -262,6 +261,11 @@ function explorer(){
     }).join('');
     return '<section class="tree-group">'+group+'<div class="branch"><div>'+files+'</div></div></section>';
   }).join('');
+}
+function explorer(){
+  const action=(act,label,ico)=>button(act,icon(ico,17)+'<span>'+esc(label)+'</span>',label,'navitem');
+  const filter=state.type||state.agent||state.area;
+  const folder=index.list.html??=folders(index.list.groups);
   const panel=$('#explorer');
   updateSection(panel,`<div class="brand"><img src="mark.svg" width="20" height="25" alt="">Propolis${slot('brand')}</div>
     <nav><div class="selection" data-slot="sidebar" id="nav-selection" aria-hidden="true"></div>
@@ -328,7 +332,7 @@ function mapCard(id,relation){
   return {html,label};
 }
 function renderMap(doc){
-  const visible=items.filter(matching);
+  const {visible,key}=index.list;
   if(!visible.length){
     view.disconnect();
     updateSection(doc,'<article class="empty">'+icon('map',28)+'<h1>'+
@@ -336,6 +340,7 @@ function renderMap(doc){
       (items.length?button('clear','Clear filters','Clear filters','small'):'Proofs and their inputs will appear here as agents write.')+'</article>');
     return;
   }
+  index.network??=mapConnections(index);
   const id=chosen(),count=index.network.near.get(id)?.size||0;
   updateSection(doc,`<div class="map-bar">${slot('map-mode')}${slot('map')}</div>
     <div id="plane" tabindex="0" aria-label="Research map. Arrow keys pan, plus and minus zoom, zero fits the map. Select a card to trace its links."><div id="layer"></div></div>
@@ -344,7 +349,7 @@ function renderMap(doc){
     (count?count+' linked document'+(count===1?'':'s')+' · All references':'No direct links for this document'):
     visible.length+' of '+items.length+' documents · '+(state.groupBy==='agent'?'By agent':'By work area');
   view.show($('#plane'),{items:visible,by:state.groupBy,root:data.root,id,focus:state.links,card:mapCard,
-    filter:JSON.stringify([state.agent,state.area,state.type]),...index.network});
+    filter:key,...index.network});
 }
 
 function inspector(){
@@ -353,7 +358,7 @@ function inspector(){
     <div class="inspector-scroll"><div id="summary"></div><div id="dependencies"></div>
     <div id="checks"></div><div id="people"></div></div>`);
   const current=index.byId.get(chosen());
-  const {attention,running,checked,counts}=activitySummary(items);
+  const {attention,running,checked,counts}=index.summary;
   const heading=(name,n)=>'<h3>'+esc(name)+(n==null?'':'<small>'+n+'</small>')+'</h3>';
   const section=body=>body?'<section>'+body+'</section>':'';
   const queue=(name,rows)=>rows.length?section(heading(name,rows.length)+rows.map(item=>
@@ -416,7 +421,7 @@ function sourceBlock(i){
     ${i.prose&&i.prose!==i.research&&i.prose!==i.title?prose(i.prose,index.byId):''}
     ${i.scope?'<h3>Scope</h3><p class="prose">'+esc(i.scope)+'</p>':''}
     ${i.imports?.length?'<h3>Modules</h3><p>'+list(i.imports)+'</p>':''}
-    ${text&&!i.synthetic?`<section class="editor">${i.kind==='text'?prose(text,index.byId):
+    ${text?`<section class="editor">${i.kind==='text'?prose(text,index.byId):
       `<div class="editorbar">${fileIcon(i)}<span${origin}>${esc(label)}</span>${slot('code',i.id)}</div>${renderSource(text,i.kind)}`}</section>`:''}
     ${previous&&!i.stale?'<p class="flag">This '+(notebook?'draft':'revision')+' passed an earlier check. Recheck it in this session to confirm.</p>':''}
     ${i.result?.output?`<h3>${i.archived?'Archived output':'Output'}</h3><pre>${esc(i.result.output)}</pre>`:''}
@@ -443,7 +448,7 @@ function evidence(i){
   return text?'<h3>'+(verification?'Lean verification':'Experiment details')+'</h3><pre>'+esc(text)+'</pre>':'';
 }
 function objective(){
-  const sections=organize(items.filter(i=>i.id!==data.root&&matching(i)),state.groupBy).map(({name,rows})=>{
+  const sections=index.list.groups.filter(g=>g.id!=='objective').map(({name,rows})=>{
     return '<h3>'+esc(name)+' · '+rows.length+'</h3>'+rows.map(i=>{
       const meta=[kind(i),recordId(i),i.agent&&agentName(i.agent),tagName(i)].filter(Boolean).join(' · ');
       const preview=i.type==='handoff'?'<span class="brief">'+esc(i.content?.slice(0,320))+'</span>':'';
@@ -460,8 +465,7 @@ function documentPage(i){
   if(!i)return `<article class="empty">${icon('workspace',28)}<h1>${data.saved?'No saved documents':data.root?'Workspace ready':'Waiting for a session'}</h1>
     <p>${esc(data.objective||(data.saved?'This workspace has no recorded proofs, notes or experiments.':data.root?'New proofs, notes and experiments will appear here.':'Start work in this project or select another workspace.'))}</p>
     ${button('sessions','Choose workspace','Choose workspace','small')}</article>`;
-  const goal=goals.find(g=>g.id===i.id);
-  const focus=goal?.research||goal?.focus||i.proposition;
+  const focus=i.research||i.proposition;
   return `<article><div class="titleline"><h1>${esc(itemName(i))}</h1>
     ${i.kind==='text'?slot('note',i.id):''}</div>
     <div class="meta">${chip(stage(i))}
@@ -478,8 +482,8 @@ function documentPage(i){
     ${sourceBlock(i)}${state.right?'':connections(i)}</article>`;
 }
 function activity(){
-  const log=activityEvents(data,index);
-  if(state.reverse)log.reverse();
+  const events=index.events??=activityEvents(data,index);
+  const log=state.reverse?events.toReversed():events;
   let day='';
   const rows=log.filter(e=>(!state.agent||e.who===state.agent)&&(!state.area||e.item&&workArea(e.item)===state.area)&&
     (!state.type||e.item&&kind(e.item)===state.type)).map(e=>{
@@ -598,32 +602,30 @@ function showDrawer(){
       break;
     case 'sessions':{
       title='Workspaces';
-      const sessions=info.sessions??[];
+      const sessions=catalog.sessions??[];
       const following=state.root==='waiting'||!state.root&&!!info.live;
       const rows=sessions.map(s=>{
-        const active=state.root===s.selector||following&&(info.live?.selector?s.selector===info.live.selector:s.local)||
-          state.root.startsWith('live:')&&s.selector.startsWith(state.root+':')&&s.agent===data.agent;
-        const details=[s.project,[s.source,s.pid].filter(Boolean).join(' '),s.agent,s.memory?'In memory':'',s.pending?'Checking':'']
+        const active=state.root===s.selector||following&&s.selector===info.live?.selector;
+        const details=[s.project,s.source,s.agent,s.pending?'Checking':'']
           .filter(Boolean).join(' · ');
         return link('root',s.selector,s.title||s.project,details,active);
       });
-      const watching=info.watching??[];
+      const watching=catalog.watching??[];
       if(!sessions.some(s=>s.local)&&!watching.length){
-        rows.unshift(link('root','waiting',info.live?.objective||info.live?.target||
-          (info.embedded?'Follow this agent':'Follow local session'),info.project,following));
+        rows.unshift(link('root','waiting',info.live?.objective||'Follow local session',info.project,following));
       }
       body=(rows.length?'<h3>Live sessions</h3>'+rows.join(''):'')+
         (watching.length?'<h3>Research workspaces</h3>'+watching.map(r=>
           link('root',r.selector,r.title||r.project,[r.project,r.agent,time(r.updated)].filter(Boolean).join(' · '),
             state.root===r.selector||following&&info.live?.selector===r.selector)
         ).join(''):'')+
-        (info.saved?.length?'<h3>Saved · '+esc(info.project)+'</h3>'+info.saved.map(r=>
-          link('root',r.root,r.objective||r.target||r.root,date(r.updated),data.saved&&r.root===data.root)).join(''):'');
+        (catalog.saved?.length?'<h3>Saved · '+esc(info.project)+'</h3>'+catalog.saved.map(r=>
+          link('root',r.root,r.objective||r.root,date(r.updated),data.saved&&r.root===data.root)).join(''):'');
       break;
     }
     case 'goals':
       title='Notebooks';
-      body=goals.map(x=>link('choose',x.id,x.title||x.focus||x.id,statusName(x.status),x.id===selected?.id)).join('');
+      body=goals.map(x=>link('choose',x.id,itemName(x),statusName(x.status),x.id===selected?.id)).join('');
       break;
     case 'filters':
       title='Filter workspace';
@@ -790,12 +792,8 @@ function changesSince(previous){
 let painted=false;
 function receive(snapshot){
   if(snapshot.type==='sessions'){
-    if(info){
-      info.sessions=snapshot.sessions;
-      info.watching=snapshot.watching;
-      if(snapshot.saved)info.saved=snapshot.saved;
-      if(drawer?.type==='sessions')render();
-    }
+    catalog=snapshot;
+    if(info&&drawer?.type==='sessions')render();
     return;
   }
   if(snapshot.type==='offline'){

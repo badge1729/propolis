@@ -13,6 +13,8 @@ use std::{
     sync::Arc,
 };
 
+mod setup;
+
 #[derive(Parser)]
 #[command(
     version,
@@ -34,10 +36,27 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct Session {
+    /// Default investigation for this client. An explicit request root takes precedence.
+    #[arg(long, conflicts_with = "memory")]
+    root: Option<uuid::Uuid>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create a project directory and add a Lean pin if missing.
     Init { dir: Option<PathBuf> },
+    /// Start or resume an investigation by exact title. With no title, show current work.
+    Open { objective: Option<String> },
+    /// Set up an optional tool for the current user.
+    Setup { tool: setup::Tool },
+    /// Replace this installation with a checksum-verified GitHub release.
+    Update {
+        /// Pin a particular release instead of using the latest.
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// Show example requests and workspace conventions.
     Guide,
     /// Report the selected Lean environment and project service.
@@ -49,13 +68,15 @@ enum Command {
     /// Print the JSON request schema used by MCP.
     Schema,
     /// Read one JSON request per line on stdin, returning replies in order.
-    Agent,
+    Agent(Session),
     /// Start an MCP stdio server exposing propolis_run.
-    Mcp,
+    Mcp(Session),
     /// Print an MCP client configuration for this project and agent.
-    Config,
+    Config(Session),
     /// Send one JSON object, from the command line or stdin (-).
     Request {
+        #[command(flatten)]
+        session: Session,
         #[arg(default_value = "-")]
         json: String,
     },
@@ -74,6 +95,9 @@ enum Command {
     Demo,
     /// Open the read-only Windows desktop.
     Ui {
+        /// Include projects under this trusted research directory.
+        #[arg(long)]
+        library: Option<PathBuf>,
         /// Save an offscreen view to a PNG and exit.
         #[arg(long)]
         capture: Option<PathBuf>,
@@ -132,7 +156,7 @@ fn init(project: &Path) -> Result<()> {
     print_json(&json!({"project":name,"created":created}))
 }
 
-fn config(project: &Path, agent: Option<String>, memory: bool) -> Result<()> {
+fn config(project: &Path, agent: Option<String>, memory: bool, session: Session) -> Result<()> {
     let mut args = vec![
         json!("mcp"),
         json!("--project"),
@@ -143,6 +167,9 @@ fn config(project: &Path, agent: Option<String>, memory: bool) -> Result<()> {
     }
     if let Some(agent) = agent {
         args.extend([json!("--agent"), json!(agent)]);
+    }
+    if let Some(root) = session.root {
+        args.extend([json!("--root"), json!(root)]);
     }
     let value = json!({"mcpServers":{"propolis-workspace":{
         "command":json_path(&env::current_exe()?)?,"args":args
@@ -173,10 +200,7 @@ fn decode(text: String) -> Result<Value> {
 }
 
 fn in_memory_demo(project: &Path) -> Result<Value> {
-    let workspace = Workspace::open(&transport::project_path(project)?, true)?;
-    let result = propolis::demo(&workspace);
-    workspace.shutdown();
-    result
+    propolis::demo(&Workspace::open(&transport::project_path(project)?, true)?)
 }
 
 fn doctor(project: &Path, check: bool) -> Result<()> {
@@ -219,62 +243,89 @@ fn json_lines(client: &Client) -> Result<()> {
     Ok(())
 }
 
-fn one(client: &Client, command: Command) -> Result<()> {
-    let q = match command {
-        Command::Request { json } => decode(json)?,
-        Command::List => json!({"op":"list"}),
-        Command::Status { root: Some(root) } => json!({"op":"context","root":root}),
-        Command::Status { root: None } => json!({}),
-        _ => unreachable!(),
-    };
-    let answer = client.call(q)?;
-    print_json(&answer)
-}
-
 fn run(cli: Cli) -> Result<()> {
     if cli.memory {
         ensure!(
             !matches!(
                 cli.command,
-                Command::Serve { .. } | Command::Stop | Command::Init { .. } | Command::Ui { .. }
+                Command::Serve { .. }
+                    | Command::Stop
+                    | Command::Init { .. }
+                    | Command::Ui { .. }
+                    | Command::Open { .. }
+                    | Command::Setup { .. }
+                    | Command::Update { .. }
             ),
             "This command requires a persistent project"
         );
     }
-    if let Command::Init { dir } = cli.command {
-        ensure!(
-            dir.is_none() || cli.project.is_none(),
-            "Specify only one project directory"
-        );
-        return init(&dir.or(cli.project).unwrap_or(env::current_dir()?));
-    }
+    let explicit = cli.project.is_some();
     let project = match cli.project {
         Some(path) => path,
+        None if matches!(cli.command, Command::Init { .. }) => env::current_dir()?,
         None => default_project()?,
     };
+    let client = || -> Result<Client> {
+        let client = Client::new(&project, cli.memory, cli.agent.clone())?;
+        if cli.memory {
+            Ok(client)
+        } else {
+            Ok(client.with_autostart(env::current_exe()?))
+        }
+    };
     match cli.command {
+        Command::Init { dir } => {
+            ensure!(
+                dir.is_none() || !explicit,
+                "Specify only one project directory"
+            );
+            init(dir.as_deref().unwrap_or(&project))
+        }
+        Command::Open { objective } => {
+            let mut request = json!({});
+            if let Some(title) = objective {
+                ensure!(!title.trim().is_empty(), "Give the investigation a title");
+                request = json!({"op":"open","objective":title});
+            }
+            let path = json_path(&std::path::absolute(&project)?)?;
+            fs::create_dir_all(&project)?;
+            let mut context = client()?.call(request)?;
+            context["project"] = path;
+            if let Some(root) = context["root"].as_str() {
+                context["agentArgs"] =
+                    json!(["agent", "--project", context["project"], "--root", root]);
+                context["hint"] = json!(
+                    "Send JSON lines with a distinct --agent NAME. Read the relevant area's contextRequest first. Use propolis guide for examples."
+                );
+            }
+            print_json(&context)
+        }
+        Command::Setup { tool } => print_json(&setup::install(tool, &project)?),
+        Command::Update { version } => print_json(&setup::update(version)?),
         Command::Guide => print_json(&propolis::guide()),
         Command::Doctor { check } => doctor(&project, check),
         Command::Schema => print_json(&propolis::schema()),
-        Command::Config => config(&project, cli.agent, cli.memory),
-        Command::Ui { capture } => desktop::launch(&project, capture.as_deref()),
+        Command::Config(session) => config(&project, cli.agent, cli.memory, session),
+        Command::Ui { capture, library } => {
+            desktop::watch(&project, library.as_deref(), capture.as_deref())
+        }
         Command::Serve { auto } => transport::serve(&project, auto),
         Command::Stop => print_json(&transport::stop(&project)?),
         Command::Demo => print_json(&in_memory_demo(&project)?),
-        command => {
-            let client = Client::new(&project, cli.memory, cli.agent)?;
-            let client = Arc::new(if cli.memory {
-                client
-            } else {
-                client.with_autostart(env::current_exe()?)
-            });
-            let result = match command {
-                Command::Agent => json_lines(&client),
-                Command::Mcp => transport::mcp_stdio(client.clone()),
-                other => one(&client, other),
-            };
+        Command::Agent(session) => json_lines(&client()?.with_root(session.root)),
+        Command::Mcp(session) => {
+            let client = Arc::new(client()?.with_root(session.root));
+            let result = transport::mcp_stdio(client.clone());
             client.shutdown();
             result
+        }
+        Command::Request { json, session } => {
+            print_json(&client()?.with_root(session.root).call(decode(json)?)?)
+        }
+        Command::List => print_json(&client()?.call(json!({"op":"list"}))?),
+        Command::Status { root } => {
+            let request = root.map_or(json!({}), |root| json!({"root":root}));
+            print_json(&client()?.call(request)?)
         }
     }
 }
@@ -303,12 +354,26 @@ fn private_stdio() {
 fn main() -> ExitCode {
     #[cfg(windows)]
     private_stdio();
+    // A Windows double click opens the viewer. Redirected shells keep CLI help.
+    #[cfg(windows)]
+    let cli = {
+        use std::io::IsTerminal;
+        if env::args_os().len() == 1 && io::stdin().is_terminal() && io::stdout().is_terminal() {
+            Cli::parse_from(["propolis", "ui"])
+        } else {
+            Cli::parse()
+        }
+    };
+    #[cfg(not(windows))]
     let cli = Cli::parse();
     let startup = matches!(cli.command, Command::Serve { auto: true });
     let shell = matches!(
         cli.command,
         Command::Request { .. }
             | Command::Init { .. }
+            | Command::Open { .. }
+            | Command::Setup { .. }
+            | Command::Update { .. }
             | Command::List
             | Command::Status { .. }
             | Command::Stop

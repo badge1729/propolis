@@ -26,10 +26,40 @@ enum Response {
     Saved(Value),
 }
 
+fn start(db: &Store, root: &str, agent: &str, title: &str) -> Result<()> {
+    let graph = Graph::new(vec![]);
+    let initial = graph.change(db, Op::Start, root, agent, &json!({"title":title}))?;
+    db.append(&initial, "start")
+}
+
 impl Workspace {
+    pub(super) fn open_objective(&self, q: &Value) -> Result<String> {
+        let title = required(q, "objective")?.trim();
+        // Catalog lookup and the first write share the project's single writer
+        // lock. Two agents arriving together must agree on one investigation.
+        let state = self.shared.lock();
+        ensure!(!state.stopping, "Workspace closing");
+        let db = &state.db;
+        let mut matches = db
+            .catalog()?
+            .into_iter()
+            .filter(|r| r.title.trim() == title);
+        if let Some(existing) = matches.next() {
+            ensure!(
+                matches.next().is_none(),
+                "Multiple investigations share this objective. Use list and send context with the selected root."
+            );
+            return Ok(existing.root);
+        }
+        let root = Uuid::new_v4().to_string();
+        start(db, &root, q["agent"].as_str().unwrap_or("main"), title)?;
+        self.shared.ready.notify_all();
+        Ok(root)
+    }
+
     pub(super) fn mutate(&self, op: Op, q: &Value) -> Result<Value> {
         let shared = &self.shared;
-        let checking = matches!(op, Op::Check | Op::Certify | Op::Discharge) || q["check"] == true;
+        let checking = matches!(op, Op::Check | Op::Discharge) || q["check"] == true;
         let env = if checking {
             lean::fingerprint(&shared.project)?
         } else if matches!(op, Op::Edit | Op::Restore) {
@@ -56,15 +86,40 @@ impl Workspace {
         } else {
             select_root(&roots, q)?
         };
-        let graph = Graph::new(db.heads(Some(&root), false)?);
-        let tx = db.db.unchecked_transaction()?;
+        // New records cannot have dependents. Validate their links and inputs
+        // without loading unrelated notes or large attachments. Edits and
+        // reruns still propagate invalidation to existing consumers.
+        let records = match op {
+            Op::Edit | Op::Restore | Op::Run if !inline => db.heads(&root)?,
+            Op::Check | Op::Discharge if !inline => {
+                let mut ids = vec![required(q, "id")?];
+                ids.extend(
+                    q["with"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
+                db.inputs(&root, &ids)?
+            }
+            _ => {
+                let ids: Vec<_> = q["links"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|link| link["id"].as_str())
+                    .collect();
+                db.inputs(&root, &ids)?
+            }
+        };
+        let graph = Graph::new(records);
+        let tx = db.transaction()?;
         if initialize {
             let title = q["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or("Research");
-            let initial = graph.change(db, Op::Start, &root, agent, &json!({"title":title}))?;
-            db.append(&initial, "start")?;
+            start(db, &root, agent, title)?;
         }
         let (subject, changed) = change.subject(db, &graph, &root, inline)?;
         if changed {
@@ -166,8 +221,7 @@ impl Mutation<'_> {
         let record = graph.current(required(q, "id")?)?;
         require_revision(q, record)?;
         if op == Op::Discharge {
-            let rows = graph.enrich(db, self.epoch, self.env)?;
-            let spec = graph.discharge(record, q, &rows)?;
+            let spec = graph.discharge(record, q, db, self.epoch, self.env)?;
             return Ok((graph.change(db, Op::Create, root, agent, &spec)?, true));
         }
         if op != Op::Run {
@@ -180,7 +234,7 @@ impl Mutation<'_> {
         ensure!(
             !prior
                 .as_ref()
-                .is_some_and(|j| crate::jobs::active(&j["status"])),
+                .is_some_and(|j| crate::store::job_active(&j["status"])),
             "Already executing this revision"
         );
         if prior.is_some() || subject.legacy_result.is_some() {
@@ -201,7 +255,7 @@ impl Mutation<'_> {
         if self.op == Op::Run {
             return graph.program(db, subject, q);
         }
-        let certify = self.op == Op::Certify || q["certify"] == true;
+        let certify = q["certify"] == true;
         ensure!(
             !certify || subject.kind == "proof",
             "Only proofs can be certified"

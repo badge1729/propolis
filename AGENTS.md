@@ -1,87 +1,56 @@
 # Working in Propolis
 
-Use the `propolis_run` MCP tool or send one JSON object per line to `propolis agent --project DIR --agent NAME`. Start with `{}` to resume. A first write or inline program opens an investigation automatically. To name a new one explicitly, send `{"op":"write","objective":"Odd squares modulo eight"}`.
+## Start from GitHub
 
-Use trusted projects only. Lean, Lake and programs execute with the local account's privileges. Memory mode discards the database when the client closes. Programs can still modify files.
+Use `propolis` from PATH or `~/.local/bin/propolis` (`$HOME\.local\bin\propolis.exe` on Windows). If missing, download the [shell installer](https://github.com/badge1729/propolis/releases/latest/download/install.sh) or [PowerShell installer](https://github.com/badge1729/propolis/releases/latest/download/install.ps1) into a temporary directory. Review it and run `sh install.sh` or `& .\install.ps1` there. It verifies the downloaded binary's checksum and prints its absolute path. Use that path immediately if the install directory is outside PATH.
 
-## Share a conjecture
+Choose a trusted project directory and one stable title per conjecture. Substitute the actual path and title. The first command creates or resumes the investigation. Use its returned `root` as the UUID in the second command.
 
-1. **Join the investigation.** Send `{}`, find the conjecture and use its `root` UUID on every request. Start a new objective only for a new question. Give each contributor a stable name with `--agent` or the `agent` field.
-2. **Pick a line of inquiry.** Read the root's `areas` and follow a `contextRequest` before repeating work. Reuse the exact `area` name, such as `Parity` or `Boundary cases`. Each entry lists the number of records, up to four authors of current revisions and the most recently edited `approach` and `handoff` IDs when available. These are pointers to inspect. They convey no claim of ownership, activity or verification. If the overview is truncated, increase `budget` or follow `browseRequest`.
-3. **Name and connect the work.** Give each record a short `title` that makes sense in the sidebar, such as “Consecutive products are even”. Put the argument, assumptions and caveats in `content`. Start a line with one `approach` linked to the conjecture. Connect observations, programs, statements, attempts and reviews to the work they address. Reuse that area across agents.
-4. **Leave a useful handoff.** Keep one `handoff` for each line of inquiry. Write the finding, remaining obstacle and next concrete step. Link to the decisive records. Update it by ID and revision when the situation changes. Read and merge a concurrent edit before retrying. Keep independent alternatives separate.
-
-On new records, a single distinct nonempty area among directly linked records supplies the default. Set `area` explicitly for work that spans several areas. Use `area:""` to leave a record ungrouped. To move an existing record, edit its area directly.
-
-For readable notes use short headings, lists, **bold** labels and inline code. In prose, a local ID such as `@3` opens the corresponding document. Add a structured link as well when the connection belongs on the map. Put source in a program or Lean record, and keep raw output out of the handoff.
-
-In a fresh investigation replace `ROOT` with its UUID and `@1` through `@3` with the returned IDs. Record the observation only after confirming the program's output.
-
-```jsonl
-{"op":"write","root":"ROOT","agent":"lead","area":"Parity","role":"approach","title":"Factor the difference of squares","content":"Write (2k+1)² − 1 as 4k(k+1). It suffices to show k(k+1) is even.","links":[{"id":"ROOT","rel":"addresses"}]}
-{"op":"run","root":"ROOT","agent":"lab","title":"Test consecutive products below k = 20","related":["@1"],"python":"print([k for k in range(20) if k*(k+1)%2])"}
-{"op":"write","root":"ROOT","agent":"lab","role":"observation","title":"All twenty products are even","scope":"0 ≤ k < 20","content":"The search returned no exceptions.","inputs":["@2"]}
-{"op":"write","root":"ROOT","agent":"lab","area":"Parity","role":"handoff","title":"Prove parity for arbitrary k","content":"**Finding** The sample passed in @3.\n**Obstacle** A general proof is missing.\n**Next** Split on k modulo two and identify the even factor in @1.","related":["@1","@3"]}
-{"op":"context","root":"ROOT","area":"Parity"}
+```sh
+propolis open "Odd squares modulo eight" --project DIR
+propolis agent --project DIR --root UUID --agent planner
 ```
 
-Use `related` for navigation and `inputs` when a result depends on specific data. For a review use `"links":[{"rel":"reviews","id":"@3"}]`. Use the `blocks` relation to identify what an obstacle prevents. A prose observation, review or handoff never certifies a claim. For a complete linked example, send `{"op":"guide"}`.
+The CLI saves work automatically. No clone, compiler, desktop or MCP setup is needed for notes. Optional commands include `propolis setup codex` or `propolis setup claude` for future discovery, `propolis setup lean` for proof checking, and `propolis update` for a new release.
 
-## Everyday work
+## Join before writing
 
-| Operation | Example |
-| --- | --- |
-| `context` | `{"op":"context","id":"@3","budget":4096}` |
-| `search` | `{"op":"search","query":"consecutive even"}` |
-| `read` | `{"op":"read","id":"@1"}` |
-| `write` | `{"op":"write","area":"Parity","role":"approach","title":"Pair consecutive terms","content":"Each pair has an even factor."}` |
-| `edit` | `{"op":"edit","id":"@1","revision":1,"append":"Check the endpoints."}` |
-| `run` | `{"op":"run","area":"Parity","title":"Odd squares modulo eight","python":"print([n*n%8 for n in range(1,20,2)])"}` |
-| `check` | `{"op":"check","area":"Addition","title":"Zero is a right identity","formal":"∀ n : Nat, n + 0 = n"}` |
-| `export` | `{"op":"export","id":"@5","revision":1}` |
+Share the project path and root with collaborators. Each agent uses a distinct name. If the question was rephrased, check `propolis list --project DIR` before opening another investigation. IDs like `@1` are local to a root.
 
-Use returned IDs and revisions. Include `root` with the investigation UUID in shared projects. A fresh handoff lists investigations if the project has several. Follow `pageRequest` for continuations. `read` defaults to 4,096 serialized characters. Use `detail:true` for a complete record or `field` with `offset` and `limit` for a slice of `content`, `formal`, `output`, `stderr` or `source`.
+Send one JSON object per line to `agent`. For a single call, pipe JSON to `propolis request --project DIR --root UUID -`. Check each response. An agent stream continues after a request error. With MCP, send the same objects to `propolis_run`. An explicit request `root` overrides the default on `agent`, `mcp` or `config`.
 
-## Ideas and evidence
+- **Open by name** — from a client without `--root`, send `{"op":"open","objective":"Odd squares modulo eight"}`. Matching uses the exact title after trimming whitespace.
+- **Existing question** — send `{}` on a scoped client to refresh. Read `areas`, follow the relevant `contextRequest` and check the latest handoff. Search before repeating an experiment.
+- **New work** — reuse the exact `area`. Give each record a title that describes its claim or result. A new record inherits an unambiguous area from its links. An explicit empty area opts out.
 
-Prose becomes a document by default. Add a role such as `approach`, `observation`, `reference`, `handoff` or `review` when useful. A document can change roles, gain a `formal` proposition to become a statement or become a proof with `proves` and tactics. History preserves the original. Lean declarations use `lean`. Select `kind:"artifact"` for saved data.
+Use only trusted projects and code. Lean, Lake and experiments run with local privileges, even in memory mode.
 
-The following requests assume a fresh project.
+## Work one step at a time
+
+In a fresh investigation the following requests illustrate a single line of inquiry. Send each separately. Substitute actual returned IDs. Record the observation only after inspecting the program result.
 
 ```jsonl
-{"op":"write","area":"Primality","role":"approach","title":"Test primality of consecutive sums","content":"Are all sums of consecutive positive integers prime?"}
-{"op":"run","title":"First twelve positive pairs","related":["@1"],"python":"print([n+(n+1) for n in range(1,13)])"}
-{"op":"write","role":"observation","title":"Four plus five is composite","content":"The sum is 9 when n = 4.","scope":"n = 4","tag":"counterexample","inputs":["@2"]}
-{"op":"edit","id":"@1","revision":1,"tag":"dead_end","related":["@3"]}
+{"op":"write","area":"Parity","role":"approach","title":"Factor the difference of squares","content":"For n = 2k+1, n² − 1 = 4k(k+1)."}
+{"op":"run","title":"Test twenty consecutive products","related":["@1"],"python":"print([k for k in range(20) if k*(k+1)%2])"}
+{"op":"write","role":"observation","title":"No odd product below k = 20","inputs":["@2"],"scope":"0 ≤ k < 20","content":"The program returned an empty list."}
+{"op":"write","role":"handoff","title":"Prove the parity step","related":["@1","@3"],"content":"**Finding** @1 reduces the goal to parity.\n**Open** @3 covers only twenty cases.\n**Next** Show that one of k and k+1 is even."}
 ```
 
-Use `python`, `javascript`, `rust` or `shell` to run and save code immediately. To save without executing, write a program with `language` and `content`. Rerun by ID and revision. Inputs reach the program on stdin as a JSON array. Changes to those inputs make dependent observations stale. A rerun advances the program version. Tag failed leads with `negative`, `gap`, `dead_end`, `obstruction` or `counterexample` and record their scope. Experiments supply evidence. Reviews express judgments.
+Use `related` for navigation and `inputs` for dependencies. A program rerun can make dependent evidence stale. Keep negative results with their scope and a tag such as `counterexample` or `dead_end`.
 
-## Statements and proofs
+For a prose proof, send `{"op":"write","role":"argument","proves":"ROOT","content":"..."}` with the actual UUID. Use `role:"approach"` for a possible strategy. Use `kind:"proof"` for Lean code targeting a formal proposition.
 
-In a fresh investigation the following commands create a statement, validate it, prove it and export the checked Lean module.
+## Leave the next agent a decision
 
-```jsonl
-{"op":"write","area":"Addition","title":"Zero is a right identity","formal":"∀ n : Nat, n + 0 = n"}
-{"op":"check","id":"@1","revision":1}
-{"op":"check","title":"Reduce addition by zero","proves":"@1","content":"intro n\nrfl","certify":true}
-{"op":"export","id":"@2","revision":1}
-```
+Update the area's existing handoff with `edit` and its current `revision`. Name the finding, obstacle and smallest next check. Link the decisive records. Use `addLinks` or `removeLinks` for individual changes. A supplied `links` list replaces every link. If someone edited first, read their revision and merge intentionally.
 
-- A valid proposition can still be false. A statement check reports `validation` separately from proof status. Correct mistakes with `edit`.
-- Set the investigation's formal objective by editing the root UUID, or supply `objective` and `formal` together when opening it. For local definitions, write Lean documents and include their IDs in `uses` when setting the proposition. The objective preserves that exact definition chain.
-- To freeze an objective deliberately, check it with `pin:true`. A successful unconditional proof or refutation also freezes it. Before pinning, compare its definitions, hypotheses and quantifiers with the intended problem. Use a separate statement to study a variation.
-- Write tactics with `proves` or `refutes` and one target ID. Supply `name` for a reusable theorem, `uses` for helpers and `requires` for unresolved premises. A conditional proof establishes the implication. `discharge` applies it to checked proofs of the premises in order. The handoff suggests a request when the premises are ready.
-- Use `edit` with `content` or `append` and `check:true` for feedback. For export, check the proof using `certify:true`, its ID and revision. Check the returned direction, target, `verification.root` and assumptions. A side result or implication cannot close the original objective. Recheck after a service restart.
+- **Inspect** — `context`, `search` and `read`. Follow `pageRequest` for the next page and `detailRequest` for the full record. Use `events` with `since` for lossless catch-up.
+- **Change** — `write` or `edit`. Preserve the distinction between evidence and judgment. Read a changed input before refreshing its pin.
+- **Test** — `run` for experiments, `check` for Lean. For long jobs set `wait:false` and follow `next`. Read the subject again before relying on a result.
+- **Certify** — inspect the target, direction and assumptions. Checking a proposition only validates its form. For a proof use `proves` or `refutes` and `certify:true`. A proof with `requires` is conditional. Use `export` on a certified revision. Recheck after a service restart.
 
-## When needed
+Send `{"op":"schema","for":"edit"}` for exact options or `{"op":"guide"}` for a full worked proof. See [Architecture](ARCHITECTURE.md) for versioning and verification rules.
 
-- Call `{"op":"schema","for":"write"}` for operation options, or `{"op":"schema"}` to discover advanced operations.
-- Add links with `addLinks` and remove them with `removeLinks`, each as an array of objects with `id` and `rel`. A supplied `links` array replaces the entire list. Use `inspired_by` when an experiment motivated a proof. Review changed inputs before explicitly updating a stale pin.
-- Use `history`, `read` with a revision, and `restore` with `revision` and `fromRevision`. On an edit conflict, read the latest revision first.
-- Use `wait:false` for background work. Follow `next`, inspect a job with `detail:true` for exact inputs or send `cancel` with the job UUID. Re-read the subject to see what still applies.
-- Browse with `search` by kind or role. Use `library` across investigations, `graph` with a layer of `research`, `proof`, `provenance` or `all`, and `events` with a `since` cursor to catch up without gaps.
+## Developing Propolis
 
-## Development
-
-Keep research data separate from fixtures. Run `./scripts/check.ps1` in PowerShell for Rust and desktop renderer checks. Run `./scripts/check.ps1 -Full` to include live Lean tests. See [Contributing](CONTRIBUTING.md) for prerequisites and individual commands.
+Use disposable fixtures, never live investigations. Run `./scripts/check.ps1` for Rust and renderer checks or add `-Full` for live Lean tests. See [Contributing](CONTRIBUTING.md).

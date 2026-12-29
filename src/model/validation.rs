@@ -1,6 +1,6 @@
 //! Domain constraints applied before each revision is appended.
-use super::{Graph, KINDS, Record};
-use crate::lean::identifier;
+use super::{Graph, KINDS, Link, Record};
+use crate::{lean::identifier, store::Store};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
 
@@ -51,67 +51,84 @@ impl Record {
     }
 }
 
+impl Link {
+    /// Validation and planning read this immutable revision even when the
+    /// current head has since been restored to an ordinary document.
+    pub(crate) fn frozen_definition(&self, db: &Store, root: &str) -> Result<Record> {
+        let def = db.record(root, &self.id, self.revision)?;
+        ensure!(
+            self.rel == "uses" && def.kind == "definition" && def.version == self.version,
+            "Invalid objective definition {} at revision {}",
+            self.id,
+            self.revision
+        );
+        Ok(def)
+    }
+}
+
 impl Graph {
-    pub(super) fn validate(&self, r: &Record) -> Result<()> {
+    pub(super) fn validate(&self, db: &Store, r: &Record, old: Option<&Record>) -> Result<()> {
         r.validate_fields()?;
         let mut todo = Vec::new();
+        let mut conclusion = None;
         for l in &r.links {
-            let dep = self.get(&l.id)?;
-            // The edit path already checked the immutable definition snapshot.
-            // The head may since have been restored to a prose document.
             if r.frozen_input(l) {
+                if !old.is_some_and(|prev| prev.frozen_input(l) && prev.links.contains(l)) {
+                    self.current_input(l)?;
+                }
+                l.frozen_definition(db, &r.root)?;
                 continue;
             }
-            if l.hard() {
-                ensure!(
-                    dep.version == l.version && !self.stale.contains(&l.id),
-                    "Changed input {}. Review and resubmit links.",
-                    l.id
-                );
-                todo.push(dep);
+            if !l.hard() {
+                self.get(&l.id)?;
+                continue;
             }
+            let dep = self.current_input(l)?;
+            todo.push(dep);
             match l.rel.as_str() {
-                "proves" | "refutes" | "requires" => ensure!(
-                    matches!(r.kind.as_str(), "proof" | "argument") && dep.is_goal(),
-                    "{} must link an argument or proof to a statement or problem",
-                    l.rel
-                ),
                 "uses" => ensure!(
-                    matches!(
-                        r.kind.as_str(),
-                        "proof" | "definition" | "statement" | "problem"
-                    ) && (dep.kind == "definition" || r.kind == "proof" && dep.kind == "proof"),
+                    r.is_lean()
+                        && (dep.kind == "definition" || r.kind == "proof" && dep.kind == "proof"),
                     "uses expects a Lean definition, or a reusable proof in a proof"
                 ),
-                "input" => ensure!(
-                    !matches!(
-                        r.kind.as_str(),
-                        "proof" | "definition" | "statement" | "problem"
-                    ),
-                    "Use inspired_by for computational origins of formal results"
-                ),
-                _ => {}
-            }
-        }
-        if r.kind == "proof" || r.kind == "argument" {
-            ensure!(
-                r.refs("proves").count() + r.refs("refutes").count() == 1,
-                "Link to exactly one goal with proves or refutes"
-            );
-            if r.kind == "proof" {
-                for l in r
-                    .links
-                    .iter()
-                    .filter(|l| matches!(l.rel.as_str(), "requires" | "proves" | "refutes"))
-                {
+                "input" => {
                     ensure!(
-                        !self.get(&l.id)?.formal.trim().is_empty(),
-                        "Set a formal proposition on {} first",
+                        !r.is_lean(),
+                        "Use inspired_by for computational origins of formal results"
+                    );
+                    if dep.kind == "experiment" {
+                        ensure!(
+                            db.latest(dep)?.is_some_and(|j| j["outcome"] == "finished"),
+                            "Run experiment {} successfully before using it as input. Use inspired_by for a research lead.",
+                            l.id
+                        );
+                    }
+                }
+                _ => {
+                    ensure!(
+                        l.is_claim()
+                            && matches!(r.kind.as_str(), "proof" | "argument")
+                            && dep.is_goal(),
+                        "{} must link an argument or proof to a statement or problem",
+                        l.rel
+                    );
+                    ensure!(
+                        r.kind != "proof" || !dep.formal.trim().is_empty(),
+                        "Set a formal proposition on {} first for a Lean proof. For a prose proof, use role \"argument\" without kind \"proof\".",
                         l.id
-                    )
+                    );
+                    if l.is_conclusion() {
+                        ensure!(
+                            conclusion.is_none(),
+                            "Link to exactly one goal with proves or refutes"
+                        );
+                        conclusion = Some(l);
+                    }
                 }
             }
-            let target = r.target().context("Missing proof target")?;
+        }
+        if matches!(r.kind.as_str(), "proof" | "argument") {
+            let target = conclusion.context("Link to exactly one goal with proves or refutes")?;
             ensure!(
                 !r.refs("requires").any(|l| l.id == target.id),
                 "A goal cannot be its own premise"
@@ -121,11 +138,7 @@ impl Graph {
         while let Some(dep) = todo.pop() {
             ensure!(dep.id != r.id, "Circular dependency involving {}", r.id);
             if seen.insert(&dep.id) {
-                for l in dep
-                    .links
-                    .iter()
-                    .filter(|l| l.hard() && !dep.frozen_input(l))
-                {
+                for l in dep.live_inputs() {
                     todo.push(self.get(&l.id)?)
                 }
             }

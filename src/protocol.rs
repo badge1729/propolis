@@ -15,15 +15,18 @@ pub(crate) const MAX_GRAPH_NODES: usize = 200;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Op {
     Context,
+    #[serde(alias = "find")]
     Search,
     Read,
     Write,
     Edit,
     Run,
+    #[serde(alias = "certify")]
     Check,
     Export,
     Guide,
     Schema,
+    Open,
     List,
     History,
     Restore,
@@ -32,14 +35,11 @@ pub(crate) enum Op {
     Job,
     Jobs,
     Cancel,
-    Import,
     Discharge,
-    Certify,
     Library,
     Snapshot,
     Start,
     Create,
-    Find,
 }
 const PRIMARY: &[Op] = &[
     Op::Context,
@@ -54,6 +54,7 @@ const PRIMARY: &[Op] = &[
 const ADVANCED: &[Op] = &[
     Op::Guide,
     Op::Schema,
+    Op::Open,
     Op::List,
     Op::History,
     Op::Restore,
@@ -62,145 +63,168 @@ const ADVANCED: &[Op] = &[
     Op::Job,
     Op::Jobs,
     Op::Cancel,
-    Op::Import,
     Op::Discharge,
-    Op::Certify,
     Op::Library,
     Op::Snapshot,
-    Op::Start,
-    Op::Create,
-    Op::Find,
 ];
 
 fn operation(name: &Value) -> Result<Op> {
     let raw = name.as_str().context("Expected an operation name")?;
-    Op::deserialize(name).with_context(|| format!("Unknown operation {raw}. Send guide."))
+    ensure!(
+        raw != "import",
+        "For format-1 migration use Propolis 0.2.0. See README.md."
+    );
+    Op::deserialize(name)
+        .map_err(|_| anyhow::anyhow!("Unknown operation {raw:.64}. Send {{\"op\":\"schema\"}}."))
 }
 
-fn fields(op: Op) -> &'static str {
+// Saved runs and checks accept only execution options. Supplying a body
+// creates a new record, never an implicit edit to a shared revision.
+fn inline_fields(op: Op) -> &'static str {
     match op {
-        Op::Context => "id area role kind budget since offset limit",
-        Op::Write => {
-            "objective title content kind role formal name language modules tag area scope links lean proves refutes uses requires inputs related check mode wait waitMs timeoutMs"
-        }
-        Op::Edit => {
-            "id revision title content append kind role area scope tag formal modules name language links addLinks removeLinks lean proves refutes uses requires inputs related check mode wait waitMs timeoutMs"
-        }
         Op::Check => {
-            "id revision certify pin formal title area modules name content lean links proves refutes uses requires related mode wait waitMs timeoutMs"
+            "formal title area modules name content lean links proves refutes uses requires related"
         }
         Op::Run => {
-            "id revision title content language python javascript rust shell inputs links related area tag scope wait waitMs timeoutMs outputLimit"
+            "title content language python javascript rust shell inputs links related area tag scope"
         }
-        Op::Read => "id revision field offset limit budget job",
-        Op::Export => "id revision",
-        Op::Search | Op::Find | Op::Library => "query kind role area projectFiles limit offset",
-        Op::Start => "title content area scope tag formal modules check wait waitMs timeoutMs",
-        Op::Create => {
-            "kind title content area scope tag formal modules name language links check mode wait waitMs timeoutMs"
-        }
-        Op::Restore => "id revision fromRevision check mode wait waitMs timeoutMs",
-        Op::History | Op::Jobs => "id limit offset",
-        Op::List => "budget limit offset",
-        Op::Certify => "id revision wait waitMs timeoutMs",
-        Op::Discharge => "id revision with title wait waitMs timeoutMs mode",
-        Op::Job => "job wait waitMs",
-        Op::Cancel => "job",
-        Op::Graph => "id layer depth limit offset",
-        Op::Events => "since waitMs limit",
-        Op::Import => "preview",
-        Op::Schema => "for",
-        Op::Guide | Op::Snapshot => "",
+        _ => "",
     }
 }
 
 fn options(op: Op) -> Value {
-    let mut properties = json!({});
-    for key in fields(op)
-        .split_whitespace()
+    let (required, optional): (&[&str], &str) = match op {
+        Op::Open => (&[], "objective area role kind budget since"),
+        Op::Context => (&[], "id area role kind budget since offset limit"),
+        Op::Search | Op::Library => (&[], "query kind role area projectFiles limit offset"),
+        Op::Read => (&["id"], "revision field offset limit budget job"),
+        Op::Write => (
+            &[],
+            "objective title content kind role formal name language modules tag area scope links lean proves refutes uses requires inputs related check mode wait waitMs timeoutMs",
+        ),
+        Op::Edit => (
+            &["id", "revision"],
+            "title content append kind role area scope tag formal modules name language links addLinks removeLinks lean proves refutes uses requires inputs related check mode wait waitMs timeoutMs",
+        ),
+        Op::Check => (&[], "id revision certify pin mode wait waitMs timeoutMs"),
+        Op::Run => (&[], "id revision wait waitMs timeoutMs outputLimit"),
+        Op::Export => (&["id", "revision"], ""),
+        Op::Start => (
+            &[],
+            "title content area scope tag formal modules check wait waitMs timeoutMs",
+        ),
+        Op::Create => (
+            &[],
+            "kind title content area scope tag formal modules name language links check mode wait waitMs timeoutMs",
+        ),
+        Op::Restore => (
+            &["id", "revision", "fromRevision"],
+            "check mode wait waitMs timeoutMs",
+        ),
+        Op::History => (&["id"], "limit offset"),
+        Op::Jobs => (&[], "id limit offset"),
+        Op::List => (&[], "budget limit offset"),
+        Op::Discharge => (
+            &["id", "revision", "with"],
+            "title wait waitMs timeoutMs mode",
+        ),
+        Op::Job => (&["job"], "wait waitMs"),
+        Op::Cancel => (&["job"], ""),
+        Op::Graph => (&[], "id layer depth limit offset"),
+        Op::Events => (&[], "since waitMs limit"),
+        Op::Schema => (&[], "for"),
+        Op::Guide | Op::Snapshot => (&[], ""),
+    };
+    let mut properties = json!({"op":{"const":op}});
+    for key in required
+        .iter()
+        .copied()
+        .chain(optional.split_whitespace())
+        .chain(inline_fields(op).split_whitespace())
         .chain(["root", "agent", "detail"])
     {
-        properties[key] = match key {
-            "kind" => json!({"type":"string","examples":PRIMITIVES}),
-            "area" => {
-                json!({"type":"string","description":"Shared line of inquiry. Reuse the exact area from context."})
-            }
-            "agent" => {
-                json!({"type":"string","description":"Stable author name, also settable with --agent"})
-            }
-            "title" => {
-                json!({"type":"string","description":"Short, specific heading for the sidebar. Name the claim, method or result."})
-            }
-            "role" => {
-                json!({"type":"string","examples":["approach","observation","review","reference","handoff"]})
-            }
-            "field" => {
-                json!({"type":"string","enum":["content","formal","source","output","stderr"]})
-            }
-            "links" | "addLinks" | "removeLinks" => {
-                json!({"type":"array","items":{
-                    "type":"object","required":["id","rel"],"additionalProperties":false,
-                    "properties":{
-                        "id":{"type":"string"}, "rel":{"enum":RELS},
-                        "revision":{"type":"integer","minimum":1},
-                        "version":{"type":"integer","minimum":1},
-                        "title":{"type":"string"}, "status":{"type":"string"},
-                        "stale":{"type":"boolean"}, "changed":{"type":"boolean"},
-                        "pinned":{"type":"boolean"}
-                    }
-                }})
-            }
-            "mode" => json!({"enum":["interactive","development"]}),
-            "language" => json!({"enum":["lean","python","javascript","rust","shell"]}),
-            "layer" => json!({"enum":["proof","research","provenance","all"]}),
-            "modules" | "with" | "uses" | "requires" | "inputs" | "related" => {
-                json!({"type":"array","items":{"type":"string"}})
-            }
-            "limit" if matches!(op, Op::Search | Op::Find | Op::Library) => {
-                json!({"type":"integer","minimum":1,"maximum":MAX_SEARCH_HITS})
-            }
-            "limit" if op == Op::Graph => {
-                json!({"type":"integer","minimum":1,"maximum":MAX_GRAPH_NODES})
-            }
-            "revision" | "fromRevision" | "limit" => json!({"type":"integer","minimum":1}),
-            "budget" => json!({"type":"integer","minimum":1024,"maximum":131072}),
-            "outputLimit" => {
-                json!({"type":"integer","minimum":1,"maximum":crate::experiment::MAX_OUTPUT})
-            }
-            "timeoutMs" => {
-                json!({"type":"integer","minimum":1,"maximum":if op==Op::Run{crate::experiment::MAX_TIME}else{86_400_000}})
-            }
-            "depth" => json!({"type":"integer","minimum":1,"maximum":8}),
-            "offset" | "waitMs" | "since" => json!({"type":"integer","minimum":0}),
-            "preview" | "check" | "pin" | "certify" | "wait" | "detail" | "projectFiles" => {
-                json!({"type":"boolean"})
-            }
-            _ => json!({"type":"string"}),
-        }
+        properties[key] = property(op, key);
     }
-    properties["op"] = json!({"const":op});
-    let required: &[&str] = match op {
-        Op::Edit | Op::Export | Op::Certify => &["id", "revision"],
-        Op::Restore => &["id", "revision", "fromRevision"],
-        Op::Discharge => &["id", "revision", "with"],
-        Op::Read | Op::History => &["id"],
-        Op::Job | Op::Cancel => &["job"],
-        _ => &[],
-    };
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
+fn property(op: Op, key: &str) -> Value {
+    match key {
+        "kind" => json!({"type":"string","examples":PRIMITIVES}),
+        "root" => json!({"type":"string","description":"Investigation UUID"}),
+        "area" => json!({"type":"string","description":"Reuse the area from context"}),
+        "agent" => json!({"type":"string","description":"Stable author name"}),
+        "objective" => {
+            json!({"type":"string","description":"Open by exact title with open, or start a new investigation with write"})
+        }
+        "title" => json!({"type":"string","description":"Specific sidebar heading"}),
+        "formal" => json!({"type":"string","description":"Lean proposition"}),
+        "proves" | "refutes" => {
+            json!({"type":"string","description":"Target ID. Use role argument for prose, or a formal target for Lean."})
+        }
+        "certify" => json!({"type":"boolean","description":"Replay a proof before export"}),
+        "role" => {
+            json!({"type":"string","examples":["approach","observation","review","reference","handoff"]})
+        }
+        "field" => {
+            json!({"type":"string","enum":["content","formal","source","output","stderr"]})
+        }
+        "links" | "addLinks" | "removeLinks" => {
+            json!({"type":"array","items":{
+                "type":"object","required":["id","rel"],"additionalProperties":false,
+                "properties":{
+                    "id":{"type":"string"}, "rel":{"enum":RELS},
+                    "revision":{"type":"integer","minimum":1},
+                    "version":{"type":"integer","minimum":1},
+                    "title":{"type":"string"}, "status":{"type":"string"},
+                    "stale":{"type":"boolean"}, "changed":{"type":"boolean"},
+                    "pinned":{"type":"boolean"}
+                }
+            }})
+        }
+        "mode" => json!({"enum":["interactive","development"]}),
+        "language" => json!({"enum":["lean","python","javascript","rust","shell"]}),
+        "layer" => json!({"enum":["proof","research","provenance","all"]}),
+        "modules" | "with" | "uses" | "requires" | "inputs" | "related" => {
+            json!({"type":"array","items":{"type":"string"}})
+        }
+        "limit" if matches!(op, Op::Search | Op::Library) => {
+            json!({"type":"integer","minimum":1,"maximum":MAX_SEARCH_HITS})
+        }
+        "limit" if op == Op::Graph => {
+            json!({"type":"integer","minimum":1,"maximum":MAX_GRAPH_NODES})
+        }
+        "revision" | "fromRevision" | "limit" => json!({"type":"integer","minimum":1}),
+        "budget" => json!({"type":"integer","minimum":1024,"maximum":131072}),
+        "outputLimit" => {
+            json!({"type":"integer","minimum":1,"maximum":crate::experiment::MAX_OUTPUT})
+        }
+        "timeoutMs" => {
+            json!({"type":"integer","minimum":1,"maximum":if op==Op::Run{crate::experiment::MAX_TIME}else{crate::lean::MAX_TIME}})
+        }
+        "depth" => json!({"type":"integer","minimum":1,"maximum":8}),
+        "offset" | "waitMs" | "since" => json!({"type":"integer","minimum":0}),
+        "check" | "pin" | "wait" | "detail" | "projectFiles" => {
+            json!({"type":"boolean"})
+        }
+        _ => json!({"type":"string"}),
+    }
+}
+
 static SPECS: LazyLock<HashMap<Op, Value>> = LazyLock::new(|| {
+    // Start and create have different empty-project semantics. Accept old
+    // clients, but teach new ones the single write operation.
     PRIMARY
         .iter()
         .chain(ADVANCED)
+        .chain(&[Op::Start, Op::Create])
         .map(|&op| (op, options(op)))
         .collect()
 });
 
 pub(crate) fn describe(q: &Value) -> Result<Value> {
     if let Some(name) = q.get("for") {
-        return Ok(options(operation(name)?));
+        return Ok(SPECS[&operation(name)?].clone());
     }
     Ok(json!({
         "operations":PRIMARY, "advanced":ADVANCED, "kinds":PRIMITIVES, "links":RELS,
@@ -228,9 +252,9 @@ fn validate(value: &Value, spec: &Value, path: &str) -> Result<()> {
                 .as_object()
                 .with_context(|| format!("Expected one JSON object for {path}"))?;
             for (key, field) in object {
-                let property = spec["properties"].get(key).with_context(|| {
-                    format!("Unexpected field {key} on {path}. Request schema for details.")
-                })?;
+                let property = spec["properties"]
+                    .get(key)
+                    .with_context(|| format!("Unexpected field {key:.64} on {path}"))?;
                 validate(field, property, key)?;
             }
             if let Some(names) = spec["required"].as_array() {
@@ -275,7 +299,7 @@ fn validate_options(q: &Value, op: Op) -> Result<()> {
     );
     ensure!(
         op != Op::Start && q.get("objective").is_none() || q.get("root").is_none(),
-        "A new investigation creates its own root"
+        "Choose either an objective or an existing root"
     );
     if op == Op::Read && q.get("job").is_some() {
         ensure!(
@@ -290,50 +314,45 @@ fn validate_options(q: &Value, op: Op) -> Result<()> {
             "Choose a check mode or certify, separately"
         );
     }
-    if matches!(op, Op::Check | Op::Run) && q.get("id").is_some() {
+    if matches!(op, Op::Check | Op::Run) {
+        let saved = q.get("id").is_some();
         ensure!(
-            q.get("revision").is_some(),
-            "Provide current revision with id"
+            saved == q.get("revision").is_some(),
+            "Supply id and revision together for a saved record"
         );
-        for k in q.as_object().context("Expected a request")?.keys() {
-            ensure!(
-                matches!(
-                    k.as_str(),
-                    "op" | "agent"
-                        | "detail"
-                        | "root"
-                        | "id"
-                        | "revision"
-                        | "certify"
-                        | "pin"
-                        | "wait"
-                        | "waitMs"
-                        | "mode"
-                        | "timeoutMs"
-                        | "outputLimit"
-                ),
-                "Use edit to change {k} on a saved record"
-            );
+        if saved
+            && let Some(field) = inline_fields(op)
+                .split_whitespace()
+                .find(|key| q.get(*key).is_some())
+        {
+            anyhow::bail!("Use edit to change {field} on a saved record")
         }
-    } else if matches!(op, Op::Check | Op::Run) {
-        ensure!(q.get("revision").is_none(), "Supply an ID with revision");
     }
     Ok(())
 }
 
 pub(crate) fn normalize(q: &mut Value) -> Result<Op> {
     let object = q.as_object_mut().context("Expected one JSON object")?;
-    let requested = object.entry("op").or_insert_with(|| json!("context"));
-    let op = operation(requested)?;
+    let requested = object.remove("op").unwrap_or_else(|| json!("context"));
+    let op = operation(&requested)?;
+    if requested == "certify" {
+        ensure!(
+            object.contains_key("id") && !object.contains_key("certify"),
+            "Use check with a proof id, revision and certify:true"
+        );
+        object.insert("certify".into(), true.into());
+    }
+    object.insert("op".into(), json!(op));
     let spec = SPECS.get(&op).context("Missing operation schema")?;
     validate(
         q,
         spec,
         q["op"].as_str().context("Expected an operation name")?,
-    )?;
+    )
+    .map_err(|err| anyhow::anyhow!("{err}. See {}", json!({"op":"schema","for":op})))?;
     validate_options(q, op)?;
     match op {
-        Op::Context | Op::Search | Op::Find | Op::Library => {
+        Op::Open | Op::Context | Op::Search | Op::Library => {
             if let Some(kind) = q["kind"].as_str() {
                 ensure!(
                     KINDS.contains(&kind) || PRIMITIVES.contains(&kind) || kind == "file",
@@ -349,47 +368,28 @@ pub(crate) fn normalize(q: &mut Value) -> Result<Op> {
 }
 
 fn normalize_record(q: &mut Value, op: Op) -> Result<Op> {
+    let fields = q.as_object_mut().context("Expected a request")?;
     for code in ["python", "javascript", "rust", "shell", "lean"] {
-        if let Some(body) = q
-            .as_object_mut()
-            .context("Expected a request")?
-            .remove(code)
-        {
+        if let Some(body) = fields.remove(code) {
             ensure!(
-                q.get("content").is_none() && q.get("language").is_none(),
+                !fields.contains_key("content") && !fields.contains_key("language"),
                 "Give one program, or language and content"
             );
-            q["language"] = json!(code);
-            q["content"] = body;
+            fields.insert("language".into(), json!(code));
+            fields.insert("content".into(), body);
         }
     }
-    if let Some(title) = q
-        .as_object_mut()
-        .context("Expected a request")?
-        .remove("objective")
-    {
+    if let Some(title) = fields.remove("objective") {
         ensure!(
-            q.get("title").is_none()
-                && q.get("kind").is_none()
-                && q.get("role").is_none()
-                && q.get("language").is_none()
-                && q.get("proves").is_none()
-                && q.get("refutes").is_none(),
+            ["title", "kind", "role", "language", "proves", "refutes"]
+                .iter()
+                .all(|key| !fields.contains_key(*key)),
             "Use objective for a new problem"
         );
-        q["title"] = title;
-        q["op"] = json!("start");
+        fields.insert("title".into(), title);
+        fields.insert("op".into(), json!(Op::Start));
     }
-    // Replacing an argument's full link list must preserve its prose role.
-    // For new records, an explicit conclusion and a shortcut are equivalent.
-    let proving = q.get("proves").is_some()
-        || q.get("refutes").is_some()
-        || op != Op::Edit
-            && q["links"].as_array().is_some_and(|links| {
-                links
-                    .iter()
-                    .any(|link| matches!(link["rel"].as_str(), Some("proves" | "refutes")))
-            });
+    let shortcut = fields.contains_key("proves") || fields.contains_key("refutes");
     let link_key = if op == Op::Edit { "addLinks" } else { "links" };
     for (key, rel) in [
         ("proves", "proves"),
@@ -399,25 +399,21 @@ fn normalize_record(q: &mut Value, op: Op) -> Result<Op> {
         ("inputs", "input"),
         ("related", "related"),
     ] {
-        if let Some(ids) = q.as_object_mut().context("Expected a request")?.remove(key) {
+        if let Some(ids) = fields.remove(key) {
             ensure!(
-                op != Op::Edit || q.get("links").is_none(),
+                op != Op::Edit || !fields.contains_key("links"),
                 "Use either link shortcuts or a full replacement"
             );
-            let ids = if let Value::Array(ids) = ids {
-                ids
-            } else {
-                vec![ids]
+            let links = fields
+                .entry(link_key)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .context("Expected an array of links")?;
+            let link = |id: Value| json!({"id":id,"rel":rel});
+            match ids {
+                Value::Array(ids) => links.extend(ids.into_iter().map(link)),
+                id => links.push(link(id)),
             };
-            if q.get(link_key).is_none() {
-                q[link_key] = json!([])
-            }
-            for id in ids {
-                q[link_key]
-                    .as_array_mut()
-                    .context("Expected an array of links")?
-                    .push(json!({"id":id,"rel":rel}))
-            }
         }
     }
     if q["op"] == "start" {
@@ -441,6 +437,14 @@ fn normalize_record(q: &mut Value, op: Op) -> Result<Op> {
             "Use a document role such as observation or handoff"
         );
     }
+    // Replacing all the links on a prose argument must preserve its role.
+    let proving = shortcut
+        || op != Op::Edit
+            && q["links"].as_array().is_some_and(|links| {
+                links
+                    .iter()
+                    .any(|link| matches!(link["rel"].as_str(), Some("proves" | "refutes")))
+            });
     let inferred = if proving {
         "proof"
     } else if q["language"] == "lean" {
@@ -477,8 +481,8 @@ mod tests {
 
     #[test]
     fn discovery_and_runtime_use_the_same_operation_names_and_fields() -> Result<()> {
-        assert_eq!(SPECS.len(), PRIMARY.len() + ADVANCED.len());
-        for op in PRIMARY.iter().chain(ADVANCED) {
+        assert_eq!(SPECS.len(), PRIMARY.len() + ADVANCED.len() + 2);
+        for op in SPECS.keys() {
             let name = json!(op);
             assert_eq!(operation(&name)?, *op);
             let schema = describe(&json!({"for":name}))?;
@@ -489,6 +493,43 @@ mod tests {
         for mut example in guide()["examples"].as_array().unwrap().clone() {
             normalize(&mut example)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_schema_only_contains_supported_fields() {
+        let schema = schema();
+        let fields = schema["properties"].as_object().unwrap();
+        for (key, field) in fields {
+            if key != "op" {
+                assert!(
+                    field.is_object() && SPECS.values().any(|s| &s["properties"][key] == field),
+                    "{key}"
+                );
+            }
+        }
+        assert_eq!(fields["op"]["examples"], json!(PRIMARY));
+        assert!(fields.contains_key("for"));
+    }
+
+    #[test]
+    fn compatibility_names_reach_only_the_canonical_handlers() -> Result<()> {
+        let mut search = json!({"op":"find","query":"parity"});
+        assert_eq!(normalize(&mut search)?, Op::Search);
+        assert_eq!(search["op"], "search");
+        let mut certify = json!({"op":"certify","id":"@1","revision":1});
+        assert_eq!(normalize(&mut certify)?, Op::Check);
+        assert_eq!(
+            certify,
+            json!({"op":"check","id":"@1","revision":1,"certify":true})
+        );
+        assert!(normalize(&mut json!({"op":"certify"})).is_err());
+        assert!(
+            normalize(&mut json!({"op":"import"}))
+                .unwrap_err()
+                .to_string()
+                .contains("0.2.0")
+        );
         Ok(())
     }
 
@@ -506,6 +547,10 @@ mod tests {
 
     #[test]
     fn contradictory_options_fail_before_any_work_is_submitted() {
+        // Do not echo a pasted document or a complete serde variant list.
+        let err = normalize(&mut json!({"op":"x".repeat(4096)})).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("schema") && message.len() < 160);
         for mut q in [
             json!({"op":"run","id":"@1","revision":1,"python":"print(1)"}),
             json!({"op":"check","id":"@1","revision":1,"certify":true,"mode":"interactive"}),

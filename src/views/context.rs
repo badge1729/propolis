@@ -6,7 +6,7 @@ use super::{
 use crate::reading::{chars, prefix};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn negative(row: &Value) -> bool {
     let tag = text(row, "tag")
@@ -22,28 +22,14 @@ fn negative(row: &Value) -> bool {
 }
 
 fn group(row: &Value) -> &'static str {
-    if stale(row)
-        || matches!(text(row, "validation"), "repair" | "error" | "failed")
-        || matches!(
-            text(row, "status"),
-            "repair"
-                | "error"
-                | "failed"
-                | "interrupted"
-                | "cancelled"
-                | "conflict"
-                | "blocked"
-                | "timeout"
-                | "limited"
-        )
-    {
+    if stale(row) || matches!(text(row, "validation"), "repair" | "error" | "failed") {
         return "needsAttention";
     }
-    if matches!(
-        text(row, "status"),
-        "pending" | "running" | "queued" | "starting" | "checking"
-    ) {
-        return "active";
+    match text(row, "status") {
+        "repair" | "error" | "failed" | "interrupted" | "cancelled" | "conflict" | "blocked"
+        | "timeout" | "limited" => return "needsAttention",
+        "pending" | "running" | "queued" | "starting" | "checking" => return "active",
+        _ => {}
     }
     // Keep reviews attached to their author and scope. Otherwise a recorded
     // failure matters more to a successor than the form in which it was saved.
@@ -124,7 +110,7 @@ fn summary(row: &Value, db: &Index<'_>, detail: bool) -> Value {
     if !array(row, "proofs").is_empty() {
         out["proofs"] = json!(array(row, "proofs").iter().take(4).collect::<Vec<_>>());
     }
-    if row["kind"] == "experiment" && result(row).is_object() {
+    if !stale(row) && row["kind"] == "experiment" && result(row).is_object() {
         let run = result(row);
         for key in ["output", "error", "warning", "stderr"] {
             if !text(run, key).is_empty() {
@@ -168,6 +154,11 @@ fn summary(row: &Value, db: &Index<'_>, detail: bool) -> Value {
                 pin["readRequest"] = read_request(&db.root["id"], link);
             } else if let Some(target) = db.by_id.get(text(link, "id")) {
                 pin["status"] = target["status"].clone();
+                // Give the successor one exact next read. A changed link still
+                // retains its old pin, while the request inspects today's head.
+                if shown.is_empty() && (row["kind"] == "handoff" || pin["stale"] == true) {
+                    pin["readRequest"] = read_request(&db.root["id"], target);
+                }
                 if matches!(
                     text(link, "rel"),
                     "requires" | "blocks" | "contradicts" | "reviews"
@@ -201,26 +192,122 @@ fn fit(row: &Value, db: &Index<'_>, detail: bool, available: usize) -> (Value, b
     (card(row), true)
 }
 
-// Existing arrays need one comma. Starting an array adds ,"key":[].
-fn overhead(out: &Value, key: &str) -> usize {
-    if out[key].is_array() {
-        1
-    } else {
-        key.len() + 6
-    }
+// One budget accounts for both fixed fields and list entries, including JSON
+// escaping. A section's allowance leaves room for later evidence.
+struct Brief {
+    data: Value,
+    left: usize,
 }
 
-fn include(out: &mut Value, key: &str, v: Value, remaining: &mut usize) -> bool {
-    let cost = chars(&v) + overhead(out, key);
-    if cost > *remaining {
-        return false;
+impl Brief {
+    fn section(&mut self, fraction: usize, write: impl FnOnce(&mut Self)) {
+        let reserved = self.left - self.left / fraction;
+        self.left -= reserved;
+        write(self);
+        self.left += reserved;
     }
-    *remaining -= cost;
-    if out[key].is_null() {
-        out[key] = json!([]);
+
+    fn field(&mut self, name: &str, value: Value) {
+        let cost = name.len() + 4 + chars(&value);
+        if cost <= self.left {
+            self.left -= cost;
+            self.data[name] = value;
+        } else {
+            self.data["truncated"] = json!(true);
+        }
     }
-    out[key].as_array_mut().unwrap().push(v);
-    true
+
+    fn overhead(&self, key: &str) -> usize {
+        if self.data[key].is_array() {
+            1
+        } else {
+            key.len() + 6
+        }
+    }
+
+    fn push(&mut self, key: &str, item: Value) -> bool {
+        let cost = self.overhead(key) + chars(&item);
+        if cost > self.left {
+            self.data["truncated"] = json!(true);
+            return false;
+        }
+        self.left -= cost;
+        if !self.data[key].is_array() {
+            self.data[key] = json!([]);
+        }
+        self.data[key].as_array_mut().unwrap().push(item);
+        true
+    }
+
+    fn goal(&mut self, root: &Value, detail: bool) {
+        for (name, field) in [("target", "formal"), ("problem", "content")] {
+            let value = text(root, field);
+            if value.is_empty() || (name == "problem" && value == self.data["objective"]) {
+                continue;
+            }
+            let room = (self.left / 3).saturating_sub(name.len() + 7);
+            let (s, _) = prefix(value, room, if detail { 2400 } else { 640 });
+            if s.len() < value.len() {
+                self.data["truncated"] = json!(true);
+                if !s.is_empty() {
+                    self.field(name, json!(format!("{s}…")));
+                }
+            } else {
+                self.field(name, json!(s));
+            }
+        }
+    }
+
+    fn inputs(&mut self, db: &Index<'_>) {
+        for link in array(db.root, "links")
+            .iter()
+            .filter(|l| l["rel"] == "uses")
+        {
+            let mut pin = db.pin(link);
+            if pin["pinned"] == true {
+                pin["readRequest"] = read_request(&db.root["id"], link);
+                if chars(&pin) + self.overhead("targetInputs") > self.left {
+                    pin = db.pin(link);
+                }
+            }
+            if !self.push("targetInputs", pin) {
+                break;
+            }
+        }
+        for name in array(db.root, "modules") {
+            if !self.push("modules", name.clone()) {
+                break;
+            }
+        }
+    }
+
+    fn solutions(&mut self, db: &Index<'_>) {
+        // Never turn a conflict or a stale result into an export suggestion.
+        let root = db.root;
+        if !matches!(text(root, "status"), "replayed" | "refuted") {
+            return;
+        }
+        for p in array(root, "proofs") {
+            let Some(row) = p.as_str().and_then(|id| db.by_id.get(id)) else {
+                continue;
+            };
+            if stale(row) || row["status"] != root["status"] {
+                continue;
+            }
+            let mut request = read_request(&root["id"], row);
+            if row["check"]["verification"]["freshReplay"] == true {
+                request["op"] = json!("export");
+            } else {
+                request["op"] = json!("check");
+                request["certify"] = json!(true);
+            }
+            let proof = json!({"id":row["id"],"revision":row["revision"],"status":row["status"],
+                "nextRequest":request});
+            if !self.push("solutions", proof) {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -234,7 +321,7 @@ struct Area<'a> {
 // Heads arrive in revision insertion order. Show the most recently edited
 // areas first, independent of how many records any one experiment produced.
 // Authors describe these heads, not ownership or agent presence.
-fn area_index(db: &Index<'_>, out: &mut Value, remaining: &mut usize) {
+fn area_index(db: &Index<'_>, out: &mut Brief) {
     let mut groups = HashMap::new();
     let mut order = vec![];
     for row in db.records.iter().rev() {
@@ -257,9 +344,9 @@ fn area_index(db: &Index<'_>, out: &mut Value, remaining: &mut usize) {
             _ => {}
         }
     }
-    // Keep the majority of the budget for evidence, warnings and next steps.
-    let before = *remaining / 5;
-    let mut space = before;
+    if !order.is_empty() {
+        out.field("areaCount", json!(order.len()));
+    }
     for name in order {
         let area = &groups[name];
         let mut entry = json!({
@@ -275,256 +362,177 @@ fn area_index(db: &Index<'_>, out: &mut Value, remaining: &mut usize) {
                 entry[key] = row["id"].clone();
             }
         }
-        if !include(out, "areas", entry, &mut space) {
-            out["truncated"] = json!(true);
-            if space < 100 {
-                break;
-            }
+        if !out.push("areas", entry) && out.left < 100 {
+            break;
         }
     }
-    *remaining -= before - space;
+}
+
+// Changes are an opt-in preview of the latest edit per matching record.
+// The global events cursor still covers other areas and older events.
+fn changes<'a>(
+    brief: &mut Brief,
+    db: &Index<'_>,
+    q: &Value,
+    events: &'a [Value],
+    since: u64,
+) -> HashSet<&'a str> {
+    let mut changed = HashSet::new();
+    if q.get("since").is_none() && q["detail"] != true {
+        return changed;
+    }
+    if q.get("since").is_some() && brief.data["cursor"].as_u64().is_some_and(|n| n > since) {
+        brief.field(
+            "eventsRequest",
+            json!({"root":db.root["id"],"op":"events","since":since}),
+        );
+    }
+    brief.section(4, |out| {
+        for event in events.iter().rev() {
+            let id = text(event, "id");
+            if event["seq"].as_u64().unwrap_or(0) <= since {
+                break;
+            }
+            if !db.by_id.get(id).is_some_and(|row| matches_filter(q, row)) || !changed.insert(id) {
+                continue;
+            }
+            if changed.len() <= 12 {
+                let item = json!({"seq":event["seq"],"id":id,"agent":event["agent"],
+                    "status":event["status"],"revision":event["revision"]});
+                out.push("changes", item);
+            }
+        }
+    });
+    changed
+}
+
+// A direct prerequisite of the selected record beats unrelated activity.
+// Show a mix of categories before allowing a busy worker to fill the budget.
+fn evidence(brief: &mut Brief, db: &Index<'_>, q: &Value, focus: &Value, changed: &HashSet<&str>) {
+    let nearby = (focus["id"] != db.root["id"]).then(|| db.distances(focus, 1, "all"));
+    let mut first = HashSet::new();
+    let mut groups = BTreeMap::new();
+    for row in db.records.iter().rev() {
+        if row["id"] == focus["id"] || row["id"] == db.root["id"] || !matches_filter(q, row) {
+            continue;
+        }
+        let category = group(row);
+        let id = text(row, "id");
+        let direct = nearby.as_ref().is_some_and(|ids| ids.contains_key(id));
+        let priority = match category {
+            "handoffs" | "needsAttention" | "negativeFindings" => 0,
+            "openStatements" | "reviews" | "alternatives" | "active" => 1,
+            _ => 2,
+        };
+        let repeated = !first.insert((direct, category));
+        let order = (repeated, !direct, priority, !changed.contains(id));
+        let bucket = groups.entry(order).or_insert_with(Vec::new);
+        // Even a minimal card has five required JSON properties. Avoid
+        // retaining every candidate in a large, homogeneous investigation.
+        if bucket.len() <= brief.left / 50 {
+            bucket.push((category, row));
+        } else {
+            brief.data["truncated"] = json!(true);
+        }
+    }
+    for (category, row) in groups.into_values().flatten() {
+        if brief.left < 90 {
+            brief.data["truncated"] = json!(true);
+            break;
+        }
+        let room = brief.left.saturating_sub(brief.overhead(category));
+        let (selected, clipped) = fit(row, db, q["detail"] == true, room);
+        if clipped {
+            brief.data["truncated"] = json!(true);
+        }
+        brief.push(category, selected);
+    }
 }
 
 pub(super) fn context(q: &Value, db: &Index<'_>, events: &[Value]) -> Result<Value> {
-    let budget = option(q, "budget", 8192, 1024, 131072)?;
-    let since = option(q, "since", 0, 0, usize::MAX)?;
+    let budget = crate::reading::budget(q)?;
+    let since = option(q, "since", 0, 0, usize::MAX)? as u64;
     let detail = q["detail"] == true;
     let focus = db.focus(q)?;
     let root = db.root;
-    // A cursor shared across investigations can be more recent than any
-    // event in this one. Never rewind a reader that is already caught up.
     let cursor = events
         .last()
         .and_then(|e| e["seq"].as_u64())
         .unwrap_or(0)
-        .max(since as u64);
+        .max(since);
     let objective = label(root);
     let title = short(objective, 150);
-    let mut out = json!({
+    let mut data = json!({
         "root":root["id"], "revision":root["revision"], "status":root["status"],
         "objective":title, "cursor":cursor, "total":db.records.len(),
-        "truncated":title != objective, "focus":{"id":focus["id"],"revision":focus["revision"],"status":focus["status"]},
-        "readRequest":read_request(&root["id"],focus),
-        "nextRequest":{"root":root["id"],"op":"context","since":cursor},
+        "truncated":title != objective, "readRequest":read_request(&root["id"],focus),
     });
-    for key in ["pinned", "validation"] {
-        if !root[key].is_null() {
-            out[key] = root[key].clone();
+    for name in ["pinned", "validation"] {
+        if !root[name].is_null() {
+            data[name] = root[name].clone();
         }
-    }
-    if db.records.len() > 1 {
-        out["browseRequest"] = json!({"root":root["id"],"op":"search"});
     }
     if focus["id"] != root["id"] {
-        out["nextRequest"]["id"] = focus["id"].clone();
+        data["focus"] =
+            json!({"id":focus["id"],"revision":focus["revision"],"status":focus["status"]});
     }
-    for key in ["area", "kind", "role", "budget", "detail"] {
-        if !q[key].is_null() {
-            out["nextRequest"][key] = q[key].clone();
-            if matches!(key, "area" | "kind" | "role") && out["browseRequest"].is_object() {
-                out["browseRequest"][key] = q[key].clone();
-            }
-        }
+    if chars(&data) > budget * 2 / 3 {
+        data["objective"] = json!(short(objective, 40));
+        data["truncated"] = json!(true);
     }
-    if chars(&out) > budget * 2 / 3 {
-        out["objective"] = json!(short(objective, 40));
-        out.as_object_mut().unwrap().remove("browseRequest");
-        if chars(&out) > budget * 2 / 3 {
-            out.as_object_mut().unwrap().remove("nextRequest");
-        }
-        out["truncated"] = json!(true);
-    }
-    let used = chars(&out);
+    let used = chars(&data);
     ensure!(
         used <= budget,
         "Increase budget to fit the requested identifiers"
     );
-    let mut remaining = budget - used;
-    for (key, val) in [
-        ("target", text(root, "formal")),
-        ("problem", text(root, "content")),
-    ] {
-        if val.is_empty() || (key == "problem" && val == out["objective"]) {
-            continue;
-        }
-        // Keep room for the key, quotes, and a possible ellipsis. Limit
-        // escaped text by its actual cost instead of halving it repeatedly.
-        let room = (remaining / 3).saturating_sub(key.len() + 7);
-        let (s, _) = prefix(val, room, if detail { 2400 } else { 640 });
-        if s.len() < val.len() {
-            out["truncated"] = json!(true);
-        }
-        if !s.is_empty() {
-            out[key] = if s.len() < val.len() {
-                json!(format!("{s}…"))
-            } else {
-                json!(s)
-            };
-            remaining -= chars(&out[key]) + key.len() + 4;
-        }
-    }
-    // Preserve fixed input identities, including historical revisions. A
-    // large module list must never crowd out the objective or the focus.
-    let mut inputs_budget = remaining / 3;
-    let before = inputs_budget;
-    for l in array(root, "links").iter().filter(|l| l["rel"] == "uses") {
-        let mut pin = db.pin(l);
-        if pin["pinned"] == true {
-            pin["readRequest"] = read_request(&root["id"], l);
-            if include(&mut out, "targetInputs", pin, &mut inputs_budget) {
-                continue;
+    let mut out = Brief {
+        data,
+        left: budget - used,
+    };
+    let mut next = json!({"root":root["id"],"op":"context","since":cursor});
+    let mut browse = json!({"root":root["id"],"op":"search"});
+    let mut overview = focus["id"] == root["id"];
+    for key in ["id", "area", "kind", "role", "budget", "detail"] {
+        if !q[key].is_null() {
+            next[key] = q[key].clone();
+            if matches!(key, "area" | "kind" | "role") {
+                browse[key] = q[key].clone();
+                overview = false;
             }
-            pin = db.pin(l);
-        }
-        if !include(&mut out, "targetInputs", pin, &mut inputs_budget) {
-            out["truncated"] = json!(true);
-            break;
         }
     }
-    for name in array(root, "modules") {
-        if !include(&mut out, "modules", name.clone(), &mut inputs_budget) {
-            out["truncated"] = json!(true);
-            break;
+    out.section(2, |out| {
+        out.field("nextRequest", next);
+        if db.records.len() > 1 {
+            out.field("browseRequest", browse);
         }
-    }
-    remaining -= before - inputs_budget;
+    });
+    out.goal(root, detail);
+    out.section(3, |out| out.inputs(db));
     if focus["id"] != root["id"] {
-        let allowed = remaining + chars(&out["focus"]);
-        let (selected, clipped) = fit(focus, db, detail, allowed);
-        let cost = chars(&selected);
+        let room = out.left + chars(&out.data["focus"]);
+        let (selected, clipped) = fit(focus, db, detail, room);
         if clipped {
-            out["truncated"] = json!(true);
+            out.data["truncated"] = json!(true);
         }
-        if cost <= allowed {
-            out["focus"] = selected;
-            remaining = allowed - cost;
-        }
-    }
-    for p in array(root, "proofs") {
-        let Some(row) = p.as_str().and_then(|id| db.by_id.get(id)) else {
-            continue;
-        };
-        // Conflicting conclusions require inspection, never an automatic
-        // recommendation to export whichever proof happened to arrive last.
-        if stale(row)
-            || row["status"] != root["status"]
-            || !matches!(text(row, "status"), "replayed" | "refuted")
-        {
-            continue;
-        }
-        let verified = row["check"]["verification"]["freshReplay"] == true;
-        let proof = json!({"id":row["id"],"revision":row["revision"],"status":row["status"],
-            "nextRequest":{"op":if verified {"export"} else {"certify"},"root":root["id"],
-                           "id":row["id"],"revision":row["revision"]}});
-        if remaining < budget / 2 || !include(&mut out, "solutions", proof, &mut remaining) {
-            out["truncated"] = json!(true);
-            break;
+        if chars(&selected) <= room {
+            out.left = room - chars(&selected);
+            out.data["focus"] = selected;
         }
     }
-    let after = events
-        .iter()
-        .filter(|e| e["seq"].as_u64().unwrap_or(0) > since as u64);
-    // Event previews only. Object status is always taken from the current
-    // snapshot even when the event concerned a different revision.
-    let recent: HashSet<_> = after.clone().map(|e| text(e, "id")).collect();
-    if since > 0 && !recent.is_empty() {
-        // A context preview may span only the last forty event records;
-        // provide a lossless cursor from the caller's original position.
-        let request = json!({"root":root["id"],"op":"events","since":since});
-        let cost = chars(&request) + "eventsRequest".len() + 4;
-        if cost <= remaining {
-            out["eventsRequest"] = request;
-            remaining -= cost;
-        }
+    out.section(2, |out| out.solutions(db));
+    let changed = changes(&mut out, db, q, events, since);
+    if overview {
+        // Keep every line of inquiry reachable before duplicating its notes.
+        // Reserve at least half the remaining space for actual evidence.
+        out.section(2, |out| area_index(db, out));
     }
-    let mut changes_budget = remaining / 4;
-    for e in after.rev().take(if since > 0 { 12 } else { 3 }) {
-        let event = json!({"seq":e["seq"],"id":e["id"],"agent":e["agent"],"status":e["status"],"revision":e["revision"]});
-        let before = changes_budget;
-        if !include(&mut out, "changes", event, &mut changes_budget) {
-            break;
-        }
-        remaining -= before - changes_budget;
+    evidence(&mut out, db, q, focus, &changed);
+    if since == 0 && overview && out.data["areas"].is_null() && out.data["truncated"] == false {
+        out.field("organization", json!("Share this root. Use one area per approach and one handoff per area with a finding, obstacle and next step."));
     }
-
-    if focus["id"] == root["id"]
-        && ["area", "role", "kind"]
-            .iter()
-            .all(|k| text(q, k).is_empty())
-    {
-        area_index(db, &mut out, &mut remaining);
-    }
-    let distance = db.distances(focus, 2, "all");
-    let mut candidates = vec![];
-    for row in db.records.iter().rev() {
-        if row["id"] == focus["id"] || row["id"] == root["id"] || !matches_filter(q, row) {
-            continue;
-        }
-        let id = text(row, "id");
-        let category = group(row);
-        let mut score = match category {
-            "handoffs" => 50,
-            "alternatives" | "negativeFindings" | "needsAttention" => 30,
-            "resolvedStatements" | "active" | "reviews" => 26,
-            "openStatements" | "approaches" => 22,
-            _ => 12,
-        };
-        score += match distance.get(id) {
-            Some(1) => 42,
-            Some(2) => 22,
-            _ => 0,
-        };
-        if !text(focus, "area").is_empty() && focus["area"] == row["area"] {
-            score += 10;
-        }
-        if recent.contains(id) {
-            score += if since > 0 { 70 } else { 8 };
-        }
-        candidates.push((score, category, row));
-    }
-    // Prioritize direct dependencies, but preserve a mix of evidence instead
-    // of filling a handoff with one large batch of homogeneous updates.
-    candidates.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
-    let mut counts = HashMap::new();
-    for (score, category, _) in &mut candidates {
-        let count = counts.entry(*category).or_insert(0);
-        *score -= (*count).min(6) * 12;
-        *count += 1;
-    }
-    candidates.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
-    for (_, category, row) in candidates {
-        if remaining < 90 {
-            out["truncated"] = json!(true);
-            break;
-        }
-        let available = remaining.saturating_sub(overhead(&out, category));
-        let (selected, clipped) = fit(row, db, detail, available);
-        if !include(&mut out, category, selected, &mut remaining) || clipped {
-            out["truncated"] = json!(true);
-        }
-    }
-    // A first resume of an older, unfiled investigation bypasses the empty
-    // project's guide. Use spare space only, after the mathematical context.
-    if since == 0
-        && focus["id"] == root["id"]
-        && out["areas"].is_null()
-        && ["area", "role", "kind"]
-            .iter()
-            .all(|k| text(q, k).is_empty())
-        && db
-            .records
-            .iter()
-            .all(|row| text(row, "area").trim().is_empty())
-    {
-        let hint = json!(
-            "Share this root. Give each contributor a stable agent name. Use a short title and a shared area for each approach, link related work and update a handoff with the finding, obstacle and next step."
-        );
-        if chars(&hint) + "organization".len() + 4 <= remaining {
-            out["organization"] = hint;
-        }
-    }
-    debug_assert!(chars(&out) <= budget);
-    Ok(out)
+    debug_assert!(chars(&out.data) <= budget);
+    Ok(out.data)
 }
 
 #[cfg(test)]

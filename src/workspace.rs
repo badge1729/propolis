@@ -1,14 +1,67 @@
 //! Resolve the request at the service boundary. No transport-specific state
 //! participates in selecting an investigation or committing a change.
 use crate::{
-    Workspace, guide, legacy,
+    guide,
     protocol::{self, Op},
+    store::Store,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+use uuid::Uuid;
 
+mod jobs;
 mod query;
 mod write;
+
+struct State {
+    db: Store,
+    stopping: bool,
+    running: HashMap<String, Arc<AtomicBool>>,
+}
+struct Shared {
+    project: PathBuf,
+    epoch: String,
+    inner: Mutex<State>,
+    ready: Condvar,
+}
+
+/// One project database and its workers. Share this handle between clients
+/// with an `Arc`. Dropping the last owner shuts down outstanding work.
+pub struct Workspace {
+    shared: Arc<Shared>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl State {
+    fn stop(&mut self) -> Result<()> {
+        self.stopping = true;
+        for flag in self.running.values() {
+            flag.store(true, Ordering::Release);
+        }
+        self.db.cancel_queued()
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.shutdown()
+    }
+}
 
 fn required<'a>(q: &'a Value, key: &str) -> Result<&'a str> {
     q[key]
@@ -32,6 +85,62 @@ fn select_root(roots: &[String], q: &Value) -> Result<String> {
 }
 
 impl Workspace {
+    /// Open an existing project directory. With `memory` enabled, revisions
+    /// and jobs live only in this handle. External processes can still write files.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory is missing, another writer owns the database,
+    /// schema recovery fails or a worker thread cannot start.
+    pub fn open(project: &std::path::Path, memory: bool) -> Result<Self> {
+        let project = std::path::absolute(project)?;
+        ensure!(project.is_dir(), "Project directory does not exist");
+        let db = Store::open(&project, memory)?;
+        let shared = Arc::new(Shared {
+            project,
+            epoch: Uuid::new_v4().to_string(),
+            ready: Condvar::new(),
+            inner: Mutex::new(State {
+                db,
+                stopping: false,
+                running: HashMap::new(),
+            }),
+        });
+        let mut workspace = Self {
+            shared,
+            workers: Mutex::new(vec![]),
+        };
+        for lane in ["lean", "program", "program"] {
+            let shared = workspace.shared.clone();
+            let thread = thread::Builder::new()
+                .name(lane.into())
+                .spawn(move || shared.worker(lane))?;
+            workspace
+                .workers
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(thread);
+        }
+        Ok(workspace)
+    }
+    /// Returns true while work is queued or running, or the queue cannot be inspected.
+    pub fn busy(&self) -> bool {
+        self.shared.lock().db.busy().unwrap_or(true)
+    }
+    /// Stop accepting work, cancel pending jobs and join the workers.
+    pub fn shutdown(&self) {
+        if let Err(e) = self.shared.lock().stop() {
+            eprintln!("Cannot persist shutdown cancellations: {e:#}");
+        }
+        self.shared.ready.notify_all();
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        for worker in workers.drain(..) {
+            if worker.join().is_err() {
+                eprintln!("Workspace worker stopped unexpectedly");
+            }
+        }
+    }
+
     /// Apply one JSON request. An empty object resumes the project.
     ///
     /// A write and its optional job commit together. Once queued, a job can
@@ -46,7 +155,13 @@ impl Workspace {
         match op {
             Op::Guide => Ok(guide()),
             Op::Schema => protocol::describe(&q),
-            Op::Import => self.import(&q),
+            Op::Open => {
+                if q.get("objective").is_some() {
+                    q["root"] = self.open_objective(&q)?.into();
+                }
+                q["op"] = "context".into();
+                self.query(Op::Context, q)
+            }
             Op::Job => {
                 let timeout = if q["wait"] == true {
                     q["waitMs"].as_u64()
@@ -63,8 +178,7 @@ impl Workspace {
             | Op::Restore
             | Op::Discharge
             | Op::Run
-            | Op::Check
-            | Op::Certify => self.mutate(op, &q),
+            | Op::Check => self.mutate(op, &q),
             Op::Read
             | Op::Export
             | Op::History
@@ -73,31 +187,9 @@ impl Workspace {
             | Op::Context
             | Op::Snapshot
             | Op::Graph
-            | Op::Find
             | Op::Search
             | Op::List
             | Op::Library => self.query(op, q),
         }
-    }
-    fn import(&self, q: &Value) -> Result<Value> {
-        let records = legacy::load(&self.shared.project, q["root"].as_str())?;
-        let roots: Vec<_> = records
-            .iter()
-            .filter(|r| r.id == r.root)
-            .map(|r| json!({"id":r.id,"title":r.title}))
-            .collect();
-        if q["preview"] != true {
-            let s = self.shared.lock();
-            ensure!(!s.stopping, "Workspace closing");
-            let tx = s.db.db.unchecked_transaction()?;
-            for r in &records {
-                s.db.append(r, "imported").context(
-                    "Import failed. Check if this root was already imported. No records added.",
-                )?;
-            }
-            tx.commit()?;
-            self.shared.ready.notify_all();
-        }
-        Ok(json!({"investigations":roots,"revisions":records.len(),"preview":q["preview"]==true}))
     }
 }

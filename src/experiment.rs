@@ -1,6 +1,6 @@
 //! Explicit, trusted local experiments. Time, output and process lifetime are
 //! bounded here. A process group is not an isolation boundary for untrusted code.
-use crate::digest;
+use crate::{digest, process::Group};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,9 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod process;
-pub(crate) use process::Group;
-
+pub(crate) const DEFAULT_OUTPUT: u64 = 256 * 1024;
+pub(crate) const DEFAULT_TIME: u64 = 30_000;
 pub(crate) const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_TIME: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -33,18 +32,18 @@ fn limit(request: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
         .with_context(|| format!("{key} must be an integer between 1 and {max}"))
 }
 
-fn executable(language: &str) -> Result<PathBuf> {
-    let name = match language {
+fn executable(language: &str) -> Result<(PathBuf, &'static str)> {
+    let (name, suffix) = match language {
         "python" => {
             if let Some(path) = env::var_os("PROPOLIS_PYTHON") {
-                return Ok(path.into());
+                return Ok((path.into(), ".py"));
             }
-            if cfg!(windows) { "python" } else { "python3" }
+            (if cfg!(windows) { "python" } else { "python3" }, ".py")
         }
-        "javascript" => "node",
-        "shell" if cfg!(windows) => "powershell",
-        "shell" => return Ok("/bin/sh".into()),
-        "rust" => "rustc",
+        "javascript" => ("node", ".mjs"),
+        "shell" if cfg!(windows) => ("powershell", ".ps1"),
+        "shell" => return Ok(("/bin/sh".into(), ".sh")),
+        "rust" => ("rustc", ".rs"),
         _ => bail!("Expected python, javascript, shell or rust"),
     };
     let file = format!("{name}{}", env::consts::EXE_SUFFIX);
@@ -60,7 +59,7 @@ fn executable(language: &str) -> Result<PathBuf> {
         }
         let path = dir.join(&file);
         if path.is_absolute() && path.is_file() {
-            return Ok(path);
+            return Ok((path, suffix));
         }
     }
     bail!("Cannot find {file} on PATH")
@@ -126,42 +125,26 @@ struct Output {
 impl Output {
     fn execute(&mut self, command: &mut Command, budget: &Budget, limit: usize) -> Result<()> {
         budget.check()?;
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut process = Group::spawn(command).context("Starting experiment process")?;
+        let (mut process, stdout, stderr) =
+            Group::piped(command).context("Starting experiment process")?;
         let (tx, rx) = mpsc::sync_channel(8);
-        let stdout = process
-            .child
-            .stdout
-            .take()
-            .context("Missing experiment stdout")?;
-        let stderr = process
-            .child
-            .stderr
-            .take()
-            .context("Missing experiment stderr")?;
         collect(stdout, false, tx.clone())?;
         collect(stderr, true, tx)?;
         let tick = Duration::from_millis(10);
-        let mut status = None;
         let mut closed = false;
         // Pipes may reach EOF before the parent exits, or still contain
         // buffered diagnostics after it exits. Wait for both independently.
         loop {
             budget.check()?;
-            if status.is_none() {
-                status = process.child.try_wait()?;
-                if let Some(exit) = status {
-                    self.exit_code = exit.code();
-                    // Don't wait forever for a descendant retaining our pipes.
-                    process.stop_tree();
+            if let Some(exit) = process.try_wait()? {
+                self.exit_code = exit.code();
+                if closed {
+                    ensure!(exit.success(), "Process failed ({exit})");
+                    return Ok(());
                 }
             }
             let delay = tick.min(budget.deadline.saturating_duration_since(Instant::now()));
             if closed {
-                if let Some(exit) = status {
-                    ensure!(exit.success(), "Process failed ({exit})");
-                    return Ok(());
-                }
                 thread::sleep(delay);
                 continue;
             }
@@ -202,8 +185,8 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
         .as_str()
         .context("Expected a language")?;
     let source = request["source"].as_str().context("Expected source text")?;
-    let timeout_ms = limit(request, "timeoutMs", 30_000, MAX_TIME)?;
-    let output_limit = limit(request, "outputLimit", 256 * 1024, MAX_OUTPUT)? as usize;
+    let timeout_ms = limit(request, "timeoutMs", DEFAULT_TIME, MAX_TIME)?;
+    let output_limit = limit(request, "outputLimit", DEFAULT_OUTPUT, MAX_OUTPUT)? as usize;
     let budget = Budget {
         cancel,
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
@@ -222,7 +205,7 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
     let mut phase = "prepare";
     let attempt = (|| -> Result<()> {
         budget.check()?;
-        let tool = executable(language)?;
+        let (tool, suffix) = executable(language)?;
         meta["executable"] = json!(tool.to_string_lossy());
         let project = std::path::absolute(project)?;
         // Record a version without exposing the ambient environment, which
@@ -263,13 +246,6 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
         let mut stdin = tempfile::tempfile()?;
         stdin.write_all(&bytes)?;
         stdin.rewind()?;
-        let suffix = match language {
-            "python" => ".py",
-            "javascript" => ".mjs",
-            "rust" => ".rs",
-            _ if cfg!(windows) => ".ps1",
-            _ => ".sh",
-        };
         // Putting scripts in the project supports relative Python/ES imports.
         let mut script = tempfile::Builder::new()
             .prefix(".propolis-")

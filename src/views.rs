@@ -14,7 +14,7 @@ mod tests;
 
 pub fn query(project: &Path, q: &Value, records: &[Value], events: &[Value]) -> Result<Value> {
     match text(q, "op") {
-        "library" | "search" | "find" => search::find(project, q, records),
+        "library" | "search" => search::find(project, q, records),
         op => {
             let db = Index::new(q, records)?;
             match op {
@@ -106,9 +106,6 @@ fn paginate(q: &Value, reply: &mut Value, end: usize, total: usize) {
         let mut next = q.clone();
         if next["root"] == "" {
             next.as_object_mut().unwrap().remove("root");
-        }
-        if next["op"] == "find" {
-            next["op"] = json!("search");
         }
         next["offset"] = json!(end);
         reply["nextOffset"] = json!(end);

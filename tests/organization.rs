@@ -23,6 +23,8 @@ fn agents_share_areas_without_moving_or_invalidating_existing_work() -> Result<(
     assert_eq!(handoff["area"], "Pairing");
     let resume = w.handle(json!({}))?;
     assert!(resume["organization"].is_null());
+    assert!(resume["changes"].is_null());
+    assert!(resume["focus"].is_null());
     assert_eq!(
         resume["areas"][0]["agents"],
         json!(["alice", "bob", "carol"])
@@ -30,6 +32,10 @@ fn agents_share_areas_without_moving_or_invalidating_existing_work() -> Result<(
     assert_eq!(resume["areas"][0]["handoff"], handoff["id"]);
     let focused = w.handle(resume["areas"][0]["contextRequest"].clone())?;
     assert_eq!(focused["handoffs"][0]["id"], handoff["id"]);
+    let next = &focused["handoffs"][0]["links"][0]["readRequest"];
+    let first = w.handle(next.clone())?;
+    assert_eq!(first["id"], "@1");
+    assert_eq!(first["revision"], plan["revision"]);
     let moved = w.handle(json!({"op":"edit","id":"@1","revision":1,"area":"Bounds"}))?;
     assert_eq!(moved["version"], 1);
     assert_eq!(w.handle(json!({"op":"read","id":"@2"}))?["area"], "Pairing");
@@ -52,6 +58,64 @@ fn agents_share_areas_without_moving_or_invalidating_existing_work() -> Result<(
     assert_eq!(row["area"], "Pairing");
     assert_eq!(row["agent"], "carol");
     assert_eq!(row["conclusion"]["id"], "@2");
+    Ok(())
+}
+
+#[test]
+fn a_team_can_resume_all_six_areas_from_the_default_overview() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let w = Workspace::open(project.path(), true)?;
+    w.handle(json!({"op":"write","objective":"Odd squares"}))?;
+    for n in 0..24 {
+        w.handle(json!({
+            "op":"write","agent":format!("author-{}", n%8),"area":format!("Area {}", n%6),
+            "role":if n < 6 { "approach" } else { "observation" },
+            "title":format!("Case {n}"), "content":"A".repeat(2048)
+        }))?;
+    }
+    for n in 0..6 {
+        w.handle(
+            json!({"op":"write","agent":format!("author-{n}"),"role":"handoff",
+            "title":"Prove the parity step","content":"Check the even factor.",
+            "related":[format!("@{}", n+1)]}),
+        )?;
+    }
+    let summary = w.handle(json!({}))?;
+    assert!(summary.to_string().chars().count() <= 4096);
+    assert_eq!(summary["areaCount"], 6);
+    let areas = summary["areas"].as_array().unwrap();
+    assert_eq!(areas.len(), 6);
+    for area in areas {
+        let focused = w.handle(area["contextRequest"].clone())?;
+        assert_eq!(focused["handoffs"][0]["id"], area["handoff"]);
+        assert_eq!(focused["handoffs"][0]["area"], area["area"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shared_cursor_keeps_each_area_quiet_without_losing_events() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let w = Workspace::open(project.path(), true)?;
+    w.handle(json!({"op":"write","objective":"Odd squares"}))?;
+    w.handle(json!({"op":"write","agent":"one","area":"Parity","content":"First"}))?;
+    let initial = w.handle(json!({"area":"Parity"}))?;
+    for revision in 1..=2 {
+        w.handle(json!({"op":"edit","id":"@1","revision":revision,"append":"\nMore."}))?;
+    }
+    w.handle(json!({"op":"write","agent":"two","area":"Bounds","content":"Unrelated"}))?;
+
+    let preview = w.handle(initial["nextRequest"].clone())?;
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["changes"][0]["id"], "@1");
+    assert_eq!(preview["changes"][0]["revision"], 3);
+    assert!(!preview.to_string().contains("Unrelated"));
+    let log = w.handle(preview["eventsRequest"].clone())?;
+    assert_eq!(log["events"].as_array().unwrap().len(), 3);
+    assert_eq!(log["cursor"], preview["cursor"]);
+    let idle = w.handle(preview["nextRequest"].clone())?;
+    assert!(idle["changes"].is_null());
+    assert_eq!(idle["nextRequest"]["area"], "Parity");
     Ok(())
 }
 

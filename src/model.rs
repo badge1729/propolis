@@ -6,7 +6,7 @@ mod validation;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 /// Stored roles keep old databases and the original desktop compatible.
 pub const PRIMITIVES: &[&str] = &["document", "statement", "proof", "program", "artifact"];
@@ -76,11 +76,14 @@ pub struct Link {
     pub version: i64,
 }
 impl Link {
+    pub(crate) fn is_conclusion(&self) -> bool {
+        matches!(self.rel.as_str(), "proves" | "refutes")
+    }
+    pub(crate) fn is_claim(&self) -> bool {
+        self.is_conclusion() || self.rel == "requires"
+    }
     pub fn hard(&self) -> bool {
-        matches!(
-            self.rel.as_str(),
-            "uses" | "input" | "requires" | "proves" | "refutes"
-        )
+        self.is_claim() || matches!(self.rel.as_str(), "uses" | "input")
     }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -110,9 +113,7 @@ pub struct Record {
 }
 impl Record {
     pub fn target(&self) -> Option<&Link> {
-        self.links
-            .iter()
-            .find(|l| matches!(l.rel.as_str(), "proves" | "refutes"))
+        self.links.iter().find(|link| link.is_conclusion())
     }
     pub fn refs<'a>(&'a self, rel: &'a str) -> impl Iterator<Item = &'a Link> {
         self.links.iter().filter(move |l| l.rel == rel)
@@ -130,8 +131,15 @@ impl Record {
             .context("Revision limit reached")
     }
 
-    fn frozen_input(&self, l: &Link) -> bool {
+    pub(crate) fn frozen_input(&self, l: &Link) -> bool {
         self.kind == "problem" && !self.formal.trim().is_empty() && l.rel == "uses"
+    }
+    /// Only these edges follow mutable heads. Formal objectives read the
+    /// exact definition snapshots stored with the original proposition.
+    pub(crate) fn live_inputs(&self) -> impl Iterator<Item = &Link> {
+        self.links
+            .iter()
+            .filter(|l| l.hard() && !self.frozen_input(l))
     }
     pub fn unchecked(&self) -> Result<Value> {
         let mut row = serde_json::to_value(self)?;
@@ -197,27 +205,24 @@ impl Graph {
             .map(|(i, r)| (r.id.clone(), i))
             .collect();
         let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut queue = VecDeque::new();
+        let mut pending = Vec::new();
         for r in &records {
-            for link in r.links.iter().filter(|l| l.hard()) {
-                if r.frozen_input(link) {
-                    continue;
-                }
+            for link in r.live_inputs() {
                 users.entry(&link.id).or_default().push(&r.id);
                 if ids
                     .get(&link.id)
                     .is_none_or(|&i| records[i].version != link.version)
                 {
-                    queue.push_back(r.id.as_str())
+                    pending.push(r.id.as_str())
                 }
             }
         }
         let mut stale = HashSet::new();
-        while let Some(id) = queue.pop_front() {
+        while let Some(id) = pending.pop() {
             if stale.insert(id.to_owned())
                 && let Some(next) = users.get(id)
             {
-                queue.extend(next)
+                pending.extend(next)
             }
         }
         Self {
@@ -239,14 +244,27 @@ impl Graph {
         );
         self.get(id)
     }
+    pub(crate) fn current_input(&self, link: &Link) -> Result<&Record> {
+        let dep = self.current(&link.id)?;
+        ensure!(
+            dep.version == link.version,
+            "Changed input {}. Review and resubmit links.",
+            link.id
+        );
+        Ok(dep)
+    }
 
-    /// Rebuild the reverse edge index and report only newly stale users.
+    /// Editorial revisions leave every material edge and version intact.
     pub fn replacing(mut self, subject: &Record) -> Result<(Self, Vec<String>)> {
         let &index = self
             .ids
             .get(&subject.id)
             .context("Missing original revision")?;
+        let same_version = self.records[index].version == subject.version;
         self.records[index] = subject.clone();
+        if same_version {
+            return Ok((self, Vec::new()));
+        }
         let updated = Self::new(self.records);
         let mut invalidated: Vec<_> = updated.stale.difference(&self.stale).cloned().collect();
         invalidated.sort();

@@ -5,16 +5,6 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 impl Graph {
-    fn next_id(&self) -> Result<String> {
-        let last = self
-            .records
-            .iter()
-            .filter_map(|r| r.id.strip_prefix('@')?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
-        let id = last.checked_add(1).context("Record ID limit reached")?;
-        Ok(format!("@{id}"))
-    }
     fn links(&self, q: &Value, saved: &[Link]) -> Result<Vec<Link>> {
         let patch = q.get("links").is_none();
         let mut out = if patch { saved.to_vec() } else { Vec::new() };
@@ -88,7 +78,7 @@ impl Graph {
                 let rev = q["fromRevision"].as_i64().context("Provide fromRevision")?;
                 db.record(root, &existing.id, rev)?
             }
-            Some(existing) => existing.edited(q)?,
+            Some(existing) => existing.clone(),
             None if op == Op::Start => Record {
                 id: root.into(),
                 root: root.into(),
@@ -96,7 +86,7 @@ impl Graph {
                 ..Record::default()
             },
             None => Record {
-                id: self.next_id()?,
+                id: db.next_id(root)?,
                 root: root.into(),
                 kind: q["kind"].as_str().context("Provide kind")?.into(),
                 ..Record::default()
@@ -143,8 +133,7 @@ impl Graph {
             r.version = r.revision;
             r.legacy_result = None;
         }
-        self.validate_pins(db, &r, old)?;
-        self.validate(&r)?;
+        self.validate(db, &r, old)?;
         Ok(r)
     }
 
@@ -199,38 +188,6 @@ impl Graph {
         title.chars().take(80).collect()
     }
 
-    fn validate_pins(&self, db: &Store, r: &Record, old: Option<&Record>) -> Result<()> {
-        for pin in r.links.iter().filter(|l| r.frozen_input(l)) {
-            if !old.is_some_and(|prev| prev.frozen_input(pin) && prev.links.contains(pin)) {
-                let dep = self.current(&pin.id)?;
-                ensure!(
-                    dep.version == pin.version,
-                    "Changed definition. Read {} and refresh its link.",
-                    dep.id
-                );
-            }
-            let original = db.record(&r.root, &pin.id, pin.revision)?;
-            ensure!(
-                original.kind == "definition" && original.version == pin.version,
-                "Invalid definition snapshot"
-            );
-        }
-        // A program body is not yet an observation. Pin an actual run so
-        // an in-flight experiment cannot silently change a record's input.
-        for input in r.refs("input") {
-            let parent = self.current(&input.id)?;
-            if parent.kind == "experiment" {
-                ensure!(
-                    db.latest(parent)?
-                        .is_some_and(|j| j["outcome"] == "finished"),
-                    "Run experiment {} successfully before using it as input. Use inspired_by for a research lead.",
-                    input.id
-                );
-            }
-        }
-        Ok(())
-    }
-
     fn apply_fields(&self, r: &mut Record, q: &Value, editing: bool) -> Result<()> {
         for (key, field) in [
             ("title", &mut r.title),
@@ -250,29 +207,14 @@ impl Graph {
             }
         }
         if let Some(v) = q.get("modules") {
-            r.modules = serde_json::from_value(v.clone())?
+            r.modules = serde::Deserialize::deserialize(v)?
         }
         if q.get("links").is_some() || q.get("addLinks").is_some() || q.get("removeLinks").is_some()
         {
             r.links = self.links(q, &r.links)?
         }
-        // Resolve the role after link edits so a newly supplied conclusion
-        // turns a prose draft into a proof, just like an existing conclusion.
-        if editing
-            && q.get("kind").is_none()
-            && primitive(&r.kind) == "document"
-            && r.kind != "definition"
-        {
-            if q.get("formal").is_some() {
-                r.kind = "statement".into();
-            } else if q["language"] == "lean" {
-                r.kind = if r.target().is_some() {
-                    "proof"
-                } else {
-                    "definition"
-                }
-                .into();
-            }
+        if editing {
+            r.edit_kind(q)?;
         }
         if let Some(v) = q.get("append") {
             ensure!(
@@ -291,20 +233,28 @@ impl Graph {
 }
 
 impl Record {
-    fn edited(&self, q: &Value) -> Result<Self> {
-        let mut next = self.clone();
-        if let Some(kind) = q["kind"].as_str() {
-            ensure!(
-                kind == self.kind
-                    || (primitive(&self.kind) == "document"
-                        && self.kind != "definition"
+    // Resolve the role after applying links, so formalizing an existing
+    // argument and formalizing a note with a new target work identically.
+    fn edit_kind(&mut self, q: &Value) -> Result<()> {
+        let prose = primitive(&self.kind) == "document" && self.kind != "definition";
+        let kind = match q["kind"].as_str() {
+            Some(kind) if kind == self.kind => return Ok(()),
+            Some(kind) => {
+                ensure!(
+                    prose
                         && matches!(primitive(kind), "document" | "statement" | "proof")
-                        && kind != "problem"),
-                "Only a prose document can change role or become a statement, Lean declaration or proof"
-            );
-            next.kind = kind.into();
-        }
-
-        Ok(next)
+                        && kind != "problem",
+                    "Only a prose document can change role or become a statement, Lean declaration or proof"
+                );
+                kind
+            }
+            None if !prose => return Ok(()),
+            None if q.get("formal").is_some() => "statement",
+            None if q["language"] == "lean" && self.target().is_some() => "proof",
+            None if q["language"] == "lean" => "definition",
+            None => return Ok(()),
+        };
+        self.kind = kind.into();
+        Ok(())
     }
 }

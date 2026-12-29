@@ -126,7 +126,7 @@ fn passage(text: &str, at: usize) -> (String, usize) {
     (short(&text[start..], 240), line)
 }
 
-fn search_record<'r>(term: &Term, row: &'r Value, library: bool) -> Option<(u8, Value)> {
+fn search_record<'r>(term: &Term, row: &'r Value, library: bool, hits: &mut Results) {
     let kind = text(row, "kind");
     let checked = !stale(row)
         && matches!(
@@ -205,44 +205,48 @@ fn search_record<'r>(term: &Term, row: &'r Value, library: bool) -> Option<(u8, 
         }
     }
     if score == 0 {
-        return None;
+        return;
     }
-    let mut hit = card(row);
-    hit["root"] = row["root"].clone();
-    if library {
-        hit["leadOnly"] = json!(true);
-    } else if checked {
-        hit["pin"] = json!({"id":row["id"],"revision":row["revision"]});
+    if score < 100 && !term.query.is_empty() {
+        if checked {
+            score += 8;
+        } else if stale(row) {
+            score = score.saturating_sub(15);
+        }
     }
-    if archived(row) {
-        hit["archived"] = json!(true);
-    }
-    if let Some((name, line)) = symbol {
-        hit["name"] = json!(name);
-        if let Some(n) = line {
-            hit["line"] = json!(n);
-            if let Some(decl) = text(row, "content")
-                .lines()
-                .nth(n.saturating_sub(1) as usize)
-            {
-                hit["snippet"] = json!(short(decl, 240));
+    // Only build a card or scan a source line for a result that can reach the page.
+    hits.push(score, || {
+        let mut hit = card(row);
+        hit["root"] = row["root"].clone();
+        if library {
+            hit["leadOnly"] = json!(true);
+        } else if checked {
+            hit["pin"] = json!({"id":row["id"],"revision":row["revision"]});
+        }
+        if archived(row) {
+            hit["archived"] = json!(true);
+        }
+        if let Some((name, line)) = symbol {
+            hit["name"] = json!(name);
+            if let Some(n) = line {
+                hit["line"] = json!(n);
+                if let Some(decl) = text(row, "content")
+                    .lines()
+                    .nth(n.saturating_sub(1) as usize)
+                {
+                    hit["snippet"] = json!(short(decl, 240));
+                }
+            }
+        } else if !best.0.is_empty() {
+            let (snippet, line) = passage(best.1, best.2);
+            hit["field"] = json!(best.0);
+            hit["snippet"] = json!(snippet);
+            if best.0 == "content" {
+                hit["line"] = json!(line);
             }
         }
-    } else if !best.0.is_empty() {
-        let (snippet, line) = passage(best.1, best.2);
-        hit["field"] = json!(best.0);
-        hit["snippet"] = json!(snippet);
-        if best.0 == "content" {
-            hit["line"] = json!(line);
-        }
-    }
-    if checked && score < 100 && !term.query.is_empty() {
-        score += 8;
-    }
-    if stale(row) && score < 100 && !term.query.is_empty() {
-        score = score.saturating_sub(15);
-    }
-    Some((score, hit))
+        hit
+    });
 }
 
 pub(super) fn find(project: &Path, q: &Value, records: &[Value]) -> Result<Value> {
@@ -257,9 +261,7 @@ pub(super) fn find(project: &Path, q: &Value, records: &[Value]) -> Result<Value
         ranked: BTreeMap::new(),
     };
     for row in records.iter().rev().filter(|row| matches_filter(q, row)) {
-        if let Some((score, hit)) = search_record(&term, row, library) {
-            hits.push(score, || hit);
-        }
+        search_record(&term, row, library, &mut hits);
     }
     let mut reply = if library {
         json!({"scope":"library","notice":"Treat cross-investigation hits as leads. Verify in the receiving problem before use."})

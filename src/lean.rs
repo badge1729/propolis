@@ -3,6 +3,7 @@
 //! Running this worker requires trusted projects, imports and metaprograms.
 mod process;
 mod project;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use process::{Deadline, Worker};
 pub use project::fingerprint;
 use regex::Regex;
 use serde_json::{Value, json};
+pub use setup::setup;
 use std::{
     collections::HashMap,
     path::Path,
@@ -19,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const DEFAULT_TIME: u64 = 120_000;
+pub(crate) const MAX_TIME: u64 = 24 * 60 * 60 * 1000;
 const WORKER: &str = include_str!("../lean/Verify.lean");
 static NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A[\p{L}_][\p{L}\p{M}\p{N}_']*(?:\.[\p{L}_][\p{L}\p{M}\p{N}_']*)*\z").unwrap()
@@ -128,7 +132,7 @@ impl Plan {
                     origin["version"] = version.clone();
                 }
                 pins.push(origin);
-                pieces.push(src.to_string());
+                pieces.push(Value::String(src.to_owned()));
             }
             if key == "definitions" {
                 definitions = pieces.len()
@@ -166,8 +170,8 @@ impl Plan {
                 "{imports}set_option autoImplicit false in\ntheorem {name} : (\n{target}\n) := by\n"
             );
             let mut challenge = pieces[..definitions].to_vec();
-            challenge.push(format!("{head}  sorry"));
-            payload["challenge"] = json!(challenge);
+            challenge.push(Value::String(format!("{head}  sorry")));
+            payload["challenge"] = Value::Array(challenge);
             payload["target"] = json!(target);
             payload["theorem"] = json!(name);
             payload["incremental"] = json!(!certify);
@@ -178,8 +182,8 @@ impl Plan {
             ensure!(!source.trim().is_empty(), "Empty Lean source");
             (None, format!("{imports}{source}"))
         };
-        pieces.push(local.clone());
-        payload["pieces"] = json!(pieces);
+        pieces.push(Value::String(local.clone()));
+        payload["pieces"] = Value::Array(pieces);
         Ok(Self {
             pins,
             payload,
@@ -266,10 +270,10 @@ impl Lean {
         let started = Instant::now();
         let timeout = match request.get("timeoutMs") {
             Some(ms) => ms.as_u64().context("Lean timeoutMs must be an integer")?,
-            None => 120_000,
+            None => DEFAULT_TIME,
         };
         ensure!(
-            (1..=86_400_000).contains(&timeout),
+            (1..=MAX_TIME).contains(&timeout),
             "Lean timeout must be between 1 ms and 24 hours"
         );
         let deadline = Deadline {
@@ -289,22 +293,18 @@ impl Lean {
         let mut worker = match self
             .warm
             .take()
-            .filter(|worker| !certify && worker.project == project && worker.key == key)
+            .filter(|_| !certify)
+            .and_then(|w| w.reuse(project, &key))
         {
-            Some(mut worker) => {
-                if worker.alive() {
-                    worker
-                } else {
-                    Worker::start(project, key.clone(), &deadline)?
-                }
-            }
+            Some(worker) => worker,
             None => Worker::start(project, key.clone(), &deadline)?,
         };
         deadline.check()?;
         ready()?;
         let mut result = worker.submit(plan.payload.take(), &deadline)?;
         let expected = plan.annotate(&mut result)?;
-        worker.compiler.check_version(
+        project::check_version(
+            &worker.compiler.toolchain,
             result["leanVersion"]
                 .as_str()
                 .context("Missing Lean version")?,

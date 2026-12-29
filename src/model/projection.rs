@@ -10,29 +10,34 @@ impl Graph {
     /// The graph already encodes transitive staleness.
     pub fn row(&self, db: &Store, epoch: &str, env: &str, id: &str) -> Result<Value> {
         let subject = self.get(id)?;
-        let rows = self.project(db, epoch, env, |r| {
-            r.id == id
-                || subject.is_goal() && r.kind == "proof" && r.target().is_some_and(|l| l.id == id)
-        })?;
-        rows.into_iter()
-            .find(|r| r["id"] == id)
+        let records = if subject.is_goal() {
+            self.records.as_slice()
+        } else {
+            &[]
+        };
+        let proofs = records
+            .iter()
+            .filter(|r| r.kind == "proof" && r.target().is_some_and(|l| l.id == id));
+        self.project(db, epoch, env, std::iter::once(subject).chain(proofs))?
+            .into_iter()
+            .next()
             .context("Missing record")
     }
 
     pub fn enrich(&self, db: &Store, epoch: &str, env: &str) -> Result<Vec<Value>> {
-        self.project(db, epoch, env, |_| true)
+        self.project(db, epoch, env, &self.records)
     }
 
-    fn project(
+    fn project<'a>(
         &self,
         db: &Store,
         epoch: &str,
         env: &str,
-        include: impl Fn(&Record) -> bool,
+        selected: impl IntoIterator<Item = &'a Record>,
     ) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
         let mut solved: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-        for r in self.records.iter().filter(|r| include(r)) {
+        for r in selected {
             let mut v = r.unchecked()?;
             if let Some(result) = &r.legacy_result {
                 v["result"] = result.clone();
@@ -45,11 +50,9 @@ impl Graph {
                 v["stale"] = json!(true);
                 v["status"] = json!("stale");
                 v["changedInputs"] = json!(
-                    r.links
-                        .iter()
-                        .filter(|l| l.hard()
-                            && (self.stale.contains(&l.id)
-                                || !self.get(&l.id).is_ok_and(|n| n.version == l.version)))
+                    r.live_inputs()
+                        .filter(|l| self.stale.contains(&l.id)
+                            || !self.get(&l.id).is_ok_and(|n| n.version == l.version))
                         .collect::<Vec<_>>()
                 );
                 rows.push(v);
@@ -104,9 +107,10 @@ impl Record {
             v["previouslyChecked"] = json!(j["outcome"] == "checked");
             return Ok(());
         }
+        v["job"] = j;
+        let j = &v["job"];
         let status = j["status"].as_str().context("Missing job status")?;
-        v["job"] = j.clone();
-        if crate::jobs::active(&j["status"]) {
+        if crate::store::job_active(&j["status"]) {
             v["status"] = json!(if status == "queued" {
                 "pending"
             } else {

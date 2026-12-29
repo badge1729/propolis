@@ -20,7 +20,7 @@ pub(crate) fn option(
         .with_context(|| format!("{key} must be an integer in {min}..={max}"))
 }
 
-fn budget(q: &Value) -> Result<usize> {
+pub(crate) fn budget(q: &Value) -> Result<usize> {
     option(q, "budget", 4096, 1024, 131072)
 }
 
@@ -362,9 +362,9 @@ pub(crate) fn list(roots: &[Record], q: &Value) -> Result<Value> {
         })
     };
     let hint = if roots.is_empty() {
-        "Use write with objective to name the conjecture, or start with content. Share the returned root, set agent per contributor and use area, title and role to organize work. Send guide for examples."
+        "Open a conjecture with {\"op\":\"open\",\"objective\":\"...\"}. Share its root. Send {\"op\":\"guide\"} for examples."
     } else {
-        "Pass root with a selected investigation ID."
+        "Choose an investigation and send its ID as root, or start a client with --root UUID."
     };
     // Existing catalog consumers need every saved root. The implicit
     // multi-investigation handoff always stays within its context budget.

@@ -13,12 +13,12 @@ use walkdir::WalkDir;
 
 use super::{
     WORKER,
-    process::{Deadline, capture, command},
+    process::{Deadline, capture},
 };
 
 const PIN: &str = include_str!("../../lean-toolchain");
 
-fn toolchain(project: &Path) -> Result<String> {
+pub(super) fn toolchain(project: &Path) -> Result<String> {
     let name = project.join("lean-toolchain");
     let pin = if name.try_exists()? {
         fs::read_to_string(name)?
@@ -27,7 +27,7 @@ fn toolchain(project: &Path) -> Result<String> {
     };
     let pin = pin.trim().trim_start_matches('\u{feff}').trim();
     ensure!(
-        !pin.is_empty() && !pin.contains(['\n', '\r', '\0']),
+        !pin.is_empty() && !pin.starts_with('-') && !pin.contains(['\n', '\r', '\0']),
         "Invalid lean-toolchain"
     );
     Ok(pin.to_owned())
@@ -58,6 +58,7 @@ pub(super) fn fingerprint_with(
     digest.update(WORKER);
     digest.update(toolchain(project)?);
     for key in [
+        "ELAN_HOME",
         "LEAN",
         "LEAN_PATH",
         "LEAN_SRC_PATH",
@@ -172,36 +173,37 @@ pub(super) fn fingerprint_with(
 pub(super) struct Compiler {
     pub toolchain: String,
     binary: PathBuf,
-    cwd: PathBuf,
+    pub(super) cwd: PathBuf,
     lake: Option<PathBuf>,
     lean_path: std::ffi::OsString,
 }
 
-impl Compiler {
-    pub fn check_version(&self, actual: &str) -> Result<()> {
-        // A standalone Lean executable earlier on PATH can silently ignore
-        // ELAN_TOOLCHAIN. Only official release pins encode a literal version.
-        if let Some(version) = self.toolchain.strip_prefix("leanprover/lean4:v")
-            && version.split('.').count() == 3
-            && version.split('.').all(|n| n.parse::<u32>().is_ok())
-        {
-            ensure!(
-                version == actual,
-                "Lean {actual} does not match project pin {}. Check Elan and PATH.",
-                self.toolchain
-            );
-        }
-        Ok(())
+pub(super) fn check_version(toolchain: &str, actual: &str) -> Result<()> {
+    // A standalone Lean executable earlier on PATH can silently ignore
+    // ELAN_TOOLCHAIN. Only official release pins encode a literal version.
+    if let Some(version) = toolchain.strip_prefix("leanprover/lean4:v")
+        && version.split('.').count() == 3
+        && version.split('.').all(|n| n.parse::<u32>().is_ok())
+    {
+        ensure!(
+            version == actual,
+            "Lean {actual} does not match project pin {toolchain}. Check Elan and PATH."
+        );
     }
+    Ok(())
+}
 
+impl Compiler {
     pub fn resolve(project: &Path, deadline: &Deadline) -> Result<Self> {
         let pin = toolchain(project)?;
-        let mut probe = command("lean");
+        let mut probe = super::setup::command(&pin, false)?;
         probe
             .arg("--print-prefix")
             .current_dir(project)
             .env("ELAN_TOOLCHAIN", &pin);
-        let output = capture(probe, deadline).context("Resolving Lean with Elan")?;
+        let output = capture(probe, deadline).context(
+            "Resolving Lean. For a missing toolchain, run `propolis setup lean` in the project",
+        )?;
         let prefix = PathBuf::from(output.trim());
         ensure!(
             prefix.is_absolute() && output.trim().lines().count() == 1,
@@ -236,11 +238,11 @@ impl Compiler {
         // Let Lake install its complete environment for both verification
         // and replay. Never parse, truncate or log a dump of that environment.
         let mut lean = if let Some(lake) = &self.lake {
-            let mut cmd = command(lake);
+            let mut cmd = Command::new(lake);
             cmd.arg("env").arg(&self.binary);
             cmd
         } else {
-            command(&self.binary)
+            Command::new(&self.binary)
         };
         lean.current_dir(&self.cwd)
             .env("ELAN_TOOLCHAIN", &self.toolchain)

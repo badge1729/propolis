@@ -403,6 +403,7 @@ pub struct Client {
     project: PathBuf,
     workspace: Option<Workspace>,
     agent: Option<String>,
+    root: Option<Uuid>,
     launcher: Option<PathBuf>,
 }
 
@@ -420,8 +421,16 @@ impl Client {
             project,
             workspace,
             agent,
+            root: None,
             launcher: None,
         })
+    }
+
+    /// Supply the default investigation for this client. Request values win.
+    /// This convenience for collaborators confers no access control.
+    pub fn with_root(mut self, root: Option<Uuid>) -> Self {
+        self.root = root;
+        self
     }
 
     /// Allow persistent calls to start a service using this trusted Propolis
@@ -446,6 +455,9 @@ impl Client {
         if let Some(agent) = &self.agent {
             args.entry("agent")
                 .or_insert_with(|| Value::String(agent.clone()));
+        }
+        if let Some(root) = self.root {
+            args.entry("root").or_insert_with(|| json!(root));
         }
         match &self.workspace {
             Some(workspace) => workspace.handle(q),

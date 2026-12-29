@@ -1,17 +1,41 @@
 //! Child process ownership shared by experiments and the Lean worker.
 use std::{
     io,
-    process::{Child, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
 };
 
 /// A supervised subprocess, including its descendants. Dropping the handle
 /// terminates the tree and reaps the process, including on an early error.
 pub(crate) struct Group {
-    pub(crate) child: Child,
+    child: Child,
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     #[cfg(unix)]
     group: Option<i32>,
+}
+
+impl Group {
+    /// Capture both streams before handing ownership to independent readers.
+    pub(crate) fn piped(cmd: &mut Command) -> io::Result<(Self, ChildStdout, ChildStderr)> {
+        let mut group = Self::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+        let out = group.child.stdout.take().expect("piped stdout");
+        let err = group.child.stderr.take().expect("piped stderr");
+        Ok((group, out, err))
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        // Descendants can keep inherited pipes open after the parent exits.
+        // Stop them before any reader waits for EOF.
+        if status.is_some() {
+            self.stop_tree();
+        }
+        Ok(status)
+    }
 }
 
 impl Drop for Group {
@@ -25,7 +49,7 @@ impl Drop for Group {
 
 #[cfg(unix)]
 impl Group {
-    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
         use std::os::unix::process::CommandExt;
         let child = command.process_group(0).spawn()?;
         Ok(Self {
@@ -33,7 +57,7 @@ impl Group {
             child,
         })
     }
-    pub(super) fn stop_tree(&mut self) {
+    fn stop_tree(&mut self) {
         if let Some(id) = self.group.take() {
             // SAFETY: the child was started as leader of a new process group.
             unsafe {
@@ -82,8 +106,8 @@ mod windows {
         Ok(job)
     }
 
-    // ChildExt::main_thread_handle is nightly-only. The suspended child has
-    // a single thread, which the stable Windows snapshot APIs can identify.
+    // Rust 1.95 predates stable ChildExt::main_thread_handle. Identify the
+    // suspended child's only thread using the Windows snapshot APIs.
     fn resume(child: &Child) -> io::Result<()> {
         // SAFETY: The thread snapshot API ignores the optional process ID.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -123,7 +147,7 @@ mod windows {
     }
 
     impl Group {
-        pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
             let job = create_job()?;
             let handle = job.as_raw_handle();
             // Do not allow a child to fork before it belongs to the job.
@@ -144,7 +168,7 @@ mod windows {
             Ok(process)
         }
 
-        pub(in crate::experiment) fn stop_tree(&mut self) {
+        pub(super) fn stop_tree(&mut self) {
             drop(self.job.take());
         }
     }

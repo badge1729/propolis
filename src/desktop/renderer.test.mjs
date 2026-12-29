@@ -141,3 +141,20 @@ test('job stage and proof verdict remain separate in desktop status badges',()=>
   assert.equal(verified('finished'),false);
   assert.equal(verified('refuted'),true);
 });
+
+test('the renderer honors server pin validity and discards mismatched receipts without mutating the frame',()=>{
+  const frame={format:'propolis/2',root:'r',notebooks:[
+    {id:'r',revision:2,goal:'Parity',type:'problem',research:'True',check:{revision:1,status:'checked'}}
+  ],items:[
+    {id:'@1',type:'definition',revision:2,status:'stale',check:{revision:2,status:'checked'}},
+    {id:'@2',type:'proof',status:'unchecked',conclusion:{id:'r',rel:'proves',stale:true},
+      from:[{id:'@1',revision:1,rel:'uses',pinned:true}]}
+  ]};
+  const current=graph(frame);
+  assert.equal(current.byId.get('r').check,undefined);
+  assert.equal(current.byId.get('@1').check,undefined);
+  assert.equal(current.byId.get('@2').proposition,undefined);
+  assert.equal(current.inputs.get('@2')[0].stale,false);
+  assert.deepEqual(current.uses.get('@1'),['@2']);
+  assert.equal(frame.items[0].check.status,'checked');
+});

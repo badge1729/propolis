@@ -1,43 +1,53 @@
 # Propolis architecture
 
-One trusted local project is the unit of persistence, scheduling and discovery. Investigations live inside that project. An agent may leave at any time. Its drafts, decisions, evidence, proof inputs and unresolved obligations remain available to whoever takes over.
+One project owns a SQLite database, a service and its workers. Each conjecture has an investigation in that project. Agents share versioned records, jobs and handoffs. Their reasoning loops and strategies live outside Propolis.
 
-## Process boundaries
+## Request path
 
 ```text
-  JSONL agent      MCP stdio       CLI request       Windows monitor
-       |               |                |              | read only
-       +---------------+----------------+--------------+
-                        project service
-                               |
-                validate and resolve the root
-                               |
-          +--------------------+---------------------+
-          |                    |                     |
-   revisions and links    job scheduler       read projections
-          |               /           \        and event cursors
-          |          Lean worker    two experiment workers
-          |               |               |
-          +--------- SQLite in WAL mode --+
-                               |
-                    SHA-256 object storage
+   CLI / JSON Lines / MCP            Windows viewer
+             │                          │ read only
+             └──────── local service ───┘
+                            │
+  embedded Rust ──► Workspace::handle
+                            │
+                   validate and normalize
+                     ┌──────┴──────┐
+                   query          write
+                     │             │
+                  project state + store
+                            │
+                   SQLite + objects
+                            ↕
+                  Lean and program workers
 ```
 
-[main.rs](src/main.rs) starts thin clients. The CLI uses [transport](src/transport.rs) to discover or start the per-project service on loopback. Embedded clients connect to an existing service by default. To allow automatic startup, supply the Propolis executable to `Client::with_autostart`. The endpoint and client/server capabilities live in a private user registry outside the project. The server takes an exclusive project writer lock. Concurrent clients share the same state. Discovery can be retried. Submitted edits are never automatically resent. A lost reply calls for reading history before retrying. Agent names provide attribution only. Everyone with access to the service has the same privileges.
+| Boundary | Responsibility |
+| --- | --- |
+| [Transport](src/transport.rs) | Discover the service, authenticate both peers on loopback, send a request and return its result. Discovery can retry. An edit is sent once. Check history after a lost reply. |
+| [Protocol](src/protocol.rs) | Share definitions between validation and discovery. Normalize shortcuts and older spellings before dispatch. |
+| [Workspace](src/workspace.rs) | Own state, worker lifetime and shutdown. Route requests to [queries](src/workspace/query.rs), [mutations](src/workspace/write.rs) or [job controls](src/workspace/jobs.rs). |
+| [Model](src/model.rs) | Construct and validate revisions, track dependencies and determine current status. |
+| [Store](src/store.rs) | Own SQL, indexes, integrity checks, transactions, event history and recovery. |
+| [Views](src/views.rs) | Turn the same current records into agent context, search results, graph data and desktop snapshots. |
 
-The service and the [Rust library](src/lib.rs) share [Workspace::handle](src/workspace.rs). The [protocol](src/protocol.rs) validates a request against the same operation definitions that agents can inspect with `schema`. A typed operation selects the [query](src/workspace/query.rs) or [mutation](src/workspace/write.rs) path. Database access is serialized. Project scans, job waits and external processes run outside the write transaction. A condition variable wakes event readers, job waiters and workers. The MCP adapter exposes one [request schema](src/protocol.rs) through [propolis_run](src/transport/mcp.rs). Cancelling an MCP call releases the caller's wait. Explicit `cancel` addresses a shared job.
+The CLI creates a missing directory on `open`. The service matches an exact trimmed objective title and creates it only if absent, holding the writer lock through lookup and insertion. Duplicate titles require an explicit root. A name is for discovery. Share the UUID to retain identity across title edits.
 
-The [desktop adapter](src/desktop.rs) sends catalog entries and snapshots to the [WinForms host](src/desktop/Propolis.cs) and [renderer](src/ui/). The host can select known investigations and pause the display. It cannot submit arbitrary workspace commands. The viewer prefers a reachable project service. For isolated agents and saved projects a [read-only SQLite connection](src/store/observe.rs) follows the same event sequence and renders only committed data, including updates in the write-ahead log. The observer skips writer startup, migrations, recovery and verification. Only a matching service epoch and environment can attest to a current Lean check.
+The CLI can start one service per project. Embedded clients opt in with `Client::with_autostart`. The endpoint registry is private to the user. A project lock excludes a second writer. Client defaults for `root` and `agent` confer no permissions.
+
+[JSON Lines](src/main.rs) preserves call order. [MCP](src/transport/mcp.rs) exposes a single tool, `propolis_run`. Cancelling an MCP request abandons the wait. Explicit `cancel` addresses the shared job. The [desktop](src/desktop.rs) follows a live service or committed SQLite data through a [read-only connection](src/store/observe.rs). Only the service can report a check as current.
 
 ## Persistent model
 
-[The agent interface](src/protocol.rs) exposes eight everyday operations and five kinds. A document holds prose or Lean declarations. A statement represents a goal, a proof targets a statement, a program records computation, and an artifact stores data. Prose documents may change role, become a formal statement, or develop into a proof. The stored role names still drive the original desktop and legacy importer. Requests normalize into the same versioned mutation path. An inline program or proof and its job commit together. The first such request can initialize its investigation atomically.
+Agents use eight everyday operations and five kinds. A document holds prose or Lean declarations. A statement names a goal, a proof targets a statement, a program records a computation, and an artifact stores data. The stored role distinguishes observations, reviews, approaches and handoffs.
 
 [Store](src/store.rs) uses `.propolis/workspace.sqlite3` with foreign keys, full synchronous writes and schema versioning. A transaction appends the revision, advances the head, logs its event and queues associated work together. Large serialized records and job payloads (8 KiB and above) are written first, addressed by SHA-256 in `.propolis/objects` and checked on read. A crash before commit can leave an unreferenced object. Memory mode keeps the same objects in a temporary SQLite table.
 
 [Schema 2](src/store/schema.rs) adds indexed dependency edges, a certificate lookup and durable locks on verified objectives. Migration and recovery share one transaction. Startup fails if a required table is missing. Record identity, job metadata and object digests are checked on read. New job metadata also records the result digest to detect mismatched payloads. Older jobs without that digest remain readable.
 
-[Focused reads](src/workspace/query.rs) follow only relevant dependencies. Reading a note skips the compiler fingerprint and unrelated job results. [Responses](src/reading.rs) default to 4,096 serialized characters for a record. Continuations pin the revision and, for output, stderr and Lean source, the job that supplied the text. Historical source has no current proof authority. Full reads use `detail:true`.
+Creating a record resolves its direct links and their transitive inputs with an indexed query. A note with no links needs no other record bodies. The next local ID comes from the database index. A focused read adds direct proofs when reading a goal. An edit or rerun can invalidate downstream work, so it examines the full investigation. Editorial edits keep the in-memory dependency index intact.
+
+[Reads](src/reading.rs) and context default to 4,096 serialized characters. A text continuation pins the revision and, for output, diagnostics and Lean source, the job. Offsets count Unicode characters in the original field. Use `detail:true` for a complete record. Historical reads never establish a current proof.
 
 | Data | Identity and meaning |
 | --- | --- |
@@ -72,11 +82,11 @@ A review is an opinion. A failed approach, a finite counterexample search and a 
 
 ## Jobs and recovery
 
-[Planning](src/plan.rs) resolves the complete input graph in dependency order. [Scheduling](src/jobs.rs) maintains a FIFO queue for each worker type. Jobs move from queued through worker startup for Lean, then running and finally a terminal state. A finished verifier job can return a draft with goals or errors. Check the record status for the current mathematical result. Submit with `wait:false` to obtain a resumable job reference. A wait timeout only bounds the caller's wait. The job's own `timeoutMs` bounds execution.
+[Planning](src/plan.rs) resolves the complete input graph in dependency order. [Scheduling](src/workspace/jobs.rs) maintains a FIFO queue for each worker type. Jobs move from queued through worker startup for Lean, then running and finally a terminal state. A finished verifier job can return a draft with goals or errors. Check the record status for the current mathematical result. Submit with `wait:false` to obtain a resumable job reference. A wait timeout only bounds the caller's wait. The job's own `timeoutMs` bounds execution.
 
 A queued request is checked against its input hash before execution. Simultaneous Lean checks share a job only when the request, environment and target version match. Changing a material input withdraws queued jobs in the editing transaction. After commit, the service signals obsolete processes, checks versions again at completion and discards superseded results. An explicit stop cancels work. On crash recovery, unfinished jobs become interrupted. Saved programs never run automatically.
 
-[Experiments](src/experiment.rs) execute Python, JavaScript, shell or Rust with the project as working directory. Standard input is a JSON array containing pinned input text, scope, formal proposition and any result. Output, error text, exit details, language, limits and hashes are recorded. Defaults are 30 seconds and 256 KiB of output. The maxima are seven days and 16 MiB. Cancellation uses Windows job objects or Unix process groups. Set `PROPOLIS_PYTHON` to select a particular interpreter.
+[Experiments](src/experiment.rs) execute Python, JavaScript, shell or Rust with the project as working directory. Standard input is a JSON array containing pinned input text, scope, formal proposition and any result. Output, error text, exit details, language, limits and hashes are recorded. Defaults are 30 seconds and 256 KiB of output. The maxima are seven days and 16 MiB. Lean and experiments use the same [process owner](src/process.rs) for bounded output and descendant cleanup via Windows job objects or Unix process groups. Set `PROPOLIS_PYTHON` to select a particular interpreter.
 
 ## Lean checks and export
 
@@ -90,6 +100,8 @@ Lean imports, the installed compiler, project code and local programs are truste
 
 ## Handoff and retrieval
 
-[Status projection](src/model/projection.rs) derives current state from record heads, pinned versions and job history. The [views](src/views.rs) share this projection. Context defaults to 8,192 serialized characters, with an allowed range of 1,024 to 131,072. The selected goal, nearby obligations, alternatives, handoffs, negative findings and recent changes compete for this budget. The event preview is bounded. Use `events` and its cursor for lossless catch-up. Search ranks literal text, declarations and project Lean source matches. Hidden directories, generated files, links and oversized sources are skipped. Graph views filter relations by proof, provenance or research role.
+[Status projection](src/model/projection.rs) combines pinned revisions and job results. [Context](src/views/context.rs) prioritizes area handoffs, open obligations, warnings and focused records. Ordinary calls read just the latest event for the cursor. Use `since` for a bounded preview of changed records or `events` for lossless catch-up. An area filter scopes the preview. The cursor covers the whole investigation.
 
-Agent orchestration and mathematical strategy belong to clients. The [handoff exercise](examples/handoff.rs) is a deterministic regression scenario with two service lifetimes, a preserved counterexample, an unfinished proof and fresh certification. Transport tests cover simultaneous clients, MCP, restart and recovery. The [legacy reader](src/legacy.rs) reconstructs original notebooks and area logs without inheriting their verification authority.
+[Search](src/views/search.rs) ranks matching records, declarations and project Lean sources. Detailed cards are built for the requested page. Graph views filter relations by proof, provenance or research role. The [desktop bridge](src/desktop/bridge.rs) sends the workspace catalog separately from changing snapshots. The renderer builds map links on demand.
+
+The [handoff example](examples/handoff.rs) exercises two service lifetimes, preserved negative evidence, an unfinished proof and fresh certification. [Transport tests](tests/transport.rs) cover simultaneous clients, independent investigation defaults, MCP, restart and recovery.

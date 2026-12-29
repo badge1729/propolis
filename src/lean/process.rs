@@ -1,11 +1,10 @@
 //! Bounded I/O and cancellation for Lean and Lake. A cancelled session
 //! cannot share a protocol stream or a cached import with a later job.
 use std::{
-    ffi::OsStr,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    path::{Path, PathBuf},
-    process::{ChildStdout, Command, Stdio},
+    path::Path,
+    process::{ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
@@ -20,7 +19,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::{WORKER, project::Compiler};
-use crate::experiment::Group;
+use crate::process::Group;
 
 const POLL: Duration = Duration::from_millis(25);
 const MAX_RESPONSE: u64 = 32 << 20;
@@ -51,14 +50,16 @@ impl Deadline<'_> {
             }
         }
     }
-}
 
-pub(super) fn command(bin: impl AsRef<OsStr>) -> Command {
-    let mut cmd = Command::new(bin);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd
+    fn wait(&self, process: &mut Group) -> Result<ExitStatus> {
+        loop {
+            self.check()?;
+            if let Some(status) = process.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(POLL.min(self.end.saturating_duration_since(Instant::now())));
+        }
+    }
 }
 
 type Output = Receiver<io::Result<String>>;
@@ -93,42 +94,40 @@ fn last_diagnostics(output: &Output) -> String {
     }
 }
 
-fn launch(cmd: &mut Command) -> Result<(Group, ChildStdout, Output)> {
-    let mut group = Group::spawn(cmd)
-        .with_context(|| format!("Launching {}", cmd.get_program().to_string_lossy()))?;
-    let child = &mut group.child;
-    let stdout = child.stdout.take().context("Missing Lean command stdout")?;
-    let stderr = child.stderr.take().context("Missing Lean command stderr")?;
-    Ok((group, stdout, drain(stderr)?))
-}
-
 pub(super) fn capture(mut cmd: Command, deadline: &Deadline) -> Result<String> {
     deadline.check()?;
-    let (mut child, stdout, err) = launch(&mut cmd)?;
+    let (mut child, stdout, stderr) = Group::piped(cmd.stdin(Stdio::null()))
+        .with_context(|| format!("Launching {}", cmd.get_program().to_string_lossy()))?;
     let out = drain(stdout)?;
-    loop {
-        deadline.check()?;
-        if let Some(status) = child.child.try_wait()? {
-            let stdout = deadline.recv(&out)??;
-            let stderr = deadline.recv(&err)??;
-            ensure!(
-                status.success(),
-                "Lean command failed ({status}): {}{}",
-                stderr.trim(),
-                stdout.trim()
-            );
-            return Ok(stdout);
-        }
-        thread::sleep(POLL);
-    }
+    let err = drain(stderr)?;
+    let status = deadline.wait(&mut child)?;
+    let stdout = deadline.recv(&out)??;
+    let stderr = deadline.recv(&err)??;
+    ensure!(
+        status.success(),
+        "Lean command failed ({status}): {}{}",
+        stderr.trim(),
+        stdout.trim()
+    );
+    Ok(stdout)
+}
+
+fn read_frame(reader: &mut impl BufRead, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_until(b'\n', &mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "Lean response exceeds {limit} bytes"
+    );
+    Ok(bytes)
 }
 
 pub(super) struct Worker {
     child: Group,
+    stdin: Option<ChildStdin>,
     lines: Receiver<Result<Vec<u8>>>,
     diagnostics: Output,
-    pub project: PathBuf,
-    pub key: String,
+    key: String,
     pub compiler: Compiler,
     temp: TempDir,
 }
@@ -142,7 +141,7 @@ impl Worker {
         let script = temp.path().join("Verify.lean");
         fs::write(&script, WORKER)?;
         deadline.check()?;
-        let (child, stdout, diagnostics) = launch(
+        let (mut child, stdout, stderr) = Group::piped(
             compiler
                 .invoke()
                 .arg("--run")
@@ -150,70 +149,70 @@ impl Worker {
                 .stdin(Stdio::piped()),
         )
         .context("Launching Lean verifier")?;
+        let diagnostics = drain(stderr)?;
         let mut input = BufReader::new(stdout);
-        let (tx, rx) = mpsc::sync_channel(8);
+        let (tx, lines) = mpsc::sync_channel(1);
         thread::Builder::new()
             .spawn(move || {
                 loop {
-                    let mut line = Vec::new();
-                    let read = input
-                        .by_ref()
-                        .take(MAX_RESPONSE + 1)
-                        .read_until(b'\n', &mut line);
-                    match read {
-                        Ok(0) => break,
-                        Ok(n) if n as u64 > MAX_RESPONSE => {
-                            let _ = tx.send(Err(anyhow::anyhow!("Lean response exceeds 32 MiB")));
-                            break;
-                        }
-                        Err(err) => {
-                            let _ = tx.send(Err(err.into()));
-                            break;
-                        }
-                        Ok(_) => {
-                            if tx.send(Ok(line)).is_err() {
-                                break;
-                            }
-                        }
+                    let line = read_frame(&mut input, MAX_RESPONSE);
+                    if matches!(&line, Ok(bytes) if bytes.is_empty()) {
+                        break;
+                    }
+                    let failed = line.is_err();
+                    if tx.send(line).is_err() || failed {
+                        break;
                     }
                 }
             })
             .context("Starting Lean protocol reader")?;
-        // Wait for actual Lean initialization, including compilation of the
-        // verifier, before reporting the job as running to watching clients.
-        let mut startup = String::new();
-        loop {
-            match deadline.recv(&rx) {
-                Ok(line) => {
-                    let line = line?;
-                    let text = String::from_utf8_lossy(&line);
-                    if text.trim() == "propolis-ready" {
-                        break;
-                    }
-                    if startup.len() < 4096 {
-                        startup.extend(text.chars().take(4096));
-                    }
-                }
-                Err(e) => {
-                    deadline.check()?;
-                    let stderr = last_diagnostics(&diagnostics);
-                    return Err(e.context(format!("Starting Lean verifier: {startup}{stderr}")));
-                }
-            }
-        }
-        Ok(Self {
+        let worker = Self {
+            stdin: child.take_stdin(),
             child,
-            lines: rx,
+            lines,
             diagnostics,
-            project: project.to_owned(),
             key,
             compiler,
             temp,
-        })
+        };
+        // Do not report a running job before Lean has compiled the verifier.
+        worker.receive(deadline, "Starting Lean verifier", |line| {
+            (line.trim_ascii() == b"propolis-ready").then_some(())
+        })?;
+        Ok(worker)
     }
 
-    pub fn alive(&mut self) -> bool {
-        matches!(self.child.child.try_wait(), Ok(None))
+    pub fn reuse(mut self, project: &Path, key: &str) -> Option<Self> {
+        (self.compiler.cwd == project
+            && self.key == key
+            && matches!(self.child.try_wait(), Ok(None)))
+        .then_some(self)
+    }
+
+    // Only the exact startup marker or a response carrying this request's
+    // token is protocol data. Retain a bounded prefix of other output on error.
+    fn receive<T>(
+        &self,
+        deadline: &Deadline,
+        phase: &str,
+        accept: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T> {
+        let mut diagnostics = Vec::new();
+        loop {
+            let line = match deadline.recv(&self.lines) {
+                Ok(line) => line?,
+                Err(error) => {
+                    deadline.check()?;
+                    let out = String::from_utf8_lossy(&diagnostics);
+                    let err = last_diagnostics(&self.diagnostics);
+                    return Err(error.context(format!("{phase}: {out}{err}")));
+                }
+            };
+            if let Some(reply) = accept(&line) {
+                return Ok(reply);
+            }
+            diagnostics.extend_from_slice(&line[..line.len().min(4096 - diagnostics.len())]);
+        }
     }
 
     pub fn submit(&mut self, mut value: Value, deadline: &Deadline) -> Result<Value> {
@@ -224,7 +223,7 @@ impl Worker {
         let mut request = serde_json::to_vec(&value)?;
         request.push(b'\n');
         // Writing can block on an unresponsive compiler or a cold start.
-        let mut stdin = self.child.child.stdin.take().context("Lean input closed")?;
+        let mut stdin = self.stdin.take().context("Lean input closed")?;
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .spawn(move || {
@@ -233,37 +232,25 @@ impl Worker {
             })
             .context("Starting Lean protocol writer")?;
         let (stdin, written) = deadline.recv(&rx)?;
-        self.child.child.stdin = Some(stdin);
+        self.stdin = Some(stdin);
         written.context("Sending request to Lean")?;
-        let mut diagnostics = String::new();
-        loop {
-            let line = match deadline.recv(&self.lines) {
-                Ok(line) => line?,
-                Err(error) => {
-                    deadline.check()?;
-                    let err = last_diagnostics(&self.diagnostics);
-                    return Err(error.context(format!("Lean stopped: {diagnostics}{err}")));
-                }
-            };
-            let Some(payload) = line.strip_prefix(token.as_bytes()) else {
-                if diagnostics.len() < 4096 {
-                    diagnostics.push_str(&String::from_utf8_lossy(&line[..line.len().min(4096)]));
-                }
-                continue;
-            };
-            let result: Value = serde_json::from_slice(payload).context("Parsing Lean response")?;
-            if let Some(failure) = result["failure"].as_str() {
-                bail!("Lean: {failure}")
-            }
-            ensure!(
-                matches!(
-                    (statement_only, result["status"].as_str()),
-                    (true, Some("valid" | "repair")) | (false, Some("checked" | "repair" | "open"))
-                ),
-                "Invalid Lean status"
-            );
-            return Ok(result);
+        let result: Value = self
+            .receive(deadline, "Lean stopped", |line| {
+                line.strip_prefix(token.as_bytes())
+                    .map(serde_json::from_slice)
+            })?
+            .context("Parsing Lean response")?;
+        if let Some(failure) = result["failure"].as_str() {
+            bail!("Lean: {failure}")
         }
+        ensure!(
+            matches!(
+                (statement_only, result["status"].as_str()),
+                (true, Some("valid" | "repair")) | (false, Some("checked" | "repair" | "open"))
+            ),
+            "Invalid Lean status"
+        );
+        Ok(result)
     }
 
     // Run the complete exported module through the stock compiler as a file.
@@ -272,19 +259,13 @@ impl Worker {
         let path = self.temp.path().join("Workspace.lean");
         fs::write(&path, source)?;
         // Release the in-process import cache before starting another compiler.
-        drop(self.child.child.stdin.take());
-        loop {
-            deadline.check()?;
-            if let Some(status) = self.child.child.try_wait()? {
-                ensure!(
-                    status.success(),
-                    "Lean verifier stopped before replay ({status}): {}",
-                    last_diagnostics(&self.diagnostics)
-                );
-                break;
-            }
-            thread::sleep(POLL);
-        }
+        drop(self.stdin.take());
+        let status = deadline.wait(&mut self.child)?;
+        ensure!(
+            status.success(),
+            "Lean verifier stopped before replay ({status}): {}",
+            last_diagnostics(&self.diagnostics)
+        );
         let mut cmd = self.compiler.invoke();
         cmd.arg(path);
         capture(cmd, deadline).context("Fresh Lean replay")?;
@@ -295,6 +276,28 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_frames_stop_at_the_newline_or_first_excess_byte() -> Result<()> {
+        let mut stream = b"abc\ndefghij\n".as_slice();
+        assert_eq!(read_frame(&mut stream, 4)?, b"abc\n");
+        assert!(read_frame(&mut stream, 4).is_err());
+        assert_eq!(stream, b"ij\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_commands_do_not_wait_for_descendants_to_close_the_pipes() -> Result<()> {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & printf done"]);
+        let deadline = Deadline {
+            cancel: &AtomicBool::new(false),
+            end: Instant::now() + Duration::from_secs(5),
+        };
+        assert_eq!(capture(command, &deadline)?, "done");
+        Ok(())
+    }
 
     #[test]
     fn bounded_diagnostics_drain_the_entire_stream() -> Result<()> {

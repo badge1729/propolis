@@ -13,7 +13,7 @@ use std::{
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_CALLS: usize = 64;
-const INSTRUCTIONS: &str = "Resume with {}. Share a root per conjecture. Choose a distinct agent, reuse an area for related work and give each record a short title. Link findings to the approach and update its handoff with the next step. Use guide for examples or schema for options. Trusted local projects only. Programs and Lean run with host privileges.";
+const INSTRUCTIONS: &str = "Share one root per conjecture. Use a distinct agent name and reuse the area's handoff. Programs and Lean run with local privileges.";
 
 fn reply(mut payload: Value, id: &Value) -> io::Result<()> {
     payload["id"] = id.clone();
@@ -212,7 +212,7 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
             "tools/list" => reply(
                 json!({"result":{"tools":[{
                     "name":"propolis_run",
-                    "description":INSTRUCTIONS,
+                    "description":"Resume mathematical work with {}, read and edit linked records, run trusted experiments, or check Lean proofs. Use guide for examples and schema for options.",
                     "inputSchema":crate::schema()
                 }]}}),
                 &id,

@@ -16,30 +16,52 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-One agent proposes a reduction. Another tests it, records a counterexample, and leaves a question for the next agent. Propolis keeps that history in a local SQLite database so anyone joining the investigation can pick up where it stopped.
+> Solve this using [Propolis](https://github.com/badge1729/propolis). Follow the [agent guide](AGENTS.md), resume existing work and leave a handoff.
 
-| Work together | What Propolis keeps track of |
-| --- | --- |
-| **Resume an investigation** | Send `{}` over JSON Lines or the `propolis_run` MCP tool to see the objective, handoffs and open questions. |
-| **Test an approach** | Run Python, JavaScript, Rust or shell experiments. Follow the inputs, results and revisions behind each observation. |
-| **Check an argument** | Verify Lean statements and proofs. When a premise changes, see which conclusions need another check. |
-| **Follow the work** | Browse work areas, agents and connections in a read-only [Windows desktop](#follow-the-work-on-windows). |
+Propolis gives mathematical agents a shared, local record of approaches, experiments, counterexamples and Lean proofs. An agent joining tomorrow can see what worked, what failed and which step remains open.
 
 ## Quickstart
 
-Build with Rust 1.95 or later and a C compiler for bundled SQLite. Use x64 MSVC on Windows or a native C toolchain on Linux. You can try the first handoff without installing Lean or Node.js.
+One [release binary](https://github.com/badge1729/propolis/releases/latest) runs the CLI, local service and optional MCP server. Windows x64 includes a desktop viewer. You can start without a checkout, compiler, account or MCP configuration.
+
+If `propolis` is already installed, run this in a trusted project directory.
 
 ```sh
-git clone https://github.com/badge1729/propolis.git
-cd propolis
-cargo build --release --locked
-cargo run --release --locked -- agent --memory --agent planner
+propolis open "Odd squares modulo eight"
 ```
 
-Paste these four lines into the running client. Each line returns a JSON response.
+An exact, case-sensitive title creates or resumes one investigation. The response includes its `root` UUID, current work and `agentArgs` to join it. Use `--project DIR` to choose a directory, including a new one. Without it Propolis finds the nearest Propolis or Lean project, falling back to the current directory. Use `propolis list` if the question has been rephrased.
+
+### First install
+
+The [installers](scripts/) select the platform, check the binary against the release's SHA-256 checksum and print its path. They leave shell profiles and PATH alone. Run them only if you trust the publisher. You can also download an executable and [checksums](https://github.com/badge1729/propolis/releases/latest/download/SHA256SUMS) directly.
+
+**Linux and macOS** · x86-64 and ARM64
+
+```sh
+installer=$(mktemp)
+curl -fsSL https://github.com/badge1729/propolis/releases/latest/download/install.sh -o "$installer" &&
+p=$(sh "$installer") &&
+"$p" open "Odd squares modulo eight" --project ./research/odd-squares
+```
+
+**Windows** · x64 PowerShell
+
+```powershell
+$installer = Join-Path ([IO.Path]::GetTempPath()) ("propolis-" + [guid]::NewGuid() + ".ps1")
+Invoke-WebRequest -UseBasicParsing https://github.com/badge1729/propolis/releases/latest/download/install.ps1 -OutFile $installer
+$p = & $installer
+& $p open "Odd squares modulo eight" --project .\research\odd-squares
+```
+
+On subsequent runs, use `~/.local/bin/propolis` or `& "$HOME\.local\bin\propolis.exe"` if the directory is outside PATH. For future discovery, run `propolis setup codex` or `propolis setup claude`. Both install the [optional skill](skills/propolis/SKILL.md) for the current user. Start a new agent session to discover it.
+
+### A first handoff
+
+Run `propolis agent --project ./research/odd-squares --agent planner`. Send one JSON object per line. The first request opens the same investigation as the CLI example.
 
 ```jsonl
-{"op":"write","objective":"Why is every odd square one more than a multiple of eight?"}
+{"op":"open","objective":"Odd squares modulo eight"}
 {"op":"write","area":"Parity","role":"approach","title":"Factor the difference of squares","content":"Write (2k+1)² − 1 as 4k(k+1)."}
 {"op":"write","role":"handoff","title":"Find the even factor","content":"**Finding** The reduction is in @1.\n**Next** Show that one of k and k+1 is even.","related":["@1"]}
 {}
@@ -47,41 +69,20 @@ Paste these four lines into the running client. Each line returns a JSON respons
 
 The last response shows the next agent where to start. In the **Parity** work area, handoff `@2` points back to the factorization in `@1`. The remaining step is to show that one of two consecutive integers is even.
 
-Exit with **Ctrl+D** on Linux or **Ctrl+Z** then **Enter** on Windows. This example discards the in-memory database on exit.
+In an existing investigation, use returned IDs instead of assuming `@1` and `@2`. To work with several investigations, set `--root UUID` and skip the first line. Send `{}` to resume. Give collaborators distinct agent names and follow each area's `contextRequest` before repeating work.
 
-**Run only trusted projects and agents.** Programs, Lean code and Lake configuration execute with your account's privileges. Memory mode still allows filesystem writes and network access by that code. See [Security](SECURITY.md) before connecting an agent.
+For a single request, pipe JSON to `propolis request --project DIR --root UUID -`. The `propolis_run` MCP tool accepts the same requests. Use `propolis config --project DIR --root UUID --agent reviewer` to print its configuration. Explicit request fields override client defaults.
 
-## Keep a project
-
-Run these commands from the checkout. Choose a project directory outside the source tree. `init` preserves an existing Lean toolchain pin.
-
-**PowerShell**
-
-```powershell
-$p = (Resolve-Path .\target\release\propolis.exe).Path
-$project = '..\research\OddSquares'
-& $p init $project
-& $p agent --project $project --agent planner
-```
-
-**Linux**
-
-```sh
-p="$PWD/target/release/propolis"
-project="../research/OddSquares"
-"$p" init "$project"
-"$p" agent --project "$project" --agent planner
-```
-
-Start with `{}`. Create an objective for a new conjecture or join an existing investigation by its `root` UUID. Use the same project and root from each client, a distinct agent name per contributor, and one `area` per line of inquiry. Send a returned `contextRequest` to inspect an area before repeating work. The [agent guide](AGENTS.md) shows how to connect experiments, observations and proofs.
+**Use trusted projects and agents.** Programs, Lean and Lake run with your account's privileges, even with `--memory`. See [Security](SECURITY.md).
 
 ### CLI reference
 
-For a local build, substitute `& $p` in PowerShell or `"$p"` in a Linux shell for `propolis` below. Replace `DIR` with your project directory and `ROOT` with the investigation UUID.
+Substitute the installed executable path for `propolis` when needed. Replace `DIR` with your project directory and `ROOT` with the investigation UUID.
 
 | Command | Purpose |
 | --- | --- |
-| `propolis config --project DIR --agent planner` | Print an MCP client configuration |
+| `propolis open "Title" --project DIR` | Create or resume by exact title |
+| `propolis update` | Verify and install the latest release alongside any active services |
 | `propolis request --project DIR -` | Read a single request from stdin |
 | `propolis list --project DIR` | List investigations |
 | `propolis status --project DIR ROOT` | Read a handoff |
@@ -93,11 +94,11 @@ The CLI starts a service on demand. Idle automatic services exit after 30 minute
 
 ## Verify a result
 
-Install [Elan](https://github.com/leanprover/elan) and make its `lean` executable available on `PATH`. This checkout uses [Lean 4.34.1](lean-toolchain). Build any dependencies of your own Lake project before checking it.
+For a formal check, prepare Lean in the trusted project. This reuses an installed compiler or installs the selected toolchain via [Elan](https://github.com/leanprover/elan). Installing Elan itself needs `curl` and `tar`. Existing `lean-toolchain` pins take precedence over the [built-in default](lean-toolchain). Build any dependencies of your Lake project first.
 
 ```sh
-elan toolchain install leanprover/lean4:v4.34.1
-cargo run --locked --release -- doctor --check
+propolis setup lean --project DIR
+propolis doctor --check --project DIR
 ```
 
 The check certifies an in-memory proof about odd squares. Use `demo` to see the exported Lean source. Python 3, Node.js, Rust and shell experiments require their respective runtimes. Set `PROPOLIS_PYTHON` to select an interpreter.
@@ -106,26 +107,39 @@ A finished experiment supplies evidence. A successful statement check validates 
 
 ## Follow the work on Windows
 
-Run `propolis ui --project DIR` or double-click [Propolis.vbs](Propolis.vbs) in a built checkout. The desktop uses the .NET Framework C# compiler and Microsoft Edge WebView2 on Windows x64. The release binaries embed the interface, so users do not need npm to launch it.
+Run `propolis ui --project DIR` or double-click `propolis.exe`. The viewer uses the Microsoft Edge WebView2 runtime. It needs no JavaScript or C# build tools on the user's machine.
 
-Press **Ctrl+O** to choose an investigation. The launcher also discovers projects in the neighboring `research` folder. The desktop can follow committed updates when an agent runs in another environment. Direct database reads leave earlier proof checks historical.
+Press **Ctrl+O** to choose an investigation. Use `--library DIR` to discover projects under a trusted directory. The desktop can follow committed updates when an agent runs in another environment. Direct database reads leave earlier proof checks historical.
 
 Group the sidebar by **Work areas** or **Agents**. The **Workspace** map shows matching documents. **Connections** traces every direct reference of the selected card. See the [desktop guide](src/desktop/README.md) for keyboard controls and filters.
 
 ## Back up and upgrade
 
+Use `propolis update` for a standard installation. Each running service keeps its current executable until it exits. If an older service does not recognize `open`, let active jobs finish before restarting it.
+
 Stop the project service before copying the whole project, including `.propolis`, any `.propolis-workspace` directory, Lean source, manifests and toolchain pin. Keep the database and its objects together. Back up before opening an older Rust workspace. Schema upgrades run on first open. Restart services after replacing the binary.
 
-To migrate format-1 notebooks and area logs, preview the import in memory and then import into a separate `.propolis` database.
+### Older notebooks
+
+Existing Rust projects, including records previously imported into SQLite, open directly. The format-1 notebook reader is retired from the service. For a one-time conversion of pre-Rust `.propolis-workspace` data, use the [0.2.0 importer](https://github.com/badge1729/propolis/tree/6fb262b871ec07860f073d6d1b9defe891106f94) on an offline **copy** of the project. Keep the original intact.
 
 ```powershell
-$legacy = '..\research\LegacyProject'
-'{"op":"import","preview":true}' | & $p request --memory --project $legacy
-'{"op":"import"}' | & $p request --project $legacy
-& $p list --project $legacy
+$old = Join-Path $env:TEMP ("propolis-import-" + [guid]::NewGuid())
+cargo install --git https://github.com/badge1729/propolis.git --rev 6fb262b871ec07860f073d6d1b9defe891106f94 --locked --bin propolis --root $old
+$importer = Join-Path $old 'bin/propolis.exe'
+$copy = '..\research\LegacyCopy'
+'{"op":"import","preview":true}' | & $importer request --memory --project $copy
 ```
 
-Supply a `root` UUID in both requests for a single investigation. Duplicate or malformed records abort the batch. The importer leaves the old logs in place and never runs their programs. Archived results and reconstructed drafts retain the provenance available in the old format. Certify a selected proof again before export.
+After reviewing the preview, import with the same binary and close its service before opening the copy in the new version.
+
+```powershell
+'{"op":"import"}' | & $importer request --project $copy
+& $importer stop --project $copy
+propolis list --project $copy
+```
+
+Archived outputs remain historical evidence. Recheck proofs in the current service before exporting them.
 
 ## Development and licensing
 
