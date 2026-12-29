@@ -217,7 +217,6 @@ impl Worker {
 
     pub fn submit(&mut self, mut value: Value, deadline: &Deadline) -> Result<Value> {
         deadline.check()?;
-        let statement_only = value["statement"].is_string();
         let token = Uuid::new_v4().simple().to_string();
         value["token"] = Value::String(token.clone());
         let mut request = serde_json::to_vec(&value)?;
@@ -243,13 +242,6 @@ impl Worker {
         if let Some(failure) = result["failure"].as_str() {
             bail!("Lean: {failure}")
         }
-        ensure!(
-            matches!(
-                (statement_only, result["status"].as_str()),
-                (true, Some("valid" | "repair")) | (false, Some("checked" | "repair" | "open"))
-            ),
-            "Invalid Lean status"
-        );
         Ok(result)
     }
 

@@ -1,117 +1,305 @@
-//! Construct a candidate revision. The caller owns persistence and rollback.
-use super::{Graph, Link, RELS, Record, primitive, require_revision};
-use crate::{now, protocol::Op, store::Store};
+//! Build one revision from validated fields. Preserve existing pins on edits.
+use super::{Graph, Kind, Link, Record, area};
+use crate::{now, store::Store};
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct Pin {
+    pub(crate) root: Option<String>,
+    pub id: String,
+    pub(crate) rel: String,
+    pub(crate) revision: Option<i64>,
+    pub(crate) version: Option<i64>,
+}
+
+// Resolve prose aliases before matching, de-duplicating and saving links.
+fn relation(owner: Kind, rel: &str) -> &str {
+    match (owner, rel) {
+        (Kind::Document | Kind::Argument, "uses") => "input",
+        _ => rel,
+    }
+}
+
+// A proof has a single conclusion, even when its direction changes.
+fn group(owner: Kind, rel: &str) -> &str {
+    match relation(owner, rel) {
+        "refutes" => "proves",
+        other => other,
+    }
+}
+
+impl Pin {
+    fn matches(&self, l: &Link, owner: Kind) -> bool {
+        self.id == l.id && relation(owner, &self.rel) == l.rel
+    }
+    fn accepts(&self, revision: i64, version: i64) -> bool {
+        self.revision.is_none_or(|v| v == revision) && self.version.is_none_or(|v| v == version)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Draft {
+    pub kind: Option<Kind>,
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub formal: Option<String>,
+    pub modules: Option<Vec<String>>,
+    pub area: Option<String>,
+    pub name: Option<String>,
+    pub tag: Option<String>,
+    pub scope: Option<String>,
+    pub language: Option<String>,
+    pub witness: Option<Value>,
+    pub append: Option<String>,
+    pub links: Option<Vec<Pin>>,
+    pub add_links: Vec<Pin>,
+    pub remove_links: Vec<Pin>,
+    #[serde(skip)]
+    pub replace_relations: Vec<&'static str>,
+}
+
+impl Draft {
+    /// Only inherited proof inputs are eligible for automatic refresh.
+    pub(crate) fn retains_use(&self, link: &Link) -> bool {
+        link.rel == "uses"
+            && self.links.is_none()
+            && !self.replace_relations.contains(&"uses")
+            && !self
+                .remove_links
+                .iter()
+                .any(|p| p.matches(link, Kind::Proof))
+    }
+
+    /// Titles require a second check against the existing subject. List every
+    /// field so adding a new one requires explicitly classifying it.
+    pub fn metadata_only(&self) -> bool {
+        matches!(self, Self{
+            title:_,area:_,tag:_,kind:None,content:None,formal:None,modules:None,
+            name:None,scope:None,language:None,witness:None,append:None,links:None,
+            add_links,remove_links,replace_relations
+        } if add_links.is_empty() && remove_links.is_empty() && replace_relations.is_empty())
+    }
+}
+
 impl Graph {
-    fn links(&self, q: &Value, saved: &[Link]) -> Result<Vec<Link>> {
-        let patch = q.get("links").is_none();
-        let mut out = if patch { saved.to_vec() } else { Vec::new() };
-        if let Some(removals) = q["removeLinks"].as_array() {
-            for row in removals {
-                let index = out
-                    .iter()
-                    .position(|l| row["id"] == l.id && row["rel"] == l.rel)
-                    .context("No matching link to remove")?;
-                let link = &out[index];
-                ensure!(
-                    row.get("revision").is_none_or(|v| v == link.revision)
-                        && row.get("version").is_none_or(|v| v == link.version),
-                    "Pin for {} changed. Read the link before removing it.",
-                    link.id
-                );
-                out.remove(index);
-            }
-        }
-        let Some(rows) = q[if patch { "addLinks" } else { "links" }].as_array() else {
-            return Ok(out);
-        };
-        ensure!(rows.len() + out.len() <= 512, "Too many links");
-        for row in rows {
-            let rel = row["rel"].as_str().context("Each link needs a rel")?;
-            ensure!(RELS.contains(&rel), "Unknown link relation {rel}");
-            let id = row["id"].as_str().context("Each link needs an id")?;
+    fn links(&self, record: &Record, draft: &Draft, previous_kind: Kind) -> Result<Vec<Link>> {
+        let saved = &record.links;
+        let additions = draft.links.as_ref().unwrap_or(&draft.add_links);
+        // Validate before matching a saved link as well as before resolving
+        // a head. Two investigations can both have an @1 at revision 1.
+        for pin in additions.iter().chain(&draft.remove_links) {
             ensure!(
-                !out.iter().any(|l: &Link| l.id == id && l.rel == rel),
-                "Repeated {rel} link to {}",
-                id
+                pin.root.as_deref().is_none_or(|owner| owner == record.root),
+                "Pin for {} belongs to another investigation. Read it in this investigation first.",
+                pin.id
             );
-            // Preserve an exact existing pin. New pins always use current heads.
-            if let Some(link) = saved.iter().find(|l| {
-                l.rel == rel
-                    && l.id == id
-                    && row["revision"] == l.revision
-                    && row["version"] == l.version
-            }) {
-                out.push(link.clone());
+        }
+        let mut out = if draft.links.is_none() && draft.replace_relations.is_empty() {
+            saved.clone()
+        } else {
+            Vec::new()
+        };
+        for pin in &draft.remove_links {
+            let mut matches = out.iter().enumerate().filter(|(_, l)| {
+                pin.matches(l, previous_kind) && pin.accepts(l.revision, l.version)
+            });
+            let (index, _) = matches
+                .next()
+                .context("No matching link to remove. Read its current pin.")?;
+            ensure!(
+                matches.next().is_none(),
+                "Multiple links to {}. Include the revision to remove.",
+                pin.id
+            );
+            out.remove(index);
+        }
+        ensure!(additions.len() + out.len() <= 512, "Too many links");
+        for pin in additions {
+            let rel = relation(record.kind, &pin.rel);
+            let prior = saved.iter().find(|l| {
+                pin.matches(l, record.kind)
+                    && pin.revision == Some(l.revision)
+                    && pin.version == Some(l.version)
+            });
+            // Older editorial relations may map to distinct related revisions.
+            // Preserve them on round trips without admitting new duplicates.
+            ensure!(
+                out.iter()
+                    .filter(|l| pin.matches(l, record.kind))
+                    .all(|existing| rel == "related"
+                        && prior.is_some_and(|p| p != existing)
+                        && saved.contains(existing)),
+                "Repeated {} link to {}",
+                rel,
+                pin.id
+            );
+            if let Some(old) = prior {
+                out.push(old.clone());
                 continue;
             }
-            let r = self.get(id)?;
+            let r = self.get(&pin.id)?;
             ensure!(
-                row.get("revision").is_none_or(|rev| rev == r.revision)
-                    && row.get("version").is_none_or(|v| v == r.version),
-                "{} changed. Read revision {} before retrying.",
+                pin.accepts(r.revision, r.version),
+                "{} changed. Read revision {} and pass its {{root,id,revision}} before retrying.",
                 r.id,
                 r.revision
             );
             out.push(Link {
                 id: r.id.clone(),
                 rel: rel.into(),
-                version: r.version,
                 revision: r.revision,
+                version: r.version,
             });
         }
-        Ok(out)
+        if draft.replace_relations.is_empty() {
+            return Ok(out);
+        }
+        // Refill the original positions, including interleaved link groups.
+        // Repeating an identical shortcut must not change the material version.
+        let mut merged = Vec::with_capacity(saved.len() + out.len());
+        for old in saved {
+            if let Some(rel) = draft
+                .replace_relations
+                .iter()
+                .find(|rel| group(previous_kind, rel) == group(previous_kind, &old.rel))
+            {
+                if let Some(i) = out
+                    .iter()
+                    .position(|l| group(record.kind, &l.rel) == group(record.kind, rel))
+                {
+                    merged.push(out.remove(i));
+                }
+            } else {
+                merged.push(old.clone());
+            }
+        }
+        merged.extend(out);
+        ensure!(merged.len() <= 512, "Too many links");
+        Ok(merged)
     }
 
-    pub fn change(&self, db: &Store, op: Op, root: &str, agent: &str, q: &Value) -> Result<Record> {
-        let old = if matches!(op, Op::Edit | Op::Restore) {
-            let record = self.get(q["id"].as_str().context("Missing id")?)?;
-            require_revision(q, record)?;
-            Some(record)
-        } else {
-            None
+    // Work stays with the narrowest branch shared by its named inputs.
+    // Background references only guide placement if no input has an area.
+    fn inherited_area(&self, links: &[Link]) -> String {
+        let areas = links.iter().filter_map(|link| {
+            let name = self.get(&link.id).ok()?.area.trim();
+            (!name.is_empty()).then_some((link.hard(), name))
+        });
+        let material = areas.clone().any(|(hard, _)| hard);
+        let mut names = areas.filter_map(|(hard, name)| (hard == material).then_some(name));
+        let Some(first) = names.next() else {
+            return String::new();
         };
-        let mut r = match old {
-            Some(existing) if op == Op::Restore => {
-                let rev = q["fromRevision"].as_i64().context("Provide fromRevision")?;
-                db.record(root, &existing.id, rev)?
+        let key = area::key(first);
+        let mut depth = key.split(area::SEPARATOR).count();
+        for name in names {
+            depth = key
+                .split(area::SEPARATOR)
+                .take(depth)
+                .zip(area::key(name).split(area::SEPARATOR))
+                .take_while(|(a, b)| a == b)
+                .count();
+            if depth == 0 {
+                return String::new();
             }
-            Some(existing) => existing.clone(),
-            None if op == Op::Start => Record {
-                id: root.into(),
-                root: root.into(),
-                kind: "problem".into(),
-                ..Record::default()
-            },
-            None => Record {
-                id: db.next_id(root)?,
-                root: root.into(),
-                kind: q["kind"].as_str().context("Provide kind")?.into(),
-                ..Record::default()
-            },
-        };
-        if op != Op::Restore {
-            self.apply_fields(&mut r, q, old.is_some())?;
         }
-        if old.is_none() {
-            if q.get("area").is_none() {
-                // A single shared line of inquiry is unambiguous. An explicit
-                // empty area opts out, and edits never silently move a record.
-                let mut areas = r.links.iter().filter_map(|link| {
-                    let area = &self.get(&link.id).ok()?.area;
-                    (!area.trim().is_empty()).then_some(area)
-                });
-                if let Some(first) = areas.next()
-                    && areas.all(|next| next == first)
-                {
-                    r.area.clone_from(first);
+        area::branch(first, depth - 1).unwrap_or_default()
+    }
+
+    pub fn change(
+        &self,
+        db: &Store,
+        agent: &str,
+        old: Option<&Record>,
+        mut r: Record,
+        draft: &Draft,
+    ) -> Result<Record> {
+        for (from, into) in [
+            (&draft.title, &mut r.title),
+            (&draft.content, &mut r.content),
+            (&draft.formal, &mut r.formal),
+            (&draft.name, &mut r.name),
+            (&draft.tag, &mut r.tag),
+            (&draft.scope, &mut r.scope),
+            (&draft.language, &mut r.language),
+        ] {
+            if let Some(value) = from {
+                into.clone_from(value);
+            }
+        }
+        if r.formal.trim().is_empty() {
+            r.formal.clear();
+        }
+        if let Some(body) = &draft.append {
+            ensure!(
+                old.is_some() && draft.content.is_none(),
+                "Use append only on edits without content"
+            );
+            if !r.content.is_empty() {
+                r.content.push('\n');
+            }
+            r.content.push_str(body);
+        }
+        if let Some(modules) = &draft.modules {
+            r.modules.clone_from(modules);
+        }
+        if draft.witness.is_some() {
+            r.witness.clone_from(&draft.witness);
+        }
+        let previous_kind = r.kind;
+        // Determine the receiving kind before resolving new links. A new
+        // Lean declaration with a conclusion becomes a proof below.
+        let mut infer_lean = false;
+        if let Some(previous) = old {
+            let prose = matches!(previous.kind, Kind::Document | Kind::Argument);
+            let kind = match draft.kind {
+                Some(kind) => kind,
+                None if prose && draft.formal.is_some() => Kind::Statement,
+                None if prose && draft.language.as_deref() == Some("lean") => {
+                    infer_lean = true;
+                    Kind::Definition
                 }
-            }
-            if r.title.is_empty() {
-                r.title = self.suggest_title(&r);
-            }
+                None => r.kind,
+            };
+            ensure!(
+                r.kind == kind || (prose && !matches!(kind, Kind::Problem | Kind::Program)),
+                "Only a document can become a statement, definition or proof"
+            );
+            r.kind = kind;
+        } else if r.id != r.root {
+            r.kind = draft.kind.context("Missing record kind")?;
+        }
+        if draft.links.is_some()
+            || !draft.add_links.is_empty()
+            || !draft.remove_links.is_empty()
+            || !draft.replace_relations.is_empty()
+        {
+            r.links = self.links(&r, draft, previous_kind)?;
+        }
+        // An edit can supply both the Lean source and its first conclusion.
+        if infer_lean && r.target().is_some() {
+            r.kind = Kind::Proof;
+        } else if r.kind == Kind::Document && r.target().is_some() {
+            r.kind = Kind::Argument;
+        }
+        // An explicit empty area opts out. Edits never silently move a record.
+        if let Some(name) = &draft.area {
+            r.area = area::normalize(name);
+        } else if old.is_none() {
+            r.area = self.inherited_area(&r.links);
+        }
+        // Only refresh a label that we generated. An explicit title can
+        // equal the original first line and still be intentional.
+        if old.is_none() {
+            r.generated_title = r.title.is_empty();
+        } else if draft.title.is_some() {
+            r.generated_title = false;
+        }
+        if r.generated_title && (old.is_none() || !draft.metadata_only()) {
+            r.title = self.suggest_title(&r);
         }
         r.updated = now();
         r.agent = agent.into();
@@ -123,7 +311,7 @@ impl Graph {
             r.version = previous.version;
         } else {
             if let Some(previous) = old
-                && previous.kind == "problem"
+                && previous.kind == Kind::Problem
                 && db.sealed(previous)?
             {
                 anyhow::bail!(
@@ -137,6 +325,45 @@ impl Graph {
         Ok(r)
     }
 
+    // Replay only changes the tested revision. All other pins, including
+    // program inputs, must still validate. Preserve the original evidence.
+    pub fn replay(&self, db: &Store, agent: &str, record: &Record, against: i64) -> Result<Record> {
+        ensure!(
+            record.witness.is_some(),
+            "Only a saved witness can be replayed against a statement"
+        );
+        let mut r = record.clone();
+        let input = r
+            .links
+            .iter_mut()
+            .find(|l| l.rel == "input")
+            .context("Missing statement input")?;
+        let target = self.current(&input.id)?;
+        ensure!(
+            against == target.revision,
+            "Expected revision {} of {}",
+            target.revision,
+            target.id
+        );
+        input.revision = target.revision;
+        input.version = target.version;
+        r.id = db.next_id(&r.root)?;
+        r.legacy_result = None;
+        r.tag = "retest".into();
+        r.title = format!("Retest {} against {} r{}", record.id, target.id, against);
+        self.change(
+            db,
+            agent,
+            None,
+            r,
+            &Draft {
+                kind: Some(Kind::Program),
+                area: Some(record.area.clone()),
+                ..Default::default()
+            },
+        )
+    }
+
     fn suggest_title(&self, record: &Record) -> String {
         let first = record
             .content
@@ -144,9 +371,9 @@ impl Graph {
             .map(str::trim)
             .find(|s| !s.is_empty())
             .unwrap_or(record.formal.trim());
-        let title = match record.kind.as_str() {
-            "proof" if !record.name.is_empty() => record.name.clone(),
-            "proof" if !first.is_empty() => {
+        let title = match record.kind {
+            Kind::Proof if !record.name.is_empty() => record.name.clone(),
+            Kind::Proof if !first.is_empty() => {
                 let Some(target) = record.target() else {
                     return String::new();
                 };
@@ -158,7 +385,7 @@ impl Graph {
                 let goal = self.get(&target.id).map_or(&target.id, |goal| &goal.title);
                 format!("{action} · {goal}")
             }
-            "definition" if !first.is_empty() => {
+            Kind::Definition if !first.is_empty() => {
                 let declaration = record.content.lines().find_map(|line| {
                     let mut words = line.split_whitespace();
                     match words.next()? {
@@ -169,12 +396,13 @@ impl Graph {
                 });
                 format!("Lean declarations · {}", declaration.unwrap_or(&record.id))
             }
-            "experiment" if !first.is_empty() => {
+            Kind::Program if !first.is_empty() => {
                 let language = match record.language.as_str() {
                     "python" => "Python",
                     "javascript" => "JavaScript",
                     "rust" => "Rust",
-                    _ => "Shell",
+                    "shell" => "Shell",
+                    other => other,
                 };
                 format!("{language} experiment {}", record.id)
             }
@@ -186,75 +414,5 @@ impl Graph {
                 .to_owned(),
         };
         title.chars().take(80).collect()
-    }
-
-    fn apply_fields(&self, r: &mut Record, q: &Value, editing: bool) -> Result<()> {
-        for (key, field) in [
-            ("title", &mut r.title),
-            ("content", &mut r.content),
-            ("formal", &mut r.formal),
-            ("name", &mut r.name),
-            ("tag", &mut r.tag),
-            ("area", &mut r.area),
-            ("scope", &mut r.scope),
-            ("language", &mut r.language),
-        ] {
-            if let Some(v) = q.get(key) {
-                *field = v
-                    .as_str()
-                    .with_context(|| format!("{key} must be text"))?
-                    .into()
-            }
-        }
-        if let Some(v) = q.get("modules") {
-            r.modules = serde::Deserialize::deserialize(v)?
-        }
-        if q.get("links").is_some() || q.get("addLinks").is_some() || q.get("removeLinks").is_some()
-        {
-            r.links = self.links(q, &r.links)?
-        }
-        if editing {
-            r.edit_kind(q)?;
-        }
-        if let Some(v) = q.get("append") {
-            ensure!(
-                editing && q.get("content").is_none(),
-                "Use append only on edits without content"
-            );
-            if !r.content.is_empty() {
-                r.content.push('\n')
-            }
-            r.content
-                .push_str(v.as_str().context("append must be text")?);
-        }
-
-        Ok(())
-    }
-}
-
-impl Record {
-    // Resolve the role after applying links, so formalizing an existing
-    // argument and formalizing a note with a new target work identically.
-    fn edit_kind(&mut self, q: &Value) -> Result<()> {
-        let prose = primitive(&self.kind) == "document" && self.kind != "definition";
-        let kind = match q["kind"].as_str() {
-            Some(kind) if kind == self.kind => return Ok(()),
-            Some(kind) => {
-                ensure!(
-                    prose
-                        && matches!(primitive(kind), "document" | "statement" | "proof")
-                        && kind != "problem",
-                    "Only a prose document can change role or become a statement, Lean declaration or proof"
-                );
-                kind
-            }
-            None if !prose => return Ok(()),
-            None if q.get("formal").is_some() => "statement",
-            None if q["language"] == "lean" && self.target().is_some() => "proof",
-            None if q["language"] == "lean" => "definition",
-            None => return Ok(()),
-        };
-        self.kind = kind.into();
-        Ok(())
     }
 }

@@ -4,7 +4,6 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    time::UNIX_EPOCH,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -67,7 +66,6 @@ pub(super) fn fingerprint_with(
         "LAKE_HOME",
         "LAKE_CONFIG",
         "LAKE_PKG_URL_MAP",
-        "ELAN_HOME",
         "LD_LIBRARY_PATH",
         "DYLD_LIBRARY_PATH",
         "PATH",
@@ -89,10 +87,14 @@ pub(super) fn fingerprint_with(
                 || (!n.starts_with('.')
                     && !matches!(n.as_ref(), "node_modules" | "target" | "dist" | "build"))
         });
-    // Imported .olean files can be large. Stream each digest and keep
-    // cancellation responsive during the before/after project scans.
+    // Local Lake outputs and adjacent imports follow the same content
+    // identity rule. Replacing a build artifact can preserve size and time.
+    let build = project.join(".lake/build/lib/lean");
+    let compiled = build
+        .try_exists()?
+        .then(|| WalkDir::new(&build).sort_by_file_name());
     let mut buffer = vec![0; 64 * 1024];
-    for entry in sources {
+    for entry in sources.chain(compiled.into_iter().flatten()) {
         checkpoint()?;
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -101,12 +103,15 @@ pub(super) fn fingerprint_with(
         let path = entry.path();
         let rel = path.strip_prefix(project)?;
         let manifest = rel == Path::new("lake-manifest.json");
-        if !manifest
-            && rel != Path::new("lakefile.toml")
-            && path
-                .extension()
-                .is_none_or(|ext| ext != "lean" && ext != "olean")
-        {
+        let tracked = match path.extension().and_then(|e| e.to_str()) {
+            Some("lean" | "olean") => true,
+            Some("private" | "server") => path
+                .file_stem()
+                .is_some_and(|s| Path::new(s).extension().is_some_and(|e| e == "olean")),
+            Some("ir" | "dll" | "so" | "dylib" | "trace") => path.starts_with(&build),
+            _ => manifest || rel == Path::new("lakefile.toml"),
+        };
+        if !tracked {
             continue;
         }
         let mut file =
@@ -137,34 +142,6 @@ pub(super) fn fingerprint_with(
         digest.update(rel.as_os_str().as_encoded_bytes());
         digest.update([0]);
         digest.update(hash.finalize());
-    }
-    // Stamp local compiled modules as well as their editable sources. Ignore
-    // the Lake config cache and logs, which may change on every lake env.
-    let build = project.join(".lake/build/lib/lean");
-    if build.try_exists()? {
-        for entry in WalkDir::new(&build).sort_by_file_name() {
-            checkpoint()?;
-            let entry = entry?;
-            let path = entry.path();
-            if !entry.file_type().is_file()
-                || !matches!(
-                    path.extension().and_then(|s| s.to_str()),
-                    Some("olean" | "private" | "server" | "ir" | "dll" | "so" | "dylib")
-                )
-            {
-                continue;
-            }
-            let metadata = entry.metadata()?;
-            digest.update(path.strip_prefix(project)?.as_os_str().as_encoded_bytes());
-            digest.update(metadata.len().to_le_bytes());
-            digest.update(
-                metadata
-                    .modified()?
-                    .duration_since(UNIX_EPOCH)?
-                    .as_nanos()
-                    .to_le_bytes(),
-            );
-        }
     }
     checkpoint()?;
     Ok(hex::encode(digest.finalize()))

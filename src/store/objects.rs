@@ -1,11 +1,10 @@
-//! Publish each content-addressed object before SQLite can reference it.
-//! A failed transaction may orphan a file, but cannot replace a prior one.
+//! New objects participate in the same SQLite transaction as their references.
+//! Older projects can still contain immutable files under .propolis/objects.
 use super::{Store, digest};
 use anyhow::{Context, Result, ensure};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, io::Write};
-use tempfile::NamedTempFile;
+use std::fs;
 
 const INLINE_LIMIT: usize = 8192;
 
@@ -17,24 +16,17 @@ impl Store {
         }
         let bytes = data.as_bytes();
         let hash = digest(bytes);
-        if let Some(dir) = &self.blobs {
-            let path = dir.join(&hash);
-            if path.try_exists()? {
-                // A damaged object may still have the correct filename.
-                ensure!(fs::read(path)? == bytes, "Corrupt object {hash}");
-            } else {
-                let mut f = NamedTempFile::new_in(dir)?;
-                f.write_all(bytes)?;
-                f.as_file().sync_all()?;
-                f.persist_noclobber(path)?;
-                #[cfg(unix)]
-                fs::File::open(dir)?.sync_all()?;
-            }
-        } else {
-            self.db.execute(
-                "INSERT OR IGNORE INTO attachments(hash,bytes) VALUES(?1,?2)",
+        let inserted = self.db.execute(
+            "INSERT INTO attachments(hash,bytes) VALUES(?1,?2) ON CONFLICT(hash) DO NOTHING",
+            params![hash, bytes],
+        )?;
+        if inserted == 0 {
+            let matches: bool = self.db.query_row(
+                "SELECT bytes=?2 FROM attachments WHERE hash=?1",
                 params![hash, bytes],
+                |row| row.get(0),
             )?;
+            ensure!(matches, "Corrupt object {hash}");
         }
         Ok(format!("#{hash}"))
     }
@@ -47,16 +39,19 @@ impl Store {
             hash.len() == 64 && hash.bytes().all(|x| x.is_ascii_hexdigit()),
             "Invalid object key"
         );
-        let bytes: Vec<u8> = if let Some(dir) = &self.blobs {
-            fs::read(dir.join(hash)).with_context(|| format!("Missing object {hash}"))?
-        } else {
-            self.db
-                .query_row(
-                    "SELECT bytes FROM attachments WHERE hash=?1",
-                    [hash],
-                    |row| row.get(0),
-                )
-                .with_context(|| format!("Missing object {hash}"))?
+        let mut query = self
+            .db
+            .prepare_cached("SELECT bytes FROM attachments WHERE hash=?1")?;
+        let bytes: Vec<u8> = match query.query_row([hash], |row| row.get(0)).optional()? {
+            Some(bytes) => bytes,
+            None => {
+                let path = self
+                    .legacy_objects
+                    .as_ref()
+                    .with_context(|| format!("Missing object {hash}"))?
+                    .join(hash);
+                fs::read(path).with_context(|| format!("Missing object {hash}"))?
+            }
         };
         ensure!(digest(&bytes) == hash, "Corrupt object {hash}");
         Ok(serde_json::from_slice(&bytes)?)

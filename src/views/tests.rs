@@ -1,6 +1,16 @@
 use super::*;
-use std::fs;
+use std::{fs, path::Path};
 use tempfile::tempdir;
+
+fn query(project: &Path, q: &Value, records: &[Value], events: &[Value]) -> Result<Value> {
+    let request: Query = serde_json::from_value(q.clone())?;
+    if matches!(request.op, Op::Search | Op::Library) {
+        let mut search = Search::new(&request)?;
+        search.scan(records, |r| Ok(r.clone()))?;
+        return Ok(search.finish(project));
+    }
+    super::query(&request, records, events)
+}
 
 fn example() -> Vec<Value> {
     vec![
@@ -19,6 +29,35 @@ fn example() -> Vec<Value> {
             "links":[{"id":"@5","rel":"inspired_by","revision":1,"version":1}]}),
         json!({"id":"@7","kind":"argument","status":"saved","content":"Use modular arithmetic","links":[{"id":"root","rel":"proves","revision":1,"version":1}]}),
     ].into_iter().map(|mut r| {r["root"]=json!("root");r}).collect()
+}
+
+#[test]
+fn search_prioritizes_exact_targets_and_exposes_assumptions() -> Result<()> {
+    let dir = tempdir()?;
+    let mut rows = example();
+    rows[3]["title"] = rows[1]["formal"].clone();
+    let exact = query(
+        dir.path(),
+        &json!({"op":"search","root":"root","query":rows[1]["formal"]}),
+        &rows,
+        &[],
+    )?;
+    assert_eq!(exact["hits"][0]["id"], "@1");
+    assert_eq!(exact["hits"][0]["formal"], rows[1]["formal"]);
+    let proof = query(
+        dir.path(),
+        &json!({"op":"search","root":"root","query":"@2"}),
+        &rows,
+        &[],
+    )?;
+    let hit = &proof["hits"][0];
+    for link in rows[2]["links"].as_array_mut().unwrap() {
+        link["root"] = json!("root");
+    }
+    assert_eq!(hit["links"], rows[2]["links"]);
+    assert_eq!(hit["status"], "conditional");
+    assert!(hit.get("pin").is_none());
+    Ok(())
 }
 
 #[test]
@@ -41,26 +80,23 @@ fn proof_graph_exposes_alternatives_and_obligations() -> Result<()> {
 }
 
 #[test]
-fn context_separates_opinion_evidence_and_scope() -> Result<()> {
+fn focused_context_follows_each_pin_and_filters_unrelated_work() -> Result<()> {
     let records = example();
     let events = [
         json!({"seq":22,"id":"@2","status":"submitted"}),
         json!({"seq":28,"id":"@5","status":"saved"}),
     ];
-    let q = json!({"op":"context","root":"root","id":"@1","since":22});
+    let q = json!({"op":"context","root":"root","id":"@1","since":21});
     let c = query(Path::new("."), &q, &records, &events)?;
     assert_eq!(c["status"], "open");
     assert_eq!(c["focus"]["formal"], records[1]["formal"]);
-    assert_eq!(c["negativeFindings"][0]["scope"], "integer products");
-    assert_eq!(c["reviews"][0]["evidence"], "opinion");
-    assert_eq!(c["experiments"][0]["evidence"], "archived experiment");
-    assert!(
-        array(&c, "alternatives")
-            .iter()
-            .any(|a| a["links"][1]["status"] == "open")
-    );
+    assert_eq!(c["impact"]["downstream"], 1);
+    assert_eq!(c["dependents"][0]["rel"], "requires");
+    assert_eq!(c["alternatives"][0]["links"][1]["status"], "open");
+    assert!(c["experiments"].is_null() && c["notes"].is_null());
     assert_eq!(c["nextRequest"]["since"], 28);
     assert_eq!(array(&c, "changes").len(), 1);
+    assert_eq!(c["changes"][0]["id"], "@2");
     let caught_up = query(
         Path::new("."),
         &json!({"op":"context","root":"root","since":33}),
@@ -73,39 +109,86 @@ fn context_separates_opinion_evidence_and_scope() -> Result<()> {
 }
 
 #[test]
-fn setbacks_are_visible_without_hiding_job_or_stale_warnings() -> Result<()> {
+fn only_explicit_counterexamples_are_flagged_and_warnings_remain_visible() -> Result<()> {
     let mut records = example();
-    for (id, tag, status) in [
-        ("@8", "negative", "saved"),
-        ("@9", "Dead end", "saved"),
-        ("@10", "gap", "stale"),
-        ("@11", "counterexample", "running"),
-    ] {
-        records.push(
-            json!({"id":id, "kind":"approach", "root":"root", "revision":1,
-            "tag":tag, "scope":"odd n", "status":status, "content":"Fails at 3"}),
-        );
-    }
     records.push(
-        json!({"id":"@12","kind":"approach","root":"root","status":"saved",
-        "links":[{"rel":"blocks","id":"@1"}]}),
+        json!({"id":"@8","kind":"experiment","tag":"counterexample","scope":"n ≤ 7",
+        "status":"finished","revision":1,"witness":{"n":3},"result":{"output":"False"},
+        "links":[{"id":"@1","rel":"input","revision":2,"version":1}]}),
     );
-    let c = query(
+    records.push(
+        json!({"id":"@9","kind":"note","tag":"dead_end","status":"saved",
+        "links":[{"id":"@1","rel":"related"}]}),
+    );
+    records.push(
+        json!({"id":"@10","kind":"experiment","tag":"counterexample","status":"stale",
+        "result":{"output":"stale output"}}),
+    );
+    records.push(json!({"id":"@11","kind":"experiment","tag":"counterexample","status":"running"}));
+    let response = query(
         Path::new("."),
-        &json!({"op":"context","root":"root"}),
+        &json!({"op":"context","root":"root","budget":8192}),
         &records,
         &[],
     )?;
-    let negatives: HashSet<_> = array(&c, "negativeFindings")
-        .iter()
-        .map(|r| text(r, "id"))
-        .collect();
-    assert_eq!(negatives, HashSet::from(["@3", "@8", "@9", "@12"]));
-    assert_eq!(c["negativeFindings"][0]["kind"], "document");
-    assert_eq!(c["negativeFindings"][0]["role"], "approach");
-    assert_eq!(c["active"][0]["id"], "@11");
-    assert_eq!(c["needsAttention"][0]["id"], "@10");
-    assert_eq!(c["reviews"][0]["evidence"], "opinion");
+    assert_eq!(array(&response, "negativeFindings").len(), 1);
+    let witness = &response["negativeFindings"][0];
+    assert_eq!(witness["kind"], "program");
+    assert_eq!(witness["evidence"], "experimental");
+    assert_eq!(witness["scope"], "n ≤ 7");
+    assert_eq!(witness["witness"]["n"], 3);
+    assert_eq!(response["status"], "open");
+    assert_eq!(response["active"][0]["id"], "@11");
+    assert_eq!(response["needsAttention"][0]["id"], "@10");
+    assert!(response["needsAttention"][0]["output"].is_null());
+    assert_eq!(
+        response["experiments"][0]["evidence"],
+        "archived experiment"
+    );
+    let focus = query(
+        Path::new("."),
+        &json!({"op":"context","root":"root","id":"@1"}),
+        &records,
+        &[],
+    )?;
+    assert_eq!(focus["negativeFindings"][0]["id"], "@8");
+    assert_eq!(focus["impact"]["direct"], 2);
+
+    // The focused proof uses @1. A different claim version or a secondary
+    // data input is insufficient to attach a test to this assumption.
+    let q = json!({"op":"context","root":"root","id":"@2"});
+    let proof = query(Path::new("."), &q, &records, &[])?;
+    assert_eq!(proof["negativeFindings"][0]["id"], "@8");
+    records[8]["links"][0]["version"] = json!(2);
+    assert!(query(Path::new("."), &q, &records, &[])?["negativeFindings"].is_null());
+    records[8]["links"] =
+        json!([{"rel":"input","id":"@3","version":1},{"rel":"input","id":"@1","version":1}]);
+    assert!(query(Path::new("."), &q, &records, &[])?["negativeFindings"].is_null());
+    Ok(())
+}
+
+#[test]
+fn dependency_impact_counts_each_consumer_once_and_excludes_frozen_inputs() -> Result<()> {
+    let rows = [
+        json!({"id":"r","kind":"problem","links":[{"id":"@1","rel":"uses","pinned":true}]}),
+        json!({"id":"@1","kind":"definition","status":"checked"}),
+        json!({"id":"@2","kind":"proof","status":"replayed","links":[{"id":"@1","rel":"uses"}]}),
+        json!({"id":"@3","kind":"proof","status":"conditional","links":[{"id":"@1","rel":"uses"}]}),
+        json!({"id":"@4","kind":"proof","status":"repair","links":[{"id":"@2","rel":"uses"},{"id":"@3","rel":"uses"}]}),
+        json!({"id":"@5","kind":"note","links":[{"id":"@1","rel":"related"}]}),
+    ];
+    let c = query(
+        Path::new("."),
+        &json!({"op":"context","root":"r","id":"@1"}),
+        &rows,
+        &[],
+    )?;
+    assert_eq!(
+        c["impact"],
+        json!({"direct":2,"downstream":3,"unresolved":2})
+    );
+    assert_eq!(array(&c, "dependents").len(), 2);
+    assert!(!c.to_string().contains("@4"));
     Ok(())
 }
 
@@ -155,27 +238,180 @@ fn fixed_problem_inputs_retain_historical_revision_and_ignore_old_labels() -> Re
         &records,
         &[],
     )?;
-    assert_eq!(snapshot["items"][4]["type"], "definition");
-    assert_eq!(snapshot["notebooks"][0]["definitions"][0]["pinned"], true);
+    assert_eq!(snapshot["records"][6]["kind"], "definition");
+    assert_eq!(snapshot["records"][0]["links"][0]["pinned"], true);
     Ok(())
 }
 
 #[test]
-fn conditional_application_only_after_all_obligations_are_met() -> Result<()> {
+fn review_exposes_only_exact_inputs_without_prior_verdicts() -> Result<()> {
     let mut records = example();
-    let q = json!({"op":"context","root":"root","id":"@2"});
-    assert!(query(Path::new("."), &q, &records, &[])?["focus"]["dischargeRequest"].is_null());
-    records.push(json!({"id":"@8","root":"root","kind":"proof","status":"replayed","links":[{"id":"@1","rel":"proves","version":1}]}));
-    records[1]["status"] = json!("replayed");
-    records[1]["proofs"] = json!(["@8"]);
-    let ready = query(Path::new("."), &q, &records, &[])?;
-    assert_eq!(
-        ready["focus"]["dischargeRequest"],
-        json!({"op":"discharge","root":"root","id":"@2","revision":1,"with":["@8"]})
+    records[0]["status"] = json!("replayed");
+    records[0]["proofs"] = json!(["@2"]);
+    records[2]["agent"] = json!("author");
+    records[2]["links"][0]["revision"] = json!(2);
+    records[2]["links"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"@4","rel":"related"}));
+    records[2]["check"] = json!({"verification":{"theorem":"bias"},"errors":["opinion"]});
+    records[1]["content"] = json!("newer note");
+    let q = json!({"op":"context","root":"root","review":true,"id":"@2"});
+    let c = query(Path::new("."), &q, &records, &[json!({"id":"@4","seq":10})])?;
+    assert_eq!(c["review"], true);
+    assert_eq!(c["focus"]["content"], records[2]["content"]);
+    assert_eq!(c["focus"]["links"][1]["readRequest"]["revision"], 1);
+    assert_eq!(c["target"], records[0]["formal"]);
+    assert_eq!(array(&c["focus"], "links").len(), 2);
+    for excluded in [
+        "@4",
+        "author",
+        "replayed",
+        "conditional",
+        "newer note",
+        "bias",
+        "opinion",
+        "status",
+        "changes",
+        "solutions",
+    ] {
+        assert!(!c.to_string().contains(excluded), "{excluded} in {c}");
+    }
+    records[2]["links"][1]["revision"] = json!(2);
+    let c = query(Path::new("."), &q, &records, &[])?;
+    assert_eq!(c["inputs"][0]["formal"], records[1]["formal"]);
+    assert_eq!(c["inputs"][0]["content"], records[1]["content"]);
+
+    records[0]["revision"] = json!(3);
+    records[0]["version"] = json!(3);
+    records[0]["formal"] = json!("New proposition");
+    let c = query(Path::new("."), &q, &records, &[])?;
+    assert!(c["target"].is_null());
+    assert!(!c.to_string().contains("New proposition"));
+    assert_eq!(c["objectiveRequest"]["revision"], 2);
+    assert_eq!(c["truncated"], true);
+    for invalid in [
+        json!({"op":"context","root":"root","review":true}),
+        json!({"op":"context","root":"root","review":true,"id":"  "}),
+    ] {
+        assert!(query(Path::new("."), &invalid, &records, &[]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_or_previewed_assumption_is_not_silently_shortened() -> Result<()> {
+    let mut records = example();
+    let q = json!({"op":"context","root":"root","id":"@1","budget":1024});
+    records[1]["formal"] = json!("∀ n, ".repeat(600));
+    let c = query(Path::new("."), &q, &records, &[])?;
+    assert_eq!(c["truncated"], true);
+    assert!(c["focus"]["formal"].is_null());
+    assert_eq!(c["readRequest"]["id"], "@1");
+    assert_eq!(c["readRequest"]["revision"], 2);
+    records[1]["preview"] = json!(true);
+    records[1]["formal"] = json!("partial assumption");
+    let c = query(
+        Path::new("."),
+        &json!({"op":"context","root":"root","id":"@2"}),
+        &records,
+        &[],
+    )?;
+    assert_eq!(c["truncated"], true);
+    assert!(c["openStatements"][0]["formal"].is_null());
+    assert_eq!(c["openStatements"][0]["readRequest"]["revision"], 2);
+    Ok(())
+}
+
+#[test]
+fn independent_review_cannot_detach_a_result_from_its_scope() -> Result<()> {
+    let mut rows = example();
+    rows[5]["scope"] = json!("x ≤ 42 and ".repeat(700));
+    rows[5]["witness"] = json!({"x":9});
+    rows[5]["job"] = json!({"id":"completed-job","status":"finished"});
+    rows[5]["result"] =
+        json!({"status":"finished","output":"example output","warning":"previous judgment"});
+    rows[3]["links"] = json!([{"rel":"input","id":"@5","revision":2,"version":2}]);
+    let q = json!({"op":"context","root":"root","review":true,"id":"@3"});
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    assert_eq!(c["focus"]["links"][0]["readRequest"]["revision"], 2);
+    assert_eq!(c["inputs"][0]["truncated"], true);
+    assert!(c["inputs"][0]["witness"].is_null());
+    assert!(c["inputs"][0]["output"].is_null());
+
+    rows[5]["scope"] = json!("x = 9");
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    assert_eq!(c["inputs"][0]["scope"], "x = 9");
+    assert_eq!(c["inputs"][0]["witness"]["x"], 9);
+    assert_eq!(c["inputs"][0]["output"], "example output");
+    assert!(!c.to_string().contains("previous judgment"));
+    Ok(())
+}
+
+#[test]
+fn a_long_goal_and_an_exact_focus_can_share_a_small_response() -> Result<()> {
+    let mut rows = example();
+    rows[0]["formal"] = json!("True ∧ ".repeat(63) + "True");
+    for review in [false, true] {
+        let q = json!({"op":"context","root":"root","id":"@1","budget":1024,"review":review});
+        let c = query(Path::new("."), &q, &rows, &[])?;
+        assert_eq!(c["target"], rows[0]["formal"]);
+        assert_eq!(c["focus"]["id"], "@1");
+        assert_eq!(c["focus"]["revision"], 2);
+        assert_eq!(c["readRequest"]["revision"], 2);
+        assert!(c.to_string().chars().count() <= 1024);
+    }
+    Ok(())
+}
+
+#[test]
+fn repair_diagnostics_are_local_and_not_independent_review_material() -> Result<()> {
+    let mut rows = example();
+    rows[2]["status"] = json!("repair");
+    rows[2]["job"] = json!({"id":"failed-job","status":"done"});
+    rows[2]["check"] = json!({
+        "goals":[{"text":"⊢ False"}],"errors":["type mismatch","regression"],
+        "delta":{"previousJob":"prior","addedGoals":1},"source":"do not inline"
+    });
+    let mut q = json!({"op":"context","root":"root","id":"@2"});
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    let attempt = &c["focus"];
+    assert_eq!(attempt["job"]["id"], "failed-job");
+    assert_eq!(attempt["goals"][0]["text"], "⊢ False");
+    assert_eq!(attempt["errors"][0], "type mismatch");
+    assert_eq!(attempt["delta"]["addedGoals"], 1);
+    assert_eq!(attempt["truncated"], true);
+    assert!(!c.to_string().contains("do not inline"));
+    q["review"] = json!(true);
+    let review = query(Path::new("."), &q, &rows, &[])?;
+    for k in ["status", "errors", "goals", "delta", "job"] {
+        assert!(review["focus"].get(k).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn retesting_a_witness_requires_one_changed_claim_and_no_other_stale_inputs() -> Result<()> {
+    let mut rows = example();
+    rows[1]["version"] = json!(2);
+    rows.push(
+        json!({"id":"@8","revision":4,"kind":"experiment","scope":"n = 3",
+        "tag":"counterexample","witness":{"n":3},"status":"stale","links":[
+        {"rel":"input","id":"@1","version":1,"revision":1},
+        {"rel":"input","id":"@3","version":1,"revision":1}]}),
     );
-    assert_eq!(ready["status"], "open");
-    records[8]["stale"] = json!(true);
-    assert!(query(Path::new("."), &q, &records, &[])?["focus"]["dischargeRequest"].is_null());
+    let q = json!({"op":"context","root":"root","id":"@1"});
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    let warning = &c["needsAttention"][0];
+    assert_eq!(warning["id"], "@8");
+    assert_eq!(
+        warning["retestRequest"],
+        json!({"op":"run","root":"root","id":"@8","revision":4,"against":2})
+    );
+    assert!(c["negativeFindings"].is_null());
+    rows[3]["version"] = json!(2);
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    assert!(c["needsAttention"][0]["retestRequest"].is_null());
     Ok(())
 }
 
@@ -220,18 +456,19 @@ fn context_preserves_goal_and_focused_premises_through_unrelated_activity() -> R
     assert_eq!(response["focus"]["links"][1]["title"], "Parity");
     assert_eq!(response["openStatements"][0]["id"], "@1");
     assert_eq!(response["cursor"], 159);
-    assert_eq!(response["truncated"], true);
+    assert!(response["experiments"].is_null());
+    assert_eq!(response["focus"]["links"][1]["readRequest"]["revision"], 1);
     assert!(response.to_string().chars().count() <= 2400);
     Ok(())
 }
 
 #[test]
-fn a_busy_area_cannot_bury_the_handoff_or_verification_warnings() -> Result<()> {
+fn a_busy_area_cannot_bury_counterexamples_or_verification_warnings() -> Result<()> {
     let mut rows = example();
     rows.push(
-        json!({"id":"@8","kind":"handoff","area":"Parity","revision":1,
-        "title":"Find the even factor","content":"Check the parity obligation.",
-        "links":[{"id":"@1","rel":"related","revision":1,"version":1}]}),
+        json!({"id":"@8","kind":"experiment","scope":"odd m","status":"finished","tag":"counterexample",
+        "area":"Parity","revision":1,"title":"Parity fails","result":{"output":"odd m = 1 fails"},
+        "links":[{"id":"@1","rel":"input","revision":1,"version":1}]}),
     );
     rows.push(
         json!({"id":"@9","kind":"experiment","area":"Parity","status":"stale",
@@ -252,16 +489,14 @@ fn a_busy_area_cannot_bury_the_handoff_or_verification_warnings() -> Result<()> 
     )?;
     assert!(view.to_string().chars().count() <= 4096);
     assert_eq!(view["target"], rows[0]["formal"]);
-    assert_eq!(view["handoffs"][0]["id"], "@8");
+    assert_eq!(view["negativeFindings"][0]["id"], "@8");
     assert_eq!(
-        view["handoffs"][0]["links"][0]["readRequest"]["revision"],
-        2
+        view["negativeFindings"][0]["links"][0]["readRequest"]["revision"],
+        1
     );
     assert_eq!(view["needsAttention"][0]["id"], "@9");
     assert!(view["needsAttention"][0]["output"].is_null());
     assert_eq!(view["openStatements"][0]["id"], "@1");
-    assert_eq!(view["negativeFindings"][0]["id"], "@3");
-    assert_eq!(view["reviews"][0]["evidence"], "opinion");
     assert_eq!(view["truncated"], true);
     Ok(())
 }
@@ -279,16 +514,20 @@ fn browse_and_read_requests_use_primitive_kinds_and_keep_the_filter() -> Result<
         c["readRequest"],
         json!({"op":"read","root":"root","id":"@6","revision":3})
     );
-    assert_eq!(c["focus"]["kind"], "document");
-    assert_eq!(c["focus"]["role"], "definition");
+    assert_eq!(c["focus"]["kind"], "definition");
     let docs = query(Path::new("."), &c["browseRequest"], &records, &[])?;
-    assert_eq!(docs["total"], 4);
+    assert_eq!(docs["total"], 3);
     assert!(
         array(&docs, "hits")
             .iter()
             .all(|r| r["kind"] == "document" && r["readRequest"]["id"] == r["id"])
     );
-    for (kind, total) in [("program", 1), ("statement", 2), ("proof", 1)] {
+    for (kind, total) in [
+        ("program", 1),
+        ("statement", 2),
+        ("proof", 1),
+        ("definition", 1),
+    ] {
         let hits = query(
             Path::new("."),
             &json!({"op":"search","root":"root","kind":kind}),
@@ -312,10 +551,8 @@ fn only_fresh_replays_offer_an_export() -> Result<()> {
     );
     let q = json!({"op":"context","root":"root"});
     let pending = query(Path::new("."), &q, &records, &[])?;
-    assert_eq!(
-        pending["solutions"][0]["nextRequest"],
-        json!({"root":"root","op":"check","id":"@8","revision":2,"certify":true})
-    );
+    assert!(pending["solutions"].is_null());
+    records[8]["certified"] = json!(true);
     records[8]["check"] = json!({"verification":{"freshReplay":true,"root":true}});
     let ready = query(Path::new("."), &q, &records, &[])?;
     assert_eq!(
@@ -333,23 +570,25 @@ fn graph_versions_and_desktop_preserve_metadata_edits() -> Result<()> {
     let mut records = example();
     let q = json!({"op":"snapshot","root":"root"});
     let snapshot = query(Path::new("."), &q, &records, &[])?;
-    assert_eq!(snapshot["format"], "propolis/2");
-    assert_eq!(snapshot["notebooks"][0]["draft"], records[2]["content"]);
-    assert_eq!(snapshot["notebooks"][0]["proofs"][0]["rel"], "attempted_by");
-    assert_ne!(snapshot["notebooks"][0]["proofs"][0]["stale"], true);
-    assert_eq!(snapshot["items"][0]["from"][0]["id"], "@1");
-    assert_eq!(snapshot["items"][0]["conclusion"]["id"], "root");
-    assert_eq!(snapshot["items"][0]["conclusion"]["rel"], "proves");
-    assert_ne!(snapshot["items"][0]["from"][0]["stale"], true);
-    assert_eq!(snapshot["items"][3]["archived"], true);
-    assert_eq!(snapshot["items"][4]["from"][0]["changed"], true);
-    assert_ne!(snapshot["items"][4]["from"][0]["stale"], true);
-    assert!(snapshot["items"][4]["check"]["source"].is_null());
+    assert_eq!(snapshot["format"], "propolis/4");
+    let rows = &snapshot["records"];
+    assert_eq!(rows[1]["dependents"], 1);
+    assert!(rows[2]["content"].is_null());
+    assert_eq!(rows[2]["links"][0]["id"], "root");
+    assert_eq!(rows[2]["links"][0]["rel"], "proves");
+    assert_ne!(rows[2]["links"][0]["stale"], true);
+    assert_eq!(rows[2]["links"][1]["id"], "@1");
+    assert_ne!(rows[2]["links"][1]["stale"], true);
+    assert_eq!(rows[5]["archived"], true);
+    assert!(rows[5]["legacy_result"].is_null());
+    assert_eq!(rows[6]["links"][0]["changed"], true);
+    assert_ne!(rows[6]["links"][0]["stale"], true);
+    assert!(rows[6]["check"].is_null());
     records[1]["version"] = json!(2);
     records[2]["stale"] = json!(true);
     let snapshot = query(Path::new("."), &q, &records, &[])?;
-    assert_eq!(snapshot["items"][0]["from"][0]["stale"], true);
-    assert_eq!(snapshot["notebooks"][0]["draft"], "");
+    assert_eq!(snapshot["records"][2]["links"][1]["stale"], true);
+    assert_eq!(snapshot["records"][2]["stale"], true);
     Ok(())
 }
 
@@ -375,7 +614,10 @@ fn search_prioritizes_current_declarations_and_excludes_hidden_sources() -> Resu
     let q = json!({"op":"search","root":"root","query":"consecutive even","limit":1});
     let first = query(dir.path(), &q, &records, &[])?;
     assert_eq!(first["total"], 2);
-    assert_eq!(first["hits"][0]["pin"], json!({"id":"@6","revision":3}));
+    assert_eq!(
+        first["hits"][0]["pin"],
+        json!({"root":"root","id":"@6","revision":3})
+    );
     let second = query(dir.path(), &first["pageRequest"], &records, &[])?;
     assert_eq!(second["hits"][0]["id"], "Lib.lean");
     assert_eq!(second["hits"][0]["line"], 3);
@@ -482,5 +724,53 @@ fn cross_investigation_library_and_stale_search_never_issue_pins() -> Result<()>
     )?;
     assert_eq!(hits["total"], 1);
     assert!(hits["hits"][0]["pin"].is_null());
+    Ok(())
+}
+
+#[test]
+fn every_local_view_rejects_a_foreign_head_and_search_checks_expansion() -> Result<()> {
+    let mut rows = example();
+    rows[2]["root"] = json!("other");
+    for op in ["context", "graph", "snapshot", "search"] {
+        let q = json!({"op":op,"root":"root","projectFiles":false});
+        assert!(query(Path::new("."), &q, &rows, &[]).is_err(), "{op}");
+    }
+    rows[2]["root"] = json!("root");
+    rows[2]["preview"] = json!(true);
+    let q = serde_json::from_value(json!({"op":"search","root":"root","query":"intro"}))?;
+    for key in ["root", "id", "version", "revision", "status"] {
+        let result = Search::new(&q)?.scan(&rows, |summary| {
+            let mut wrong = summary.clone();
+            wrong[key] = json!("different");
+            Ok(wrong)
+        });
+        assert!(result.is_err(), "accepted a changed {key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_jobs_have_one_classification_across_views() -> Result<()> {
+    let rows = [
+        json!({"root":"r","id":"r","kind":"problem","revision":1,"version":1,"title":"Question"}),
+        json!({"root":"r","id":"@1","kind":"experiment","revision":1,"version":1,"status":"queued","job":{"id":"run","status":"queued"}}),
+    ];
+    let view = |op| {
+        query(
+            Path::new("."),
+            &json!({"op":op,"root":"r","projectFiles":false}),
+            &rows,
+            &[],
+        )
+    };
+    let snapshot = view("snapshot")?;
+    let active = &view("context")?["active"][0];
+    assert_eq!(snapshot["pending"], 1);
+    assert_eq!(active["id"], "@1");
+    assert_eq!(active["job"], snapshot["records"][1]["job"]);
+    assert_eq!(view("graph")?["nodes"][1]["status"], active["status"]);
+    let hit = &view("search")?["hits"][0];
+    assert_eq!(hit["readRequest"], active["readRequest"]);
+    assert!(hit.get("pin").is_none());
     Ok(())
 }

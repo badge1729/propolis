@@ -1,29 +1,40 @@
 //! Read-only projections. Only the runtime can assign verification status.
-//! The desktop, graph and handoff must agree about the same snapshot.
-use crate::reading::{archived, option, read_request};
-use anyhow::{Result, bail};
+//! The desktop, graph and agent context share one view of a revision.
+use crate::Kind;
+use crate::protocol::{Op, Query};
+use anyhow::{Result, bail, ensure};
+use row::{Row, State};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
 
 mod context;
+mod row;
 mod search;
+pub(crate) use search::Search;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
-pub fn query(project: &Path, q: &Value, records: &[Value], events: &[Value]) -> Result<Value> {
-    match text(q, "op") {
-        "library" | "search" => search::find(project, q, records),
-        op => {
-            let db = Index::new(q, records)?;
-            match op {
-                "graph" => graph(q, &db),
-                "context" => context::context(q, &db, events),
-                "snapshot" => Ok(snapshot::snapshot(&db, events)),
-                _ => bail!("Unknown view '{op}'"),
-            }
-        }
+/// Read one additional event to distinguish a complete summary from a burst.
+pub(crate) const CONTEXT_EVENTS: usize = 40;
+
+// A long proof type is never shown as a fragment. Both context and search
+// direct readers to the exact declaration, even if the proof body is short.
+fn read_request(root: &Value, row: &Value) -> Value {
+    let mut request = crate::reading::read_request(root, row);
+    if row["kind"] == "proof" && row["signatureTruncated"] == true {
+        request["detail"] = json!(true);
+    }
+    request
+}
+
+pub fn query(q: &Query, records: &[Value], events: &[Value]) -> Result<Value> {
+    let db = Index::new(q, records)?;
+    match q.op {
+        Op::Graph => graph(q, &db),
+        Op::Context => context::context(q, &db, events),
+        Op::Snapshot => Ok(snapshot::snapshot(&db, events)),
+        op => bail!("Unexpected view {op:?}"),
     }
 }
 
@@ -33,84 +44,22 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map(Vec::as_slice).unwrap_or_default()
 }
-fn result(row: &Value) -> &Value {
-    if row["result"].is_object() {
-        &row["result"]
-    } else {
-        &row["legacy_result"]
-    }
-}
 fn short(value: &str, size: usize) -> String {
     match value.char_indices().nth(size) {
         Some((end, _)) => format!("{}…", &value[..end]),
         None => value.to_owned(),
     }
 }
-fn label(row: &Value) -> &str {
-    ["title", "formal", "content", "id"]
-        .into_iter()
-        .map(|key| text(row, key).trim())
-        .find(|s| !s.is_empty())
-        .unwrap_or_default()
-        .lines()
-        .next()
-        .unwrap_or_default()
-}
-fn stale(row: &Value) -> bool {
-    row["stale"] == true || row["status"] == "stale"
-}
-fn card(row: &Value) -> Value {
-    let mut out = json!({
-        "id": row["id"], "revision":row["revision"], "kind":row["kind"],
-        "title":short(label(row),100), "status":row["status"]
-    });
-    for key in ["area", "agent", "tag", "scope", "language", "name"] {
-        let s = text(row, key);
-        if !s.is_empty() {
-            out[key] = json!(short(s, 120));
-        }
-    }
-    if stale(row) {
-        out["stale"] = json!(true);
-    }
-    if row["previouslyChecked"] == true {
-        out["previouslyChecked"] = json!(true);
-    }
-    for key in ["validation", "pinned"] {
-        if !row[key].is_null() {
-            out[key] = row[key].clone();
-        }
-    }
-    if row["kind"] == "review" {
-        out["evidence"] = json!("opinion");
-    } else if row["kind"] == "experiment" && result(row).is_object() {
-        out["evidence"] = json!(if archived(row) {
-            "archived experiment"
-        } else {
-            "experimental"
-        });
-    }
-    crate::model::present_kind(&mut out);
-    out
-}
-fn matches_filter(q: &Value, row: &Value) -> bool {
-    let kind = text(row, "kind");
-    let requested = text(q, "kind");
-    (text(q, "area").is_empty() || q["area"] == row["area"])
-        && (text(q, "role").is_empty() || q["role"] == kind)
-        && (requested.is_empty() || requested == kind || requested == crate::model::primitive(kind))
-}
-fn paginate(q: &Value, reply: &mut Value, end: usize, total: usize) {
+fn paginate(q: &Query, reply: &mut Value, end: usize, total: usize) {
     reply["total"] = json!(total);
     if end < total {
-        let mut next = q.clone();
-        if next["root"] == "" {
-            next.as_object_mut().unwrap().remove("root");
-        }
-        next["offset"] = json!(end);
+        let next = q.next_page(end);
         reply["nextOffset"] = json!(end);
         reply["pageRequest"] = next;
     }
+}
+fn material(link: &Value) -> bool {
+    crate::model::is_material(text(link, "rel"))
 }
 fn layer(rel: &str) -> &'static str {
     match rel {
@@ -119,28 +68,65 @@ fn layer(rel: &str) -> &'static str {
         _ => "research",
     }
 }
+// A fixed definition always names the historical revision. Only a matching
+// live version can supply the current label, status and staleness.
+enum Target<'a> {
+    Frozen,
+    Changed,
+    Current(Row<'a>),
+}
+impl Target<'_> {
+    fn stale(&self) -> bool {
+        matches!(
+            self,
+            Self::Changed
+                | Self::Current(Row {
+                    state: State::Stale,
+                    ..
+                })
+        )
+    }
+}
+
+// Never project labels or verdicts cached on old links.
+fn exact_pin(root: &Value, link: &Value) -> Value {
+    let mut pin = crate::protocol::reference(root, link);
+    pin["rel"] = link["rel"].clone();
+    if !link["version"].is_null() {
+        pin["version"] = link["version"].clone();
+    }
+    pin
+}
+
 struct Index<'a> {
-    root: &'a Value,
-    records: &'a [Value],
-    by_id: HashMap<&'a str, &'a Value>,
-    // (dependent record, edge), for navigating from a premise to its consumers.
-    incoming: HashMap<&'a str, Vec<(&'a Value, &'a Value)>>,
+    root: Row<'a>,
+    records: Vec<Row<'a>>,
+    by_id: HashMap<&'a str, Row<'a>>,
+    incoming: HashMap<&'a str, Vec<(Row<'a>, &'a Value)>>,
 }
 impl<'a> Index<'a> {
-    fn new(q: &Value, records: &'a [Value]) -> Result<Self> {
-        let mut by_id = HashMap::new();
+    fn new(q: &Query, data: &'a [Value]) -> Result<Self> {
+        let scope = q.root.as_deref().unwrap_or_default();
+        let records = data
+            .iter()
+            .map(|r| Row::new(q, r))
+            .collect::<Result<Vec<_>>>()?;
+        let mut by_id = HashMap::with_capacity(records.len());
         let mut incoming: HashMap<_, Vec<_>> = HashMap::new();
-        for r in records {
-            by_id.insert(text(r, "id"), r);
-            for link in array(r, "links") {
+        for &row in &records {
+            ensure!(
+                by_id.insert(row.id, row).is_none(),
+                "Duplicate record ID in investigation"
+            );
+            for link in row.links() {
                 incoming
                     .entry(text(link, "id"))
                     .or_default()
-                    .push((r, link));
+                    .push((row, link));
             }
         }
         let root = by_id
-            .get(text(q, "root"))
+            .get(scope)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Unknown investigation. Use list and supply root."))?;
         Ok(Self {
@@ -150,71 +136,103 @@ impl<'a> Index<'a> {
             incoming,
         })
     }
-    fn focus(&self, q: &Value) -> Result<&'a Value> {
-        let id = text(q, "id");
+    fn focus(&self, q: &Query) -> Result<Row<'a>> {
+        let id = q.id.as_deref().unwrap_or_default();
         if id.is_empty() {
             return Ok(self.root);
         }
         self.by_id
             .get(id)
             .copied()
-            .ok_or_else(|| anyhow::anyhow!("Unknown object {id} in this investigation"))
+            .ok_or_else(|| crate::reading::missing(self.root.id, id))
     }
-    fn incoming(&self, id: &str) -> &[(&'a Value, &'a Value)] {
+    fn incoming(&self, id: &str) -> &[(Row<'a>, &'a Value)] {
         self.incoming.get(id).map(Vec::as_slice).unwrap_or_default()
     }
-    fn pin(&self, link: &Value) -> Value {
-        // Project just the persisted link identity. A cached label, verdict or
-        // stale flag for a previous head cannot describe this read.
-        let mut pin = json!({"id":link["id"],"rel":link["rel"]});
-        for key in ["revision", "version"] {
-            if !link[key].is_null() {
-                pin[key] = link[key].clone();
-            }
-        }
-        // A fixed problem names an immutable historical input. Editing the
-        // definition's head does not edit the original mathematical question.
+    fn target(&self, link: &Value) -> Target<'a> {
         if link["pinned"] == true {
-            pin["pinned"] = json!(true);
-            return pin;
+            return Target::Frozen;
         }
-        let target = self.by_id.get(text(link, "id"));
-        let changed =
-            target.is_none_or(|r| !link["version"].is_null() && r["version"] != link["version"]);
-        if changed {
-            pin["changed"] = json!(true);
+        match self.by_id.get(text(link, "id")) {
+            Some(row) if link["version"].is_null() || row.data["version"] == link["version"] => {
+                Target::Current(*row)
+            }
+            _ => Target::Changed,
         }
-        if (layer(text(link, "rel")) == "proof" || link["rel"] == "input")
-            && (changed || target.is_some_and(|r| stale(r)))
-        {
+    }
+    fn pin(&self, link: &Value) -> Value {
+        let mut pin = exact_pin(&self.root.data["id"], link);
+        let target = self.target(link);
+        match target {
+            Target::Frozen => pin["pinned"] = json!(true),
+            Target::Changed => pin["changed"] = json!(true),
+            Target::Current(_) => {}
+        }
+        if material(link) && target.stale() {
             pin["stale"] = json!(true);
         }
         pin
     }
 
+    // A pinned definition belongs to the objective's historical revision.
+    // Editing the working definition does not invalidate that objective.
+    fn consumers(&self, id: &str) -> impl DoubleEndedIterator<Item = (Row<'a>, &'a Value)> + '_ {
+        self.incoming(id)
+            .iter()
+            .filter(|(_, link)| link["pinned"] != true && material(link))
+            .copied()
+    }
+
+    fn direct_count(&self, row: Row<'_>) -> usize {
+        self.consumers(row.id)
+            .map(|(r, _)| r.id)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    fn impact(&self, row: Row<'_>) -> Value {
+        let mut seen = HashSet::from([row.id]);
+        let mut pending = vec![row.id];
+        let mut unresolved = 0;
+        while let Some(id) = pending.pop() {
+            for (consumer, _) in self.consumers(id) {
+                let next = consumer.id;
+                if seen.insert(next) {
+                    pending.push(next);
+                    if !matches!(
+                        consumer.status(),
+                        "replayed" | "refuted" | "checked" | "finished" | "saved"
+                    ) {
+                        unresolved += 1;
+                    }
+                }
+            }
+        }
+        json!({"direct":self.direct_count(row),"downstream":seen.len()-1,"unresolved":unresolved})
+    }
+
     // Explore in both directions. Speculative research cycles are legal.
     fn distances(
         &self,
-        focus: &'a Value,
+        focus: Row<'a>,
         depth: usize,
         layer_filter: &str,
     ) -> HashMap<&'a str, usize> {
-        let mut distances = HashMap::from([(text(focus, "id"), 0)]);
+        let mut distances = HashMap::from([(focus.id, 0)]);
         let mut pending = VecDeque::from([(focus, 0)]);
         while let Some((row, d)) = pending.pop_front() {
             if d == depth {
                 continue;
             }
-            let outward = array(row, "links")
+            let outward = row
+                .links()
                 .iter()
                 .filter_map(|l| self.by_id.get(text(l, "id")).map(|other| (*other, l)));
-            for (next, l) in outward.chain(self.incoming(text(row, "id")).iter().copied()) {
+            for (next, l) in outward.chain(self.incoming(row.id).iter().copied()) {
                 if layer_filter != "all" && layer_filter != layer(text(l, "rel")) {
                     continue;
                 }
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    distances.entry(text(next, "id"))
-                {
+                if let std::collections::hash_map::Entry::Vacant(slot) = distances.entry(next.id) {
                     slot.insert(d + 1);
                     pending.push_back((next, d + 1));
                 }
@@ -224,64 +242,61 @@ impl<'a> Index<'a> {
     }
 }
 
-fn graph(q: &Value, db: &Index<'_>) -> Result<Value> {
-    let filter = match text(q, "layer") {
-        "" => "all",
-        l @ ("all" | "proof" | "provenance" | "research") => l,
-        _ => bail!("layer must be all, proof, provenance or research"),
-    };
-    let limit = option(q, "limit", 50, 1, crate::protocol::MAX_GRAPH_NODES)?;
-    let offset = option(q, "offset", 0, 0, usize::MAX)?;
-    let depth = option(q, "depth", 2, 1, 8)?;
+fn graph(q: &Query, db: &Index<'_>) -> Result<Value> {
+    let filter = q.layer.as_deref().unwrap_or("all");
+    let limit = q.limit.unwrap_or(50);
+    let offset = q.offset.unwrap_or_default();
+    let depth = q.depth.unwrap_or(2);
     let focus = db.focus(q)?;
-    let distance = (!text(q, "id").is_empty()).then(|| db.distances(focus, depth, filter));
+    let distance = (!q.id.as_deref().unwrap_or_default().is_empty())
+        .then(|| db.distances(focus, depth, filter));
     let mut records: Vec<_> = db
         .records
         .iter()
         .rev()
         .filter(|r| {
             if let Some(distances) = &distance {
-                return distances.contains_key(text(r, "id"));
+                return distances.contains_key(r.id);
             }
             filter == "all"
-                || r["id"] == db.root["id"]
-                || (filter == "research" && !matches!(text(r, "kind"), "proof" | "definition"))
+                || r.id == db.root.id
+                || (filter == "research" && !matches!(r.kind, Kind::Proof | Kind::Definition))
                 || (filter == "provenance"
-                    && matches!(text(r, "kind"), "experiment" | "reference" | "artifact"))
-                || array(r, "links")
-                    .iter()
-                    .any(|l| layer(text(l, "rel")) == filter)
+                    && matches!(
+                        text(r.data, "kind"),
+                        "experiment" | "reference" | "artifact"
+                    ))
+                || r.links().iter().any(|l| layer(text(l, "rel")) == filter)
                 || db
-                    .incoming(text(r, "id"))
+                    .incoming(r.id)
                     .iter()
                     .any(|(_, l)| layer(text(l, "rel")) == filter)
                 || (filter == "proof"
                     && matches!(
-                        text(r, "kind"),
-                        "statement" | "proof" | "definition" | "argument"
+                        r.kind,
+                        Kind::Statement | Kind::Proof | Kind::Definition | Kind::Argument
                     ))
         })
         .collect();
     if let Some(distances) = &distance {
-        records.sort_by_key(|r| distances[text(r, "id")]);
+        records.sort_by_key(|r| distances[r.id]);
     } else {
-        records.sort_by_key(|r| r["id"] != db.root["id"]);
+        records.sort_by_key(|r| r.id != db.root.id);
     }
-    let visible: HashSet<_> = records.iter().map(|r| text(r, "id")).collect();
+    let visible: HashSet<_> = records.iter().map(|r| r.id).collect();
     let mut nodes = vec![];
     let mut edges = vec![];
     for row in records.iter().skip(offset).take(limit) {
-        let mut node = card(row);
-        node["version"] = row["version"].clone();
+        let mut node = row.card();
         if filter == "proof" {
-            match text(row, "kind") {
-                "statement" | "problem" => node["operator"] = json!("or"),
-                "proof" | "argument" => node["operator"] = json!("and"),
+            match row.kind {
+                Kind::Statement | Kind::Problem => node["operator"] = json!("or"),
+                Kind::Proof | Kind::Argument => node["operator"] = json!("and"),
                 _ => {}
             }
         }
         nodes.push(node);
-        for link in array(row, "links") {
+        for link in row.links() {
             let name = layer(text(link, "rel"));
             if (filter == "all" || filter == name) && visible.contains(text(link, "id")) {
                 let mut edge = db.pin(link);
@@ -290,13 +305,13 @@ fn graph(q: &Value, db: &Index<'_>) -> Result<Value> {
                     .unwrap()
                     .remove("id")
                     .unwrap_or_default();
-                edge["from"] = row["id"].clone();
+                edge["from"] = json!(row.id);
                 edge["layer"] = json!(name);
                 edges.push(edge);
             }
         }
     }
-    let mut reply = json!({"root":db.root["id"],"layer":filter,"nodes":nodes,"edges":edges});
+    let mut reply = json!({"root":db.root.id,"layer":filter,"nodes":nodes,"edges":edges});
     paginate(q, &mut reply, offset.saturating_add(limit), records.len());
     Ok(reply)
 }

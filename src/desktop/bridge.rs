@@ -1,8 +1,9 @@
 use crate::{store::Store, transport};
 use anyhow::{Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc::{Sender, channel},
@@ -17,13 +18,6 @@ fn project_name(path: &Path) -> String {
         .into_owned()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Source {
-    Service,
-    Saved,
-    Watching,
-}
-
 // A verifier can disappear or return without appending an event. Only
 // reuse a cursor when the next frame has the same verification authority.
 #[derive(Clone, Copy, Debug)]
@@ -36,22 +30,22 @@ impl Cursor {
     fn from_frame(frame: &Value) -> Option<Self> {
         Some(Self {
             sequence: frame["events"].as_array()?.last()?["seq"].as_u64()?,
-            live: frame["saved"] != true && frame["watching"] != true,
+            live: frame["saved"] != true,
         })
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Target {
     project: PathBuf,
     root: String,
     selector: String,
-    source: Source,
+    live: bool,
 }
 
 impl Target {
     fn read(&self, cursor: Option<Cursor>) -> Result<Option<Value>> {
-        if self.source == Source::Service
+        if self.live
             && let Ok(frame) = self.live_frame(cursor.filter(|c| c.live).map(|c| c.sequence))
         {
             return Ok(frame);
@@ -60,8 +54,7 @@ impl Target {
         let since = cursor.filter(|c| !c.live).map(|c| c.sequence);
         let mut frame = Store::observed_snapshot(&self.project, &self.root, since)?;
         if let Some(data) = &mut frame {
-            data["saved"] = json!(self.source == Source::Saved);
-            data["watching"] = json!(self.source != Source::Saved);
+            data["saved"] = json!(true);
         }
         Ok(frame)
     }
@@ -82,7 +75,7 @@ impl Target {
         let request = json!({"op":"snapshot","root":self.root});
         let mut data = transport::observe(&self.project, request)?;
         ensure!(
-            data["root"] == self.root,
+            data["root"] == self.root && data["records"].is_array(),
             "Requested investigation unavailable"
         );
         data["saved"] = json!(false);
@@ -90,9 +83,116 @@ impl Target {
     }
 }
 
+// These are the only document requests the renderer may issue. The bridge
+// owns the selected database, root, operation, search scope and result limit.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum Lookup {
+    Detail {
+        request: u64,
+        selector: String,
+        id: String,
+        revision: i64,
+        job: Option<String>,
+    },
+    Search {
+        request: u64,
+        selector: String,
+        query: String,
+    },
+}
+
+// Do not forward generated Lean source, project paths or the job spec.
+// Keep only the fields used to render the selected document and its evidence.
+fn document(mut row: Value) -> Value {
+    if !row["result"].is_object() && row["legacy_result"].is_object() {
+        row["result"] = row["legacy_result"].take();
+    }
+    let mut keep = |path: &str, fields: &str| {
+        if let Some(object) = row.pointer_mut(path).and_then(Value::as_object_mut) {
+            object.retain(|key, _| {
+                fields
+                    .split_ascii_whitespace()
+                    .any(|name| name == key.as_str())
+            });
+        }
+    };
+    keep(
+        "",
+        "id revision job status content formal modules proposition scope witness result check \
+         title kind tag agent area language updated links",
+    );
+    keep("/job", "id status");
+    keep(
+        "/check",
+        "revision error errors gaps goals warnings info reason exports elapsedMs verification",
+    );
+    keep(
+        "/result",
+        "output stderr error warning environment exitCode",
+    );
+    keep(
+        "/result/environment",
+        "version language os arch timeoutMs inputsHash sourceHash",
+    );
+    row
+}
+
+impl Lookup {
+    fn request(&self) -> u64 {
+        match self {
+            Self::Detail { request, .. } | Self::Search { request, .. } => *request,
+        }
+    }
+
+    fn read(&self, target: &Target, live: bool) -> Result<Value> {
+        let (Self::Detail { selector, .. } | Self::Search { selector, .. }) = self;
+        ensure!(*selector == target.selector, "Workspace selection changed");
+        let Target { project, root, .. } = target;
+        // A service can disappear between receiving a frame and opening a
+        // document, including while updates are paused.
+        let service = |q| {
+            if live {
+                transport::observe(project, q).ok()
+            } else {
+                None
+            }
+        };
+        match self {
+            Self::Detail {
+                id, revision, job, ..
+            } => {
+                ensure!(*revision > 0 && !id.is_empty(), "Missing record revision");
+                let query = json!({
+                    "op":"read", "root":root, "id":id, "revision":revision, "detail":true
+                });
+                let data = match service(query) {
+                    Some(row) => row,
+                    None => Store::observed_read(project, root, id, *revision, job.as_deref())?,
+                };
+                ensure!(
+                    data["id"] == *id && data["revision"] == *revision && data["root"] == *root,
+                    "Requested revision unavailable"
+                );
+                Ok(document(data))
+            }
+            Self::Search { query, .. } => {
+                let request = json!({
+                    "op":"search", "root":root, "query":query,
+                    "projectFiles":false, "limit":crate::protocol::MAX_SEARCH_HITS
+                });
+                match service(request) {
+                    Some(page) => Ok(page),
+                    None => Store::observed_search(project, root, query),
+                }
+            }
+        }
+    }
+}
+
 /// Keep each picker row with its private target. Only the summary is sent
 /// to the WebView, never the path used to open the project.
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 #[serde(transparent)]
 struct Entry {
     #[serde(skip)]
@@ -100,173 +200,168 @@ struct Entry {
     summary: Value,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Catalog {
     sessions: Vec<Entry>,
-    watching: Vec<Entry>,
     saved: Vec<Entry>,
     local_error: bool,
 }
 
 impl Catalog {
-    fn add(&mut self, path: &Path, local: bool, live: bool, rows: &[Value]) {
-        let key = crate::digest(path.as_os_str().as_encoded_bytes());
-        let mut rows: Vec<_> = rows.iter().collect();
-        rows.sort_by_key(|r| std::cmp::Reverse(r["updated"].as_str()));
-        for (i, row) in rows.into_iter().enumerate() {
+    fn add(&mut self, path: &Path, live: bool, label: &str, rows: &[Value]) {
+        let key = transport::project_key(path);
+        let group = if live {
+            &mut self.sessions
+        } else {
+            &mut self.saved
+        };
+        for row in rows {
             let Some(id) = row["id"].as_str() else {
                 continue;
             };
-            let target = |source, selector| Target {
+            // Identity belongs to the project and investigation. A restart,
+            // or switching to a disk snapshot, never changes the picker key.
+            let target = Target {
                 project: path.into(),
                 root: id.into(),
-                source,
-                selector,
+                selector: format!("{key}:{id}"),
+                live,
             };
-            if live {
-                let target = target(Source::Service, format!("live:{key}:{id}"));
-                self.sessions.push(Entry {
-                    summary: json!({
-                        "selector":target.selector,"project":project_name(path),"source":"Propolis",
-                        "title":row["title"], "agent":row["agent"], "pending":row["pending"],
-                        "local":local && i==0
-                    }),
-                    target,
-                });
-            }
-            if local {
-                self.saved.push(Entry {
-                    target: target(Source::Saved, id.into()),
-                    summary: json!({"root":id,"objective":row["title"],"updated":row["updated"]}),
-                });
-            }
+            let summary = json!({
+                "selector":target.selector, "project":label,
+                "title":row["title"], "agent":row["agent"], "updated":row["updated"]
+            });
+            group.push(Entry { target, summary });
         }
     }
 
-    fn scan(project: &Path, library: Option<&Path>, include_others: bool) -> Self {
+    fn scan(project: &Path, library: Option<&Path>) -> Self {
+        let recent = transport::recent_projects().unwrap_or_default();
+        Self::collect(project, library, recent, |path| {
+            transport::service_running(path).unwrap_or(false)
+        })
+    }
+
+    fn collect(
+        project: &Path,
+        library: Option<&Path>,
+        recent: Vec<PathBuf>,
+        active: impl Fn(&Path) -> bool,
+    ) -> Self {
+        let mut paths = BTreeMap::new();
+        for path in recent.into_iter().chain([project.to_owned()]) {
+            paths.entry(path).or_insert_with_key(|p| active(p));
+        }
+        if let Some(base) = library {
+            discover(base, &mut paths, active);
+        }
+        let mut names = HashSet::new();
+        let mut duplicates = HashSet::new();
+        let mut seen = HashSet::from([transport::project_key(project)]);
+        paths.retain(|path, _| {
+            if path != project && !seen.insert(transport::project_key(path)) {
+                return false;
+            }
+            let home = path.join(".propolis");
+            let file = home.join("workspace.sqlite3");
+            if home.is_symlink() || file.is_symlink() || !file.is_file() {
+                return false;
+            }
+            let name = project_name(path);
+            if !names.insert(name.clone()) {
+                duplicates.insert(name);
+            }
+            true
+        });
+        // Read activity timestamps from the committed event stream. Polling
+        // every service would reset its idle timer just to populate the picker.
         let mut catalog = Self::default();
-        let list = |path: &Path| -> Option<Vec<Value>> {
-            let mut response = transport::observe(path, json!({"op":"list"})).ok()?;
-            response["investigations"]
-                .as_array_mut()
-                .map(std::mem::take)
-        };
-        if let Some(rows) = list(project) {
-            catalog.add(project, true, true, &rows);
-        } else if project.join(".propolis/workspace.sqlite3").is_file() {
-            match Store::observed_roots(project) {
-                Ok(rows) => catalog.add(project, true, false, &rows),
-                Err(_) => catalog.local_error = true,
+        for (path, active) in paths {
+            let local = path == project;
+            let mut label = project_name(&path);
+            if duplicates.contains(&label) {
+                let key = transport::project_key(&path);
+                label = format!("{label} · {}", &key[..6]);
+            }
+            match Store::observed_roots(&path) {
+                Ok(rows) => catalog.add(&path, active, &label, &rows),
+                Err(_) if local => catalog.local_error = true,
+                Err(_) => {}
             }
         }
-        if include_others {
-            for path in transport::live_projects().unwrap_or_default() {
-                if path != project
-                    && let Some(rows) = list(&path)
-                {
-                    catalog.add(&path, false, true, &rows);
-                }
-            }
-            if let Some(base) = library {
-                catalog.discover(base, project);
-            }
+        for group in [&mut catalog.sessions, &mut catalog.saved] {
+            group.sort_by(|a, b| {
+                b.summary["updated"]
+                    .as_str()
+                    .cmp(&a.summary["updated"].as_str())
+            });
         }
         catalog
     }
 
-    // Search only the configured research folder, projects and project
-    // groups. Never follow directory links or descend into project builds.
-    fn discover(&mut self, base: &Path, local: &Path) {
-        let mut entries = walkdir::WalkDir::new(base)
-            .max_depth(2)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| {
-                entry.file_type().is_dir()
-                    && !entry.path_is_symlink()
-                    && (entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.'))
-            });
-        while let Some(entry) = entries.next() {
-            let Ok(entry) = entry else { continue };
-            let path = entry.path();
-            let home = path.join(".propolis");
-            let file = home.join("workspace.sqlite3");
-            if !file.is_file() || home.is_symlink() || file.is_symlink() {
-                continue;
-            }
+    fn select(
+        &self,
+        project: &Path,
+        launch: (bool, Option<uuid::Uuid>),
+        selector: &str,
+        current: Option<&Target>,
+    ) -> Option<Target> {
+        // Once connected, follow this investigation through a service
+        // restart even if a different project becomes more active.
+        if let Some(target) = current.filter(|t| t.live) {
+            return Some(target.clone());
+        }
+        let mut entries = self
+            .sessions
+            .iter()
+            .chain(&self.saved)
+            .map(|entry| &entry.target);
+        let (local, root) = launch;
+        let selected = if !selector.is_empty() {
+            entries.find(|t| t.selector == selector)
+        } else if let Some(root) = root {
+            let id = root.to_string();
+            entries.find(|t| t.project == project && t.root == id)
+        } else if local {
+            entries.find(|t| t.project == project)
+        } else {
+            // Prefer attached services to disk snapshots. Within each group
+            // use the local project first, then the most recent activity.
+            [&self.sessions, &self.saved].into_iter().find_map(|group| {
+                group
+                    .iter()
+                    .find(|e| e.target.project == project)
+                    .or_else(|| group.first())
+                    .map(|e| &e.target)
+            })
+        };
+        selected.or(current).cloned()
+    }
+}
+
+// Search only an explicitly trusted library and project groups beneath it.
+// Never descend into project builds or follow links.
+fn discover(base: &Path, paths: &mut BTreeMap<PathBuf, bool>, active: impl Fn(&Path) -> bool) {
+    let mut entries = walkdir::WalkDir::new(base)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.file_type().is_dir()
+                && !entry.path_is_symlink()
+                && (entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.'))
+        });
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path.join(".propolis/workspace.sqlite3").is_file() {
             if entry.depth() < 2 {
                 entries.skip_current_dir();
             }
-            if path == local || self.sessions.iter().any(|e| e.target.project == path) {
-                continue;
-            }
-            let Ok(roots) = Store::observed_roots(path) else {
-                continue;
-            };
-            let key = crate::digest(path.as_os_str().as_encoded_bytes());
-            for row in roots {
-                let Some(id) = row["id"].as_str() else {
-                    continue;
-                };
-                let target = Target {
-                    project: path.to_owned(),
-                    root: id.to_owned(),
-                    selector: format!("watch:{key}:{id}"),
-                    source: Source::Watching,
-                };
-                let mut summary = row;
-                summary["selector"] = json!(target.selector);
-                summary["project"] = json!(project_name(path));
-                self.watching.push(Entry { summary, target });
-            }
+            paths
+                .entry(path.to_path_buf())
+                .or_insert_with(|| active(path));
         }
-        self.watching.sort_by(|a, b| {
-            b.summary["updated"]
-                .as_str()
-                .cmp(&a.summary["updated"].as_str())
-                .then_with(|| a.target.selector.cmp(&b.target.selector))
-        });
-    }
-
-    // Waiting for a local service must not lose saved workspaces or evict
-    // other projects from the picker between full refreshes.
-    fn retain_unscanned(&mut self, previous: Self, project: &Path, scanned_others: bool) {
-        if self.saved.is_empty() {
-            self.saved = previous.saved;
-        }
-        if !scanned_others {
-            self.watching = previous.watching;
-            self.sessions.extend(
-                previous
-                    .sessions
-                    .into_iter()
-                    .filter(|e| e.target.project != project),
-            );
-        }
-    }
-
-    fn initial(&self, project: &Path) -> Option<Target> {
-        self.resolve(project, "")
-            .or_else(|| match self.sessions.as_slice() {
-                [one] => Some(one.target.clone()),
-                [] => self.watching.first().map(|e| e.target.clone()),
-                _ => None,
-            })
-    }
-
-    // Explicit selection can never fall back to another investigation.
-    fn resolve(&self, project: &Path, selector: &str) -> Option<Target> {
-        self.sessions
-            .iter()
-            .chain(&self.saved)
-            .chain(&self.watching)
-            .map(|entry| &entry.target)
-            .find(|target| match selector {
-                "" => target.project == project,
-                "waiting" => target.project == project && target.source == Source::Service,
-                id => id == target.selector,
-            })
-            .cloned()
     }
 }
 
@@ -275,13 +370,15 @@ enum Message {
     Pause,
     Sessions,
     Closed,
-    Catalog(Catalog, bool),
+    Lookup(Lookup),
+    Reply(u64, Option<Value>),
+    Catalog(Catalog),
     Frame(u64, Result<Option<Value>>),
 }
 
 fn receive(input: impl Read, send: Sender<Message>) {
     for line in BufReader::new(input).lines().map_while(Result::ok) {
-        if line.len() > 512 {
+        if line.len() > 8192 {
             continue;
         }
         let Ok(q) = serde_json::from_str::<Value>(&line) else {
@@ -291,7 +388,10 @@ fn receive(input: impl Read, send: Sender<Message>) {
             (Some("observe"), Some(root)) => Message::Observe(root.into()),
             (Some("pause"), _) => Message::Pause,
             (Some("sessions"), _) => Message::Sessions,
-            _ => continue,
+            _ => match serde_json::from_value(q) {
+                Ok(query) => Message::Lookup(query),
+                Err(_) => continue,
+            },
         };
         if send.send(message).is_err() {
             return;
@@ -300,9 +400,37 @@ fn receive(input: impl Read, send: Sender<Message>) {
     let _ = send.send(Message::Closed);
 }
 
+// Only another local launcher can supply these paths. The renderer can
+// still select only entries in the trusted catalog.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Activation {
+    pub(super) project: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) explicit: bool,
+    pub(super) library: Option<PathBuf>,
+    pub(super) root: Option<uuid::Uuid>,
+}
+
+fn take_activation(path: &Path) -> Option<Activation> {
+    if !path.is_file() {
+        return None;
+    }
+    let claimed = path.with_extension("opening");
+    std::fs::rename(path, &claimed).ok()?;
+    let data = std::fs::read(&claimed);
+    let _ = std::fs::remove_file(claimed);
+    serde_json::from_slice(&data.ok()?).ok()
+}
+
+pub(super) fn mark_shown(activation: &Path) -> Result<()> {
+    transport::publish(&activation.with_extension("shown"), b"")
+}
+
 pub(super) fn monitor(
-    project: PathBuf,
-    library: Option<PathBuf>,
+    mut project: PathBuf,
+    mut library: Option<PathBuf>,
+    mut launch: (bool, Option<uuid::Uuid>),
+    activation: Option<&Path>,
     input: impl Read + Send + 'static,
     mut output: impl Write,
 ) -> Result<()> {
@@ -315,33 +443,51 @@ pub(super) fn monitor(
     let (mut scanning, mut fetching) = (false, false);
     let (mut next_scan, mut next_frame) = (Instant::now(), Instant::now());
     let mut recheck = Instant::now();
-    let mut cursor = None;
+    let mut cursor: Option<Cursor> = None;
     let mut catalog: Option<Catalog> = None;
     let mut target: Option<Target> = None;
+    // A catalog rescan can choose a new investigation before its first
+    // frame arrives. Until then all clicks still belong to the old frame.
+    let mut displayed: Option<(Target, bool)> = None;
+    let mut ready = activation;
+    let mut busy = false;
+    let mut pending: [Option<Lookup>; 2] = [None, None];
     loop {
         let now = Instant::now();
-        if !scanning && (need_sessions || (!paused && target.is_none() && now >= next_scan)) {
+        if !scanning
+            && catalog.is_some()
+            && let Some(request) = activation.and_then(take_activation)
+        {
+            writeln!(output, "@activate")?;
+            if let Some(path) = request.project {
+                project = path;
+                launch = (request.explicit, request.root);
+                library = request.library;
+                catalog = None;
+                target = None;
+                cursor = None;
+                generation += 1;
+                fetching = false;
+                pending = [None, None];
+                root.clear();
+                last.clear();
+                paused = false;
+                next_frame = now;
+                next_scan = now;
+                writeln!(output, "{}", json!({"type":"select"}))?;
+            }
+            output.flush()?;
+        }
+        if !scanning && (need_sessions || (!paused && now >= next_scan)) {
             scanning = true;
             let (path, channel) = (project.clone(), send.clone());
-            let include_others = need_sessions || (root.is_empty() && library.is_some());
             let base = library.clone();
             thread::spawn(move || {
-                let catalog = Catalog::scan(&path, base.as_deref(), include_others);
-                let _ = channel.send(Message::Catalog(catalog, include_others));
+                let catalog = Catalog::scan(&path, base.as_deref());
+                let _ = channel.send(Message::Catalog(catalog));
             });
         }
-        if !paused
-            && !fetching
-            && now >= next_frame
-            && let Some(c) = &catalog
-        {
-            if target.is_none() {
-                target = if root.is_empty() && library.is_some() {
-                    c.initial(&project)
-                } else {
-                    c.resolve(&project, &root)
-                };
-            }
+        if !paused && !fetching && now >= next_frame && catalog.is_some() {
             fetching = true;
             if let Some(current) = target.clone() {
                 let channel = send.clone();
@@ -354,9 +500,24 @@ pub(super) fn monitor(
                 let _ = send.send(Message::Frame(generation, Ok(Some(Value::Null))));
             }
         }
-        let mut delay = Duration::from_secs(60);
+        // Keep at most one read in flight and only the newest queued request
+        // of each kind. A slow search must not stall switching or pause.
+        if !busy && let Some(query) = pending.iter_mut().find_map(Option::take) {
+            let channel = send.clone();
+            let selected = displayed.clone();
+            busy = true;
+            thread::spawn(move || {
+                let data = selected.and_then(|(t, live)| query.read(&t, live).ok());
+                let _ = channel.send(Message::Reply(query.request(), data));
+            });
+        }
+        let mut delay = if activation.is_some() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(60)
+        };
         if !paused {
-            if !scanning && target.is_none() {
+            if !scanning {
                 delay = delay.min(next_scan.saturating_duration_since(now));
             }
             if !fetching && catalog.is_some() {
@@ -374,39 +535,64 @@ pub(super) fn monitor(
                 fetching = false;
             }
             Message::Observe(selected) => {
-                if root != selected || (!paused && !selected.is_empty()) {
-                    target = None
+                // The first observe is the renderer's startup handshake.
+                // Failed extraction, process creation and WebView2 startup
+                // must leave a later automatic launch free to retry.
+                if let Some(path) = ready.take() {
+                    mark_shown(path)?;
+                }
+                if root != selected {
+                    target = None;
+                    cursor = None;
+                    pending = [None, None];
                 }
                 root = selected;
+                target = catalog
+                    .as_ref()
+                    .and_then(|c| c.select(&project, launch, &root, target.as_ref()));
                 generation += 1;
                 last.clear();
-                cursor = None;
                 next_frame = Instant::now();
+                recheck = next_frame;
                 paused = false;
                 fetching = false;
             }
             Message::Sessions => need_sessions = true,
-            Message::Catalog(mut next, include_others) => {
+            Message::Lookup(query) => {
+                let slot = usize::from(matches!(query, Lookup::Search { .. }));
+                pending[slot] = Some(query);
+            }
+            Message::Reply(request, data) => {
+                busy = false;
+                // The WebView retires request IDs whenever the selection changes.
+                let mut reply = json!({"type":"lookup", "request":request});
+                reply["data"] = data.unwrap_or(Value::Null);
+                writeln!(output, "{reply}")?;
+                output.flush()?;
+            }
+            Message::Catalog(next) => {
                 scanning = false;
                 next_scan = Instant::now() + Duration::from_secs(4);
-                if let Some(previous) = catalog.take() {
-                    next.retain_unscanned(previous, &project, include_others);
+                if !paused {
+                    let choice = next.select(&project, launch, &root, target.as_ref());
+                    if choice != target {
+                        target = choice;
+                        cursor = None;
+                        generation += 1;
+                        fetching = false;
+                        next_frame = Instant::now();
+                    }
                 }
-                if include_others {
-                    need_sessions = false;
+                if need_sessions || catalog.as_ref() != Some(&next) {
+                    writeln!(
+                        output,
+                        "{}",
+                        json!({"type":"sessions","sessions":next.sessions,
+                        "saved":next.saved})
+                    )?;
+                    output.flush()?;
                 }
-                // Send the catalog once per discovery. A frame carries only the
-                // selected workspace, independent of the number of other projects.
-                writeln!(
-                    output,
-                    "{}",
-                    json!({"type":"sessions","sessions":next.sessions,
-                    "saved":next.saved,"watching":next.watching})
-                )?;
-                output.flush()?;
-                if target.is_none() {
-                    next_frame = Instant::now()
-                }
+                need_sessions = false;
                 catalog = Some(next);
             }
             // Requests from a previous selection (including A→B→A) may complete late.
@@ -427,29 +613,24 @@ pub(super) fn monitor(
                         4000
                     });
                 let c = catalog.as_ref().expect("frames use a ready catalog");
-                let unavailable = result.is_err()
-                    || target.is_none()
-                        && (!matches!(root.as_str(), "" | "waiting") || c.local_error);
+                let unavailable =
+                    result.is_err() || target.is_none() && (!root.is_empty() || c.local_error);
                 let data = result.ok().flatten().unwrap_or(Value::Null);
                 cursor = Cursor::from_frame(&data);
                 recheck = Instant::now() + Duration::from_secs(6);
-                let live = if matches!(root.as_str(), "" | "waiting")
-                    && !data.is_null()
-                    && data["saved"] != true
-                {
-                    json!({"root":data["root"],"objective":data["objective"],
-                        "selector":target.as_ref().map(|t|&t.selector)})
-                } else {
-                    Value::Null
-                };
-                let mut message = json!({"type":"state","root":root,"project":project_name(&project),
-                    "observedProject":target.as_ref().map(|t|project_name(&t.project)),
-                    "unavailable":unavailable,"live":live});
+                let observed = target
+                    .as_ref()
+                    .map(|t| project_name(&t.project))
+                    .or_else(|| (launch.0 || launch.1.is_some()).then(|| project_name(&project)));
+                let mut message = json!({"type":"state","root":root,
+                    "selector":target.as_ref().map(|t| &t.selector),
+                    "observedProject":observed,"unavailable":unavailable});
                 message["data"] = data;
                 let frame = message.to_string();
                 if frame != last {
                     writeln!(output, "{frame}")?;
                     output.flush()?;
+                    displayed = target.clone().map(|t| (t, cursor.is_some_and(|c| c.live)));
                     last = frame;
                 }
             }
@@ -463,8 +644,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_activation_is_delivered_once_to_the_existing_monitor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("activate");
+        let request = Activation {
+            project: Some(temp.path().into()),
+            explicit: true,
+            library: Some(temp.path().join("library")),
+            root: None,
+        };
+        transport::publish(&path, &serde_json::to_vec(&request)?)?;
+        let forwarded = take_activation(&path).unwrap();
+        assert_eq!(forwarded.project, request.project);
+        assert!(forwarded.explicit);
+        assert_eq!(forwarded.library, request.library);
+        assert_eq!(forwarded.root, request.root);
+        assert!(take_activation(&path).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn closing_an_idle_renderer_closes_the_monitor() {
-        monitor(PathBuf::new(), None, std::io::empty(), std::io::sink()).unwrap();
+        monitor(
+            PathBuf::new(),
+            None,
+            (false, None),
+            None,
+            std::io::empty(),
+            std::io::sink(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -507,132 +716,249 @@ mod tests {
             ..Default::default()
         };
         writers[1].append(&note, "write")?;
-        let mut catalog = Catalog::default();
-        catalog.discover(&library, &local);
-        assert_eq!(catalog.watching.len(), 2);
-        let target = catalog.initial(&local).unwrap();
+        let catalog = Catalog::collect(&local, Some(&library), vec![latest.clone()], |_| false);
+        assert_eq!(catalog.saved.len(), 2);
+        let target = catalog.select(&local, (false, None), "", None).unwrap();
         assert_eq!(target.project, latest);
-        let other = &catalog.watching[1].summary["selector"];
+        let other = &catalog.saved[1].summary["selector"];
         assert_eq!(
             catalog
-                .resolve(&local, other.as_str().unwrap())
+                .select(&local, (false, None), other.as_str().unwrap(), None)
                 .unwrap()
                 .project,
             first
         );
-        assert!(catalog.resolve(&local, "same").is_none());
+        assert!(
+            catalog
+                .select(&local, (false, None), "same", None)
+                .is_none()
+        );
         let initial = target.read(None)?.unwrap();
-        assert_eq!(initial["watching"], true);
+        assert_eq!(initial["saved"], true);
         assert_eq!(initial["objective"], "second");
         let since = Cursor::from_frame(&initial);
         assert!(target.read(since)?.is_none());
         note.revision = 2;
+        note.version = 2;
         note.title = "edited".into();
+        note.content = "Detailed argument".into();
         writers[1].append(&note, "edit")?;
         let update = target.read(since)?.unwrap();
-        assert_eq!(update["items"][0]["title"], "edited");
+        let records = update["records"].as_array().unwrap();
+        let changed = records.iter().find(|row| row["id"] == "@1").unwrap();
+        assert_eq!(changed["title"], "edited");
+        assert!(changed.get("content").is_none());
+        let detail = Lookup::Detail {
+            request: 1,
+            selector: target.selector.clone(),
+            id: "@1".into(),
+            revision: 2,
+            job: None,
+        };
+        assert_eq!(detail.read(&target, false)?["content"], "Detailed argument");
+        let search = Lookup::Search {
+            request: 2,
+            selector: target.selector.clone(),
+            query: "argument".into(),
+        };
+        assert_eq!(search.read(&target, false)?["hits"][0]["id"], "@1");
+        let foreign = &catalog.saved[1].target;
+        assert!(detail.read(foreign, false).is_err());
+        assert!(search.read(foreign, false).is_err());
         assert!(!latest.join(".propolis/service.lock").exists());
         assert!(!local.exists());
         Ok(())
     }
 
     #[test]
-    fn losing_a_service_refreshes_the_frame_without_a_new_event() -> Result<()> {
+    fn viewer_discovers_an_agent_and_follows_the_same_revision_across_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = Store::open(dir.path(), false)?;
-        db.append(
-            &crate::Record {
-                id: "r".into(),
-                root: "r".into(),
-                revision: 1,
-                version: 1,
-                kind: "problem".into(),
-                title: "Conjecture".into(),
-                ..Default::default()
-            },
-            "start",
-        )?;
-        let target = Target {
-            project: dir.path().to_owned(),
-            root: "r".into(),
-            selector: "live:test:r".into(),
-            source: Source::Service,
+        let project = transport::project_path(dir.path())?;
+        let start = || -> Result<_> {
+            let path = project.clone();
+            let server = thread::spawn(move || transport::serve(&path, true));
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !transport::service_running(&project)? {
+                if server.is_finished() {
+                    server.join().unwrap()?;
+                    anyhow::bail!("Test service exited during startup");
+                }
+                ensure!(Instant::now() < limit, "Test service never became ready");
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(server)
         };
-        let events = db.events("r", None, 1)?;
-        let live = Cursor::from_frame(&json!({"saved":false,"events":events})).unwrap();
+        let server = start()?;
+        let opened = transport::request(&project, json!({"op":"open","objective":"Conjecture"}))?;
+        let launcher = dir.path().join("unrelated");
+        let target = Catalog::scan(&launcher, None)
+            .select(&launcher, (false, None), "", None)
+            .unwrap();
+        assert_eq!(target.project, project);
+        assert_eq!(target.root, opened["root"]);
+        let live = Cursor::from_frame(&target.read(None)?.unwrap()).unwrap();
+        assert!(live.live);
+        transport::stop(&project)?;
+        server.join().unwrap()?;
+        let selected = Lookup::Detail {
+            request: 1,
+            selector: target.selector.clone(),
+            id: target.root.clone(),
+            revision: 1,
+            job: None,
+        };
+        assert_eq!(selected.read(&target, true)?["status"], "open");
         let fallback = target.read(Some(live))?.unwrap();
-        assert_eq!(fallback["watching"], true);
+        assert_eq!(fallback["saved"], true);
         let stored = Cursor::from_frame(&fallback).unwrap();
         assert_eq!(live.sequence, stored.sequence);
         assert!(!stored.live);
         assert!(target.read(Some(stored))?.is_none());
+        let restarted = start()?;
+        let resumed = target.read(Some(stored))?.unwrap();
+        transport::stop(&project)?;
+        restarted.join().unwrap()?;
+        assert_eq!(resumed["saved"], false);
+        assert_eq!(resumed["root"], opened["root"]);
+        assert_eq!(
+            Cursor::from_frame(&resumed).unwrap().sequence,
+            live.sequence
+        );
         Ok(())
     }
 
     #[test]
-    fn saved_picker_preserves_roots_without_retargeting_a_lost_live_session() {
-        let p = Path::new("project");
-        let mut catalog = Catalog::default();
-        let list = vec![
-            json!({"id":"old","title":"Old","updated":"2026-02-03"}),
-            json!({"id":"new","title":"New","updated":"2026-02-04"}),
-        ];
-        catalog.add(p, true, true, &list);
-        let live = catalog.resolve(p, "").unwrap();
-        assert_eq!(live.root, "new");
-        let mut stopped = Catalog::default();
-        stopped.retain_unscanned(catalog, p, false);
-        assert!(stopped.resolve(p, &live.selector).is_none());
-        assert_eq!(stopped.resolve(p, "new").unwrap().source, Source::Saved);
-        assert_eq!(stopped.saved[0].summary["objective"], "New");
-    }
-
-    #[test]
-    fn polling_an_empty_local_project_preserves_other_picker_entries() {
-        let local = Path::new("empty");
-        let other = Path::new("live");
+    fn automatic_follow_finds_a_new_service_without_overriding_manual_choices() {
+        let local = Path::new("local");
+        let other = Path::new("other");
+        let launch = (false, None);
         let mut picker = Catalog::default();
-        picker.add(other, false, true, &[json!({"id":"a","title":"Proof"})]);
-        let selector = picker.sessions[0].target.selector.clone();
-        let public = json!(picker.sessions);
-        assert!(public[0].get("target").is_none());
-        assert_eq!(public[0]["selector"], selector);
-        let mut poll = Catalog::default();
-        poll.retain_unscanned(picker, local, false);
-        assert_eq!(json!(poll.sessions), public);
-        assert_eq!(poll.resolve(local, &selector).unwrap().project, other);
-        assert!(poll.resolve(local, "").is_none());
-        // A full refresh can retire the lost session.
-        let mut refresh = Catalog::default();
-        refresh.retain_unscanned(poll, local, true);
-        assert!(refresh.resolve(local, &selector).is_none());
-        assert!(refresh.sessions.is_empty());
+        assert!(picker.select(local, launch, "", None).is_none());
+        let rows = [json!({"id":"same", "title":"Proof"})];
+        picker.add(local, false, "local", &rows);
+        let saved = picker.select(local, launch, "", None).unwrap();
+        assert!(!saved.live);
+        picker.add(other, true, "other", &rows);
+        let live = picker.select(local, launch, "", Some(&saved)).unwrap();
+        assert_eq!(live.project, other);
+        assert_ne!(live.selector, saved.selector);
+        let selected = picker
+            .select(local, launch, &saved.selector, Some(&saved))
+            .unwrap();
+        assert_eq!(selected, saved);
+        assert_eq!(picker.select(local, (true, None), "", None).unwrap(), saved);
+        assert!(picker.select(local, launch, "../other", None).is_none());
+        // An unrelated local service is never an excuse to switch away
+        // from a connected project, even if that project just stopped.
+        let mut refreshed = Catalog::default();
+        refreshed.add(local, true, "local", &rows);
+        assert_eq!(
+            refreshed.select(local, launch, "", Some(&live)).unwrap(),
+            live
+        );
+        let resumed = refreshed
+            .select(local, launch, &saved.selector, Some(&saved))
+            .unwrap();
+        assert!(resumed.live);
+        assert_eq!(resumed.selector, saved.selector);
+        assert!(refreshed.saved.is_empty());
     }
 
     #[test]
-    fn selectors_are_scoped_by_project_and_never_use_untrusted_paths() {
-        let mut catalog = Catalog::default();
-        let local = Path::new("project-a");
-        let other = Path::new("project-b");
-        let list = vec![
-            json!({"id":"id1","title":"Squares"}),
-            json!({"id":"id2","title":"Cubes"}),
-        ];
-        catalog.add(local, true, true, &list);
-        catalog.add(other, false, true, &list);
-        assert_eq!(catalog.resolve(local, "").unwrap().root, "id1");
-        assert_eq!(catalog.resolve(local, "waiting").unwrap().root, "id1");
-        let saved = catalog.resolve(local, "id2").unwrap();
-        assert_eq!(saved.source, Source::Saved);
-        assert_eq!(saved.project, local);
-        let foreign = catalog.sessions[2].summary["selector"].as_str().unwrap();
-        assert_eq!(catalog.resolve(local, foreign).unwrap().project, other);
-        assert!(catalog.resolve(local, "../project-b").is_none());
-        let mut offline = Catalog::default();
-        offline.add(local, true, false, &list);
-        assert!(offline.resolve(local, foreign).is_none());
-        assert!(offline.resolve(local, "waiting").is_none());
-        assert_eq!(offline.resolve(local, "").unwrap().source, Source::Saved);
+    fn targeted_launch_waits_for_its_exact_project_and_investigation() {
+        let project = Path::new("selected");
+        let root = uuid::Uuid::new_v4();
+        let launch = (true, Some(root));
+        let mut picker = Catalog::default();
+        let row = [json!({"id":root, "title":"Target"})];
+        picker.add(Path::new("foreign"), true, "foreign", &row);
+        picker.add(project, true, "selected", &[json!({"id":"other"})]);
+        assert!(picker.select(project, launch, "", None).is_none());
+        picker.add(project, true, "selected", &row);
+        let chosen = picker.select(project, launch, "", None).unwrap();
+        assert_eq!(chosen.project, project);
+        assert_eq!(chosen.root, root.to_string());
+        let manual = &picker.sessions[0].target;
+        assert_eq!(
+            picker
+                .select(project, launch, &manual.selector, None)
+                .as_ref(),
+            Some(manual)
+        );
+    }
+
+    #[test]
+    fn recent_and_live_paths_share_one_picker_row_without_opening_a_service() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("group-one/project");
+        let b = dir.path().join("group-two/project");
+        for path in [&a, &b] {
+            let db = Store::open(path, false)?;
+            db.append(
+                &crate::Record {
+                    id: "same".into(),
+                    root: "same".into(),
+                    version: 1,
+                    revision: 1,
+                    title: "Shared title".into(),
+                    kind: "problem".into(),
+                    ..Default::default()
+                },
+                "start",
+            )?;
+        }
+        let recent = vec![a.clone(), b.clone()];
+        let picker = Catalog::collect(&a, None, recent.clone(), |path| path == a);
+        assert_eq!(picker.sessions.len(), 1);
+        assert_eq!(picker.saved.len(), 1);
+        let live = &picker.sessions[0];
+        let watched = &picker.saved[0];
+        assert_ne!(live.summary["project"], watched.summary["project"]);
+        assert_ne!(live.target.selector, watched.target.selector);
+        assert!(json!(live).get("target").is_none());
+        assert!(!json!(live).to_string().contains("group-one"));
+        let stopped = Catalog::collect(&a, None, recent, |_| false);
+        assert!(
+            stopped
+                .saved
+                .iter()
+                .any(|e| e.target.selector == live.target.selector)
+        );
+        assert!(!a.join(".propolis/service.lock").exists());
+        assert!(!b.join(".propolis/service.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn document_keeps_user_evidence_without_runtime_paths_or_duplicate_source() {
+        let data = document(json!({
+            "content":"exact h", "job":{"id":"one","status":"finished","project":"private"},
+            "check":{"source":"generated", "localSource":"combined", "goals":["P"]},
+            "legacy_result":{"output":"case","environment":{"os":"Windows","executable":"private","project":"private"}}
+        }));
+        assert_eq!(
+            data,
+            json!({
+                "content":"exact h", "job":{"id":"one","status":"finished"},
+                "check":{"goals":["P"]}, "result":{"output":"case","environment":{"os":"Windows"}}
+            })
+        );
+    }
+
+    #[test]
+    fn lookup_scope_and_operations_are_owned_by_the_monitor() {
+        for extra in ["root", "project", "op", "projectFiles", "limit"] {
+            let mut query =
+                json!({"type":"search","request":1,"selector":"project:root","query":"invariants"});
+            query[extra] = json!("anything");
+            assert!(serde_json::from_value::<Lookup>(query).is_err());
+        }
+        let request =
+            json!({"type":"detail","request":2,"selector":"project:root","id":"@1","revision":1});
+        assert_eq!(
+            serde_json::from_value::<Lookup>(request).unwrap().request(),
+            2
+        );
     }
 
     #[test]

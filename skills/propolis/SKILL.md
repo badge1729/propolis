@@ -1,23 +1,25 @@
 ---
 name: propolis
-description: Start or resume a mathematical investigation with Propolis when the user names Propolis or asks to continue work in an existing Propolis project. Record results, coordinate agents and verify Lean proofs.
+description: Start or resume mathematical research when the user asks to use Propolis or continue an existing Propolis investigation.
 ---
 
-# Propolis
+Use `propolis` on PATH or in `~/.local/bin`. If missing, follow the [installation guide](https://github.com/badge1729/propolis/blob/main/docs/getting-started.md#published-releases). Use `propolis guide` for the installed version’s workflow, proof examples and finalization steps.
 
-Use `propolis` from PATH or `~/.local/bin/propolis` (`$HOME\.local\bin\propolis.exe` on Windows). If missing, follow the [release instructions](https://github.com/badge1729/propolis/blob/main/AGENTS.md). Use a trusted project. Programs, Lean and Lake run with local privileges.
+When asked to solve a problem, continue until Lean certifies the full root statement or its negation. Explore freely. Reuse a supplied Lean target or formalize the root as soon as its meaning is clear. Check definitions, quantifiers and assumptions against the opening question. Use `propolis setup lean --project DIR` if needed. Save a named Lean proof with `proves` or `refutes` targeting the root, then send `{"op":"finalize","id":"@3","revision":1}` with the actual proof ID and revision. If blocked, leave the investigation open.
 
-1. Run `propolis open "Objective" --project DIR` with a stable title. This creates or resumes the exact title. If resuming a paraphrased question, check `propolis list --project DIR` first. For a known root, use `propolis status UUID --project DIR`.
-2. When work exists, follow the relevant area's `contextRequest` and read its handoff before duplicating work. Share the project path and returned `root` with collaborators. Record IDs are local to that root.
-3. Send one JSON object per line to `propolis agent --project DIR --root UUID --agent NAME`. Use a distinct name per contributor. For one request, pipe JSON to `propolis request --project DIR --root UUID -`. Check each JSON reply for errors. An agent stream keeps running after a failed request. If MCP is already connected, send the same requests to `propolis_run`.
+Resume a supplied investigation with `propolis agent --project DIR --root UUID --agent NAME`. Otherwise find prior work with `propolis sessions --recent` or run `propolis open "Question" --project DIR` and reuse the returned `agentArgs`. Share the same directory and root with collaborators. Run code or Lean only in trusted projects.
+
+On Windows, respect a closed viewer. Use `uiArgs` only on request. Set `PROPOLIS_NO_UI=1` for headless runs.
+
+Keep the agent connection open. Send one JSON object per line. Resume with the first line below. Ask for request fields only when needed.
 
 ```jsonl
-{"op":"search","query":"parity"}
-{"op":"write","area":"Parity","role":"approach","title":"Factor the difference of squares","content":"For n = 2k+1, n² − 1 = 4k(k+1)."}
+{}
+{"op":"schema","for":"context"}
 ```
 
-Adapt the example to the question. Reuse existing area names. Use `related` for navigation and `inputs` for dependencies. Record experimental scope and counterexamples. Leave the finding, remaining gap and next check in a record with `role:"handoff"`. If one exists, use `edit` with its ID and current revision. Read and merge on conflict.
+Use `{"op":"search","kind":"proof"}` to find Lean names and signatures. Put a checked result's `pin` in `uses`. On edit, supply only changed fields. Each link field replaces its group. After editing a helper body, check or finalize the dependent proof directly. Compatible pins refresh together. Review changed statements and definitions explicitly.
 
-For a prose proof use `{"op":"write","role":"argument","proves":"ROOT","content":"..."}` with the actual root UUID. Use `role:"approach"` for an idea. Reserve `kind:"proof"` for Lean code targeting a formal proposition.
+Give documents descriptive titles. Use Markdown headings, lists, tables or fenced code where helpful. Write inline LaTeX as `$x$` and displayed equations as `$$x$$`. Reuse existing work areas when they fit. For a subarea, use a spaced slash as in `Graph theory / Packing`. Revise an existing document as the same idea develops.
 
-Use `propolis guide` for proof examples or send `{"op":"schema","for":"edit"}` for exact fields. Use `propolis setup lean --project DIR` when Lean is needed and installation is authorized. For a certified proof inspect the target, direction and assumptions. Answer the user's mathematical question and identify any remaining gap.
+Save useful findings, assumptions and limits of evidence. Check each reply. Follow `next` for pending work and reread on revision conflicts. Compare the formal target with the original question before claiming a proof. Return the verified proof and receipt paths or state the remaining gap.

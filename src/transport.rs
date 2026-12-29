@@ -1,11 +1,18 @@
-//! One local service per project. Project files never contain the endpoint
-//! capabilities. Each peer authenticates the other before sending any work.
-//! We can retry discovery, but never automatically replay a submitted edit.
+//! A private filesystem channel connects isolated clients to one project owner.
+//! Clients publish by rename. Only the process holding this generation's lease
+//! may claim a call, and a claimed request is never automatically replayed.
+pub(crate) mod catalog;
 mod input;
+#[cfg(windows)]
+mod isolated;
+#[cfg(windows)]
+mod lifetime;
 mod mcp;
+mod notify;
 mod server;
 use crate::Workspace;
 use anyhow::{Context, Result, bail, ensure};
+pub use catalog::{UpdateGuard, live_projects, prepare_update, recent_projects, sessions};
 pub use input::{RequestLine, request_lines};
 pub use mcp::mcp_stdio;
 use serde::{Deserialize, Serialize};
@@ -13,8 +20,7 @@ use serde_json::{Value, json};
 pub use server::serve;
 use std::{
     env, fs,
-    io::{Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -24,10 +30,14 @@ use uuid::Uuid;
 
 pub const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 256 * 1024 * 1024;
-const HANDSHAKE: Duration = Duration::from_secs(2);
-const TRANSFER: Duration = Duration::from_secs(30);
 const STARTUP: Duration = Duration::from_secs(30);
-const RETRY: Duration = Duration::from_millis(25);
+const RETRY: Duration = Duration::from_millis(10);
+
+// A long wait may occupy a thread on both sides of the connection. Leave
+// room to cancel durable jobs at each admission point, even at saturation.
+fn has_capacity(active: usize, normal: usize, request: &Value) -> bool {
+    active < normal || (active < normal + 4 && request["op"] == "cancel")
+}
 
 pub fn project_path(project: &Path) -> Result<PathBuf> {
     let dir = match fs::canonicalize(project) {
@@ -79,17 +89,21 @@ fn native_path(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(windows)]
+fn profile_dir() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
+            .join("Temp")
+            .join("Propolis Workspace")
+            .join("sessions-rust"),
+    )
+}
+
 fn session_dir() -> Result<PathBuf> {
     let dir = match env::var_os("PROPOLIS_WORKSPACE_SESSION_DIR") {
         Some(path) => PathBuf::from(path),
         #[cfg(windows)]
-        // Ephemeral per-profile endpoints. Packaged Windows clients can
-        // atomically rename files under the profile's Temp directory even
-        // when the rest of LocalAppData is read-only.
-        None => PathBuf::from(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
-            .join("Temp")
-            .join("Propolis Workspace")
-            .join("sessions-rust"),
+        None => profile_dir()?,
         #[cfg(unix)]
         None => {
             // SAFETY: geteuid has no preconditions.
@@ -126,101 +140,140 @@ fn session_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn marker(dir: &Path, project: &Path) -> PathBuf {
+fn registry(_project: &Path, _create: bool) -> Result<PathBuf> {
+    #[cfg(windows)]
+    if env::var_os("PROPOLIS_WORKSPACE_SESSION_DIR").is_none() {
+        // Honor a still-running desktop service from before Windows clients
+        // shared the project channel. Never create a second service.
+        if !_create
+            && let Ok(dir) = profile_dir()
+            && path_marker(&dir, _project).is_file()
+            && discover(&dir, _project)?.is_some()
+        {
+            return Ok(dir);
+        }
+        return isolated::registry(_project, _create);
+    }
+    session_dir()
+}
+
+#[cfg(windows)]
+fn path_marker(dir: &Path, project: &Path) -> PathBuf {
     let key = crate::digest(project.as_os_str().as_encoded_bytes());
     dir.join(format!("{key}.propolis"))
 }
 
+pub(crate) fn project_key(project: &Path) -> String {
+    #[cfg(windows)]
+    if let Ok(id) = isolated::directory_id(project) {
+        return crate::digest(id);
+    }
+    crate::digest(project.as_os_str().as_encoded_bytes())
+}
+
+fn marker(dir: &Path, project: &Path) -> PathBuf {
+    dir.join(format!("{}.propolis", project_key(project)))
+}
+
+// A v7 owner appends shortcut links instead of replacing their group.
+// A write must have identical semantics on both sides of the connection.
+const WORKSPACE_API: u8 = 8;
+
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
+    #[serde(default)]
+    api: u8,
     project: PathBuf,
-    port: u16,
-    client: Uuid,
-    server: Uuid,
+    instance: Uuid,
+    #[serde(default)]
+    executable: Option<PathBuf>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    auto: bool,
+}
+
+fn read_json(path: &Path, limit: usize) -> Result<Value> {
+    let info = fs::symlink_metadata(path)?;
+    ensure!(
+        info.is_file() && info.len() <= limit as u64,
+        "Invalid message or size exceeds {limit} bytes"
+    );
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    // Use ordinary files and std's atomic rename. tempfile::persist calls
+    // MoveFileExW with unprefixed paths, which fails in long Windows profiles.
+    let dir = path.parent().context("Missing session directory")?;
+    let mut file = tempfile::Builder::new().make_in(dir, |p| fs::File::create_new(p))?;
+    file.write_all(bytes)?;
+    fs::rename(file.into_temp_path(), path)
+        .with_context(|| format!("Publishing {}", path.display()))?;
+    Ok(())
+}
+
+fn locked(path: &Path) -> io::Result<bool> {
+    let file = match fs::File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(false),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 impl Endpoint {
     fn read(path: &Path) -> Result<Self> {
-        let info = fs::symlink_metadata(path)?;
-        ensure!(
-            info.is_file() && info.len() < 128 * 1024,
-            "Invalid session file"
-        );
-        Ok(serde_json::from_reader(fs::File::open(path)?)?)
+        Ok(serde_json::from_value(read_json(path, 128 * 1024)?)?)
     }
 
-    fn connect(&self, timeout: Duration) -> Result<TcpStream> {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        // On Windows a refused connection may take seconds after a crash.
-        // The TCP listener is always local. Keep the longer timeout for
-        // the service to schedule its handler and authenticate.
-        let mut stream =
-            TcpStream::connect_timeout(&addr, timeout.min(Duration::from_millis(250)))?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        stream.write_all(self.client.as_bytes())?;
-        let mut proof = [0; 16];
-        stream.read_exact(&mut proof)?;
-        ensure!(
-            proof == *self.server.as_bytes(),
-            "Unexpected service identity"
-        );
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(Some(TRANSFER))?;
-        Ok(stream)
-    }
-
-    // The handshake authenticates the running service. Finish its request
-    // frame without waiting for access to the project database.
-    fn ping(&self, timeout: Duration) -> Result<()> {
-        let mut stream = self.connect(timeout)?;
-        stream.set_write_timeout(Some(timeout))?;
-        send(&mut stream, &json!({"ping":true}), MAX_REQUEST)
+    fn inbox(&self, dir: &Path) -> PathBuf {
+        dir.join(self.instance.to_string())
     }
 }
 
-/// Discover running projects for the desktop. Avoid starting any process.
-pub fn live_projects() -> Result<Vec<PathBuf>> {
-    let dir = session_dir()?;
-    let mut projects = Vec::new();
-    for entry in fs::read_dir(&dir)?.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "propolis") {
-            continue;
-        }
-        if let Ok(endpoint) = Endpoint::read(&path)
-            && path == marker(&dir, &endpoint.project)
-            && endpoint.ping(Duration::from_millis(250)).is_ok()
-        {
-            projects.push(endpoint.project);
-        }
-    }
-    projects.sort();
-    Ok(projects)
+/// The OS releases the lease even on a crash. A stale marker alone never
+/// authorizes work, and a replacement owner always creates a fresh inbox.
+fn leased(dir: &Path, project: &Path) -> Result<Option<(Endpoint, PathBuf)>> {
+    let path = marker(dir, project);
+    #[cfg(windows)]
+    let path = if path.exists() {
+        path
+    } else {
+        path_marker(dir, project)
+    };
+    let Ok(endpoint) = Endpoint::read(&path) else {
+        return Ok(None);
+    };
+    ensure!(
+        endpoint.project == project || project_key(&endpoint.project) == project_key(project),
+        "Mismatched service project"
+    );
+    let inbox = endpoint.inbox(dir);
+    Ok(locked(&inbox.join("owner"))?.then_some((endpoint, inbox)))
 }
 
-fn endpoint_at(project: &Path, path: &Path) -> Result<Endpoint> {
-    let endpoint = Endpoint::read(path)?;
-    ensure!(endpoint.project == project, "Mismatched service project");
-    Ok(endpoint)
+fn discover(dir: &Path, project: &Path) -> Result<Option<PathBuf>> {
+    let Some((endpoint, inbox)) = leased(dir, project)? else {
+        return Ok(None);
+    };
+    ensure!(
+        endpoint.api == WORKSPACE_API,
+        "The running Propolis service uses a different workspace API. Stop it with the matching executable before upgrading."
+    );
+    Ok(Some(inbox))
 }
 
-/// Probe the local service without starting one or reading investigations.
 pub fn service_running(project: &Path) -> Result<bool> {
     let project = project_path(project)?;
-    let path = marker(&session_dir()?, &project);
-    Ok(endpoint_at(&project, &path)
-        .and_then(|endpoint| endpoint.ping(HANDSHAKE))
-        .is_ok())
+    Ok(discover(&registry(&project, false)?, &project)?.is_some())
 }
 
-fn connect_at(project: &Path, path: &Path) -> Result<TcpStream> {
-    endpoint_at(project, path)?.connect(HANDSHAKE)
-}
-
-fn connect(project: &Path) -> Result<TcpStream> {
-    connect_at(project, &marker(&session_dir()?, project))
+fn connect(project: &Path) -> Result<PathBuf> {
+    discover(&registry(project, false)?, project)?.context("Project service unavailable")
 }
 
 fn lockfile(project: &Path, name: &str) -> Result<fs::File> {
@@ -234,13 +287,10 @@ fn lockfile(project: &Path, name: &str) -> Result<fs::File> {
         .open(home.join(name))?)
 }
 
-fn autostart(project: &Path, executable: &Path) -> Result<TcpStream> {
-    let path = marker(
-        &session_dir().context("Opening the private session registry")?,
-        project,
-    );
-    if let Ok(stream) = connect_at(project, &path) {
-        return Ok(stream);
+fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) -> Result<PathBuf> {
+    let dir = registry(project, false).context("Opening the private session registry")?;
+    if let Some(inbox) = discover(&dir, project)? {
+        return Ok(inbox);
     }
     // Simultaneous clients must agree on the first server. The OS releases
     // this lock even when a client is killed during startup.
@@ -259,9 +309,17 @@ fn autostart(project: &Path, executable: &Path) -> Result<TcpStream> {
             Err(e) => return Err(e).context("Acquiring the project startup lock"),
         }
     }
-    if let Ok(stream) = connect_at(project, &path) {
-        return Ok(stream);
+    if let Some(inbox) = discover(&dir, project)? {
+        return Ok(inbox);
     }
+    // An older service may own the project without a compatible marker.
+    // Check its lock only under the startup lock, never during publication.
+    ensure!(
+        !locked(&project.join(".propolis/service.lock"))?,
+        "This workspace already has an owner. Use the same private session directory and Propolis version as that process."
+    );
+    // Do not let an update replace the image between spawn and publication.
+    let _starting = catalog::starting(executable)?;
     let mut command = Command::new(executable);
     command
         .arg("serve")
@@ -286,13 +344,14 @@ fn autostart(project: &Path, executable: &Path) -> Result<TcpStream> {
     let mut child = command.spawn().context("Starting the project service")?;
     let start = Instant::now();
     loop {
-        if let Ok(stream) = connect_at(project, &path) {
+        if let Some(inbox) = discover(&dir, project)? {
+            launched(&inbox);
             // A long-lived stdio client must reap its daemon on Unix.
             #[cfg(unix)]
             thread::spawn(move || {
                 let _ = child.wait();
             });
-            return Ok(stream);
+            return Ok(inbox);
         }
         if let Some(status) = child.try_wait()? {
             let mut why = String::new();
@@ -314,97 +373,144 @@ fn autostart(project: &Path, executable: &Path) -> Result<TcpStream> {
     }
 }
 
-fn send(stream: &mut TcpStream, value: &Value, limit: usize) -> Result<()> {
-    let payload = serde_json::to_vec(value)?;
-    ensure!(payload.len() <= limit, "Message exceeds {limit} bytes");
-    write_frame(stream, &payload)
+/// The caller owns a leased return address within this generation. The
+/// claim and withdrawal race on the same rename source. On exit the last
+/// caller can also remove an empty inbox left by an orderly shutdown.
+struct Call(PathBuf);
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.with_extension("pending"));
+        server::reclaim(&self.0);
+        let inbox = self.0.parent().unwrap();
+        if !inbox.join("owner").exists() {
+            let _ = fs::remove_dir(inbox);
+        }
+    }
 }
 
-fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
-    stream.write_all(&(payload.len() as u32).to_be_bytes())?;
-    stream.write_all(payload)?;
-    Ok(())
-}
-
-fn receive(stream: &mut TcpStream, limit: usize) -> Result<Value> {
-    let mut header = [0; 4];
-    stream.read_exact(&mut header)?;
-    let size = u32::from_be_bytes(header) as usize;
-    ensure!(size <= limit, "Message exceeds {limit} bytes");
-    // A job may take hours before any reply is ready. Once its size is
-    // known, a stalled transfer should not keep the client alive forever.
-    stream.set_read_timeout(Some(TRANSFER))?;
-    let mut payload = vec![0; size];
-    stream.read_exact(&mut payload)?;
-    Ok(serde_json::from_slice(&payload)?)
-}
-
-fn exchange(mut stream: TcpStream, packet: Value) -> Result<Value> {
-    send(&mut stream, &packet, MAX_REQUEST)?;
-    let mut reply = receive(&mut stream, MAX_REPLY)
-        .context("Service disconnected. Check the recorded state before retrying an edit")?;
-    if let Some(error) = reply["error"].as_str() {
+fn exchange(
+    inbox: &Path,
+    packet: Value,
+    timeout: Option<Duration>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Value> {
+    #[cfg(windows)]
+    let _lease = if packet["observe"] == true {
+        None
+    } else {
+        lifetime::enter(inbox)?
+    };
+    let bytes = serde_json::to_vec(&packet)?;
+    ensure!(
+        bytes.len() <= MAX_REQUEST,
+        "Message exceeds {MAX_REQUEST} bytes"
+    );
+    let call = Call(
+        tempfile::Builder::new()
+            .prefix("call-")
+            .rand_bytes(24)
+            .tempdir_in(inbox)?
+            .keep(),
+    );
+    // Reverse drop order releases the lease before the call reclaims its files.
+    let waiter = fs::File::create_new(call.0.join("waiter"))?;
+    fs2::FileExt::try_lock_exclusive(&waiter)?;
+    let pending = call.0.with_extension("pending");
+    let reply = call.0.join("response");
+    let claimed = call.0.join("claimed");
+    let owner = inbox.join("owner");
+    let started = Instant::now();
+    let mut probe = started;
+    let mut wait = notify::watch(&call.0, 20);
+    ensure!(!cancelled(), "Call cancelled before dispatch");
+    publish(&pending, &bytes).context("Cannot publish to project service")?;
+    loop {
+        if reply.try_exists()? {
+            break;
+        }
+        ensure!(!cancelled(), "Call cancelled");
+        if let Some(limit) = timeout {
+            ensure!(
+                started.elapsed() < limit,
+                "Timed out waiting for project service"
+            );
+        }
+        if probe.elapsed() >= Duration::from_millis(250) {
+            probe = Instant::now();
+            // The server retains its claim until the response has been
+            // published. A failed publish must not strand a client forever.
+            let unclaimed = pending.try_exists()?;
+            if !locked(&owner)? || (!unclaimed && !claimed.try_exists()?) {
+                ensure!(
+                    reply.try_exists()?,
+                    "Project service disconnected or could not reply. Check the recorded state before retrying an edit"
+                );
+                break;
+            }
+            if unclaimed && started.elapsed() >= STARTUP && fs::remove_file(&pending).is_ok() {
+                bail!("Project service did not accept the request within 30 seconds");
+            }
+        }
+        wait(if started.elapsed() < Duration::from_millis(100) {
+            Duration::from_millis(3)
+        } else {
+            Duration::from_millis(20)
+        });
+    }
+    let mut response = read_json(&reply, MAX_REPLY)?;
+    if let Some(error) = response["error"].as_str() {
         bail!("{error}");
     }
-    ensure!(reply.get("answer").is_some(), "Invalid service response");
-    Ok(reply["answer"].take())
+    ensure!(response.get("answer").is_some(), "Invalid service response");
+    Ok(response["answer"].take())
 }
 
-fn request_packet(q: Value) -> Value {
-    let mut packet = json!({});
-    packet["request"] = q;
-    packet
-}
-
-/// Send one request to an already running service. For automatic startup,
-/// use [Client::with_autostart] with a trusted Propolis executable.
 pub fn request_live(project: &Path, q: Value) -> Result<Value> {
-    let project = project_path(project)?;
     exchange(
-        connect(&project).context("Project service unavailable")?,
-        request_packet(q),
+        &connect(&project_path(project)?)?,
+        json!({"request":q}),
+        None,
+        || false,
     )
 }
 
 pub use request_live as request;
 
-/// Read from an already discovered endpoint using its original path spelling.
-/// Bound the wait for a response header so a stalled service cannot leave
-/// the viewer waiting forever. Normal agent requests may wait for hours.
 #[cfg(any(windows, test))]
 pub(crate) fn observe(project: &Path, q: Value) -> Result<Value> {
-    let stream = connect(project)?;
-    let wait = if q["op"] == "list" {
-        Duration::from_secs(1)
-    } else {
-        Duration::from_secs(5)
-    };
-    stream.set_read_timeout(Some(wait))?;
-    exchange(stream, request_packet(q))
+    let wait = Duration::from_secs(if q["op"] == "list" { 1 } else { 5 });
+    exchange(
+        &connect(project)?,
+        json!({"request":q,"observe":true}),
+        Some(wait),
+        || false,
+    )
 }
 
 pub fn stop(project: &Path) -> Result<Value> {
     let project = project_path(project)?;
-    match connect(&project) {
-        Ok(stream) => exchange(stream, json!({"stop":true})),
-        Err(_) => {
-            if project.join(".propolis/service.lock").exists() {
-                let lock = lockfile(&project, "service.lock")?;
-                fs2::FileExt::try_lock_exclusive(&lock)
-                    .context("A service holds the project lock but cannot be reached")?;
-            }
-            Ok(json!({"status":"stopped"}))
-        }
+    if let Some(inbox) = discover(&registry(&project, false)?, &project)? {
+        return exchange(&inbox, json!({"stop":true}), Some(STARTUP), || false);
     }
+    ensure!(
+        !locked(&project.join(".propolis/service.lock"))?,
+        "A service holds the project lock. Use its private session directory and matching executable."
+    );
+    Ok(json!({"status":"stopped"}))
 }
 
 /// Shared client for MCP, JSON lines and one-shot CLI requests.
 pub struct Client {
+    opened: Option<fn(&Path, Uuid)>,
+    remembered: std::sync::Once,
     project: PathBuf,
     workspace: Option<Workspace>,
     agent: Option<String>,
     root: Option<Uuid>,
     launcher: Option<PathBuf>,
+    #[cfg(windows)]
+    host: lifetime::Host,
 }
 
 impl Client {
@@ -420,9 +526,13 @@ impl Client {
         Ok(Self {
             project,
             workspace,
+            opened: None,
+            remembered: std::sync::Once::new(),
             agent,
             root: None,
             launcher: None,
+            #[cfg(windows)]
+            host: lifetime::Host::default(),
         })
     }
 
@@ -430,6 +540,12 @@ impl Client {
     /// This convenience for collaborators confers no access control.
     pub fn with_root(mut self, root: Option<Uuid>) -> Self {
         self.root = root;
+        self
+    }
+
+    /// Notify the host when a persistent request resolves to an investigation.
+    pub fn on_investigation(mut self, opened: fn(&Path, Uuid)) -> Self {
+        self.opened = Some(opened);
         self
     }
 
@@ -441,14 +557,10 @@ impl Client {
     }
 
     pub fn call(&self, q: Value) -> Result<Value> {
-        self.call_observed(q, |_| Ok(()))
+        self.call_observed(q, || false)
     }
 
-    fn call_observed(
-        &self,
-        mut q: Value,
-        connected: impl FnOnce(&TcpStream) -> Result<()>,
-    ) -> Result<Value> {
+    fn call_observed(&self, mut q: Value, cancelled: impl Fn() -> bool) -> Result<Value> {
         let args = q
             .as_object_mut()
             .context("Expected a JSON request object")?;
@@ -456,18 +568,35 @@ impl Client {
             args.entry("agent")
                 .or_insert_with(|| Value::String(agent.clone()));
         }
-        if let Some(root) = self.root {
+        // An explicit objective selects an investigation for this call, just
+        // as an explicit root does. Leave the session's default unchanged.
+        if let Some(root) = self.root
+            && !args.contains_key("objective")
+        {
             args.entry("root").or_insert_with(|| json!(root));
         }
         match &self.workspace {
-            Some(workspace) => workspace.handle(q),
+            Some(workspace) => workspace.handle_observed(q, cancelled),
             None => {
-                let stream = match &self.launcher {
-                    Some(executable) => autostart(&self.project, executable)?,
-                    None => connect(&self.project).context("Project service unavailable")?,
+                let inbox = match &self.launcher {
+                    Some(executable) => autostart(&self.project, executable, |_inbox| {
+                        #[cfg(windows)]
+                        self.host.started(_inbox);
+                    })?,
+                    None => connect(&self.project)?,
                 };
-                connected(&stream)?;
-                exchange(stream, request_packet(q))
+                let reply = exchange(&inbox, json!({"request":q}), None, cancelled)?;
+                if let Some(exe) = &self.launcher {
+                    self.remembered.call_once(|| {
+                        let _ = catalog::remember(exe, &self.project);
+                    });
+                }
+                if let Some(opened) = self.opened
+                    && let Some(root) = reply["root"].as_str().and_then(|id| id.parse().ok())
+                {
+                    opened(&self.project, root);
+                }
+                Ok(reply)
             }
         }
     }
@@ -482,6 +611,29 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturation_leaves_only_bounded_cancellation_capacity() {
+        let poll = json!({"op":"events"});
+        let cancel = json!({"op":"cancel"});
+        assert!(has_capacity(63, 64, &poll));
+        assert!(!has_capacity(64, 64, &poll));
+        assert!(has_capacity(64, 64, &cancel));
+        assert!(!has_capacity(68, 64, &cancel));
+    }
+
+    #[test]
+    fn publishing_supports_deep_session_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("sessions/".repeat(32));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("registration.live");
+        publish(&path, b"first")?;
+        publish(&path, b"second")?;
+        assert_eq!(fs::read(&path)?, b"second");
+        assert_eq!(fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn embedded_clients_only_start_an_explicit_service_executable() -> Result<()> {

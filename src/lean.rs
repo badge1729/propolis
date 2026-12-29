@@ -15,7 +15,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 pub use setup::setup;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{LazyLock, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -53,6 +53,20 @@ fn text_field<'a>(object: &'a Value, key: &str) -> Result<Option<&'a str>> {
     Ok(Some(text))
 }
 
+/// Both the checker and the agent see this declaration. Keep line comments
+/// inside the delimiters and preserve the layout of a multiline proposition.
+pub(crate) fn theorem_signature(name: &str, target: &str) -> String {
+    let compact = format!("theorem {name} : ({target})");
+    if target.contains(['\r', '\n'])
+        || target.contains("--")
+        || compact.chars().count() + " := by".len() > 100
+    {
+        format!("theorem {name} : (\n{target}\n)")
+    } else {
+        compact
+    }
+}
+
 fn indent(draft: &str) -> String {
     let draft = draft.trim_end();
     let draft = draft
@@ -77,11 +91,41 @@ fn indent(draft: &str) -> String {
         .join("\n")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    Check,
+    Certify,
+}
+
+enum Subject {
+    Statement,
+    Proof(String),
+    Declaration,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Verdict {
+    Repair,
+    Open,
+    Valid,
+    Checked,
+}
+
 struct Plan {
     pins: Vec<Value>,
     payload: Value,
     local: String,
-    name: Option<String>,
+    subject: Subject,
+    audit: Audit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Audit {
+    Ordinary,
+    Imports,
+    Objective,
 }
 
 impl Plan {
@@ -122,12 +166,16 @@ impl Plan {
                         "Invalid version for Lean input {id}"
                     );
                 }
-                let identity = (revision, version, src);
+                let root = text_field(pin, "root")?;
+                let identity = (root, revision, version, src);
                 if let Some(old) = seen.insert(id, identity) {
                     ensure!(old == identity, "Conflicting Lean inputs for {id}");
                     continue;
                 }
                 let mut origin = json!({"id":id,"revision":revision});
+                if let Some(root) = root {
+                    origin["root"] = json!(root);
+                }
                 if let Some(version) = version {
                     origin["version"] = version.clone();
                 }
@@ -144,19 +192,21 @@ impl Plan {
             ensure!(identifier(module), "Invalid Lean module name {module:?}");
             imports.push_str(&format!("import {module}\n"));
         }
+        if target.is_some() && !imports.is_empty() {
+            imports.push('\n');
+        }
         let mut payload = json!({});
-        let (name, local) = if statement_only {
+        let (subject, local) = if statement_only {
             let target = target.context("Missing Lean target")?;
             // A definition of type Prop gives Lean a term to elaborate and
             // audit, without assuming the proposition or fabricating a proof.
             let probe = format!("PropolisStatement_{}", &digest(target)[..20]);
             payload["statement"] = json!(probe);
             payload["target"] = json!(target);
-            payload["incremental"] = json!(!certify);
             let local = format!(
-                "{imports}set_option autoImplicit false in\ndef {probe} : Prop := (\n{target}\n)"
+                "{imports}set_option autoImplicit false in\ndef {probe} : Prop := (\n{target}\n)\n"
             );
-            (None, local)
+            (Subject::Statement, local)
         } else if let Some(target) = target {
             ensure!(
                 !target.trim().is_empty(),
@@ -166,30 +216,129 @@ impl Plan {
             ensure!(identifier(name), "Invalid Lean theorem name {name:?}");
             // An unbound name in a fixed target must never introduce an
             // additional implicit hypothesis or type variable.
-            let head = format!(
-                "{imports}set_option autoImplicit false in\ntheorem {name} : (\n{target}\n) := by\n"
-            );
+            let signature = theorem_signature(name, target);
+            let head = format!("{imports}set_option autoImplicit false in\n{signature} := by\n");
             let mut challenge = pieces[..definitions].to_vec();
-            challenge.push(Value::String(format!("{head}  sorry")));
+            challenge.push(Value::String(format!("{head}  sorry\n")));
             payload["challenge"] = Value::Array(challenge);
             payload["target"] = json!(target);
             payload["theorem"] = json!(name);
-            payload["incremental"] = json!(!certify);
             let draft = text_field(request, "draft")?.unwrap_or_default();
-            (Some(name.to_owned()), format!("{head}{}", indent(draft)))
+            (
+                Subject::Proof(name.to_owned()),
+                format!("{head}{}\n", indent(draft)),
+            )
         } else {
             let source = source.context("Missing Lean source or target")?;
             ensure!(!source.trim().is_empty(), "Empty Lean source");
-            (None, format!("{imports}{source}"))
+            (Subject::Declaration, format!("{imports}{source}"))
         };
+        let direction = match &subject {
+            _ if request["scratch"] == true => None,
+            Subject::Statement if request["pin"] == true => Some("statement"),
+            Subject::Proof(_) => match text_field(request, "objective")? {
+                direction @ (None | Some("proves" | "refutes")) => direction,
+                _ => anyhow::bail!("Invalid Lean objective direction"),
+            },
+            _ => None,
+        };
+        let audit = if let Some(direction) = direction {
+            payload["objective"] = json!(direction);
+            Audit::Objective
+        } else if certify {
+            Audit::Imports
+        } else {
+            Audit::Ordinary
+        };
+        payload["checkImports"] = json!(audit != Audit::Ordinary);
+        payload["incremental"] = json!(!certify && target.is_some());
         pieces.push(Value::String(local.clone()));
         payload["pieces"] = Value::Array(pieces);
         Ok(Self {
             pins,
             payload,
             local,
-            name,
+            subject,
+            audit,
         })
+    }
+
+    // The worker reports evidence. Classify it once against the submitted
+    // subject. Conflicting evidence means the verifier itself failed.
+    fn verdict(&self, result: &Value) -> Result<Verdict> {
+        let errors = result["errors"].as_array().context("Missing Lean errors")?;
+        let gaps = result["gaps"].as_array().context("Missing Lean gaps")?;
+        let statement = matches!(self.subject, Subject::Statement);
+        let complete = errors.is_empty() && gaps.is_empty();
+        ensure!(
+            result["kernelReplay"].as_bool() == Some(complete),
+            "Inconsistent Lean kernel replay"
+        );
+        if !complete {
+            return Ok(if statement || !errors.is_empty() {
+                Verdict::Repair
+            } else {
+                Verdict::Open
+            });
+        }
+        if self.audit != Audit::Ordinary {
+            let evidence = &result["importCheck"];
+            ensure!(
+                evidence["scope"] == "compiledImports"
+                    && evidence["rebuiltFromSource"] == false
+                    && evidence["projectModules"].is_u64()
+                    && evidence["sourceTimesChecked"].is_u64()
+                    && evidence["sourceHashesChecked"].is_u64(),
+                "Missing Lean import audit"
+            );
+        }
+        Ok(if statement {
+            Verdict::Valid
+        } else {
+            Verdict::Checked
+        })
+    }
+
+    // An optional diagram must never change the proof verdict. Discard the
+    // whole trace if any edge cannot be tied to this theorem's assembly.
+    fn proof_trace(&self, raw: Value) -> Option<Value> {
+        #[derive(serde::Deserialize)]
+        struct Trace {
+            edges: Vec<[usize; 2]>,
+            complete: bool,
+        }
+        let mut trace: Trace = serde_json::from_value(raw).ok()?;
+        // Lean can only use earlier pieces. Walk backwards from the final
+        // piece so disconnected declarations cannot enter the proof map.
+        trace
+            .edges
+            .sort_unstable_by_key(|&[from, to]| (std::cmp::Reverse(from), to));
+        trace.edges.dedup();
+        let theorem = self.pins.len();
+        let mut reached = vec![false; theorem + 1];
+        reached[theorem] = true;
+        let mut edges = Vec::with_capacity(trace.edges.len());
+        for [from, to] in trace.edges {
+            if !*reached.get(from)? || to >= from {
+                return None;
+            }
+            reached[to] = true;
+            // The enclosing job owns the theorem ID. An empty ID cannot
+            // collide with a helper because Plan::new rejects empty pins.
+            let consumer = if from == theorem {
+                ""
+            } else {
+                self.pins[from]["id"].as_str()?
+            };
+            edges.push(json!([consumer, self.pins[to]["id"]]));
+        }
+        let inputs: Vec<_> = self
+            .pins
+            .iter()
+            .zip(reached)
+            .filter_map(|(pin, used)| used.then_some(pin))
+            .collect();
+        Some(json!({"inputs":inputs,"edges":edges,"complete":trace.complete}))
     }
 
     fn annotate(&self, result: &mut Value) -> Result<Value> {
@@ -203,6 +352,23 @@ impl Plan {
                 .context("Missing Lean source map")?,
         )
         .context("Invalid Lean source map")?;
+        // Assembly emits disjoint ranges in source order. Validate once,
+        // then locate diagnostics and exports without scanning every helper.
+        let mut end = 1;
+        for &[first, idx, _, count] in &origins {
+            ensure!(idx <= self.pins.len() as u64, "Unknown Lean source");
+            ensure!(first >= end, "Out-of-order Lean source map");
+            end = first
+                .checked_add(count)
+                .context("Invalid Lean source range")?;
+        }
+        if let Some(raw) = fields.remove("proofTrace")
+            && matches!(self.subject, Subject::Proof(_))
+            && fields.get("kernelReplay") == Some(&Value::Bool(true))
+            && let Some(trace) = self.proof_trace(raw)
+        {
+            fields.insert("proofTrace".into(), trace);
+        }
         for key in ["errors", "warnings", "gaps", "info", "exports"] {
             let Some(rows) = result[key].as_array_mut() else {
                 continue;
@@ -211,9 +377,8 @@ impl Plan {
                 let Some(line) = row["line"].as_u64() else {
                     continue;
                 };
-                let Some(&[first, idx, base, _]) = origins
-                    .iter()
-                    .find(|&&[start, _, _, len]| line >= start && line - start < len)
+                let i = origins.partition_point(|&[first, _, _, count]| first + count <= line);
+                let Some(&[first, idx, base, _]) = origins.get(i).filter(|row| row[0] <= line)
                 else {
                     continue;
                 };
@@ -242,6 +407,50 @@ pub(crate) fn local_source(request: &Value) -> Result<String> {
     Ok(Plan::new(request, false)?.local)
 }
 
+/// Compare displayed diagnostics only. A goal disappearing from the output
+/// (e.g. after a syntax error) is never evidence that it has been proved.
+pub(crate) fn diagnostic_delta(job: &str, previous: &Value, current: &Value) -> Value {
+    fn messages(rows: &Value) -> impl Iterator<Item = &str> {
+        rows.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str().or_else(|| d["text"].as_str()))
+    }
+    // Distinct obligations can render identically. Match each at most once.
+    let mut unmatched = HashMap::new();
+    for goal in messages(&previous["goals"]) {
+        *unmatched.entry(goal).or_insert(0usize) += 1;
+    }
+    let before = unmatched.values().sum::<usize>();
+    let mut added = 0;
+    for goal in messages(&current["goals"]) {
+        if let Some(n) = unmatched.get_mut(goal).filter(|n| **n > 0) {
+            *n -= 1;
+        } else {
+            added += 1;
+        }
+    }
+    let removed = unmatched.values().sum::<usize>();
+    let known: HashSet<_> = messages(&previous["errors"]).collect();
+    let errors = messages(&current["errors"]);
+    let mut delta = json!({
+        "previousJob": job,
+        "previousGoals": before,
+        "remainingGoals": before - removed + added,
+        "addedGoals": added,
+        "removedGoals": removed,
+        "repeatedErrors": errors.filter(|e| known.contains(e)).count()
+    });
+    if let Some(error) = messages(&current["errors"]).find(|e| !known.contains(e)) {
+        let excerpt: String = error.chars().take(256).collect();
+        if excerpt.len() < error.len() {
+            delta["truncated"] = json!(true);
+        }
+        delta["firstNewError"] = json!(excerpt);
+    }
+    delta
+}
+
 /// The runtime serializes checks per worker. Failed, cancelled and superseded
 /// jobs drop their compiler before another request can reuse that process.
 #[derive(Default)]
@@ -257,7 +466,7 @@ impl Lean {
     /// Invalid requests, cancellation, timeouts and worker failures return
     /// errors. Lean diagnostics and outstanding goals are part of the result.
     pub fn check(&mut self, project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value> {
-        self.check_with_ready(project, request, cancel, || Ok(()))
+        self.check_with_ready(project, request, cancel, None, || Ok(()))
     }
 
     pub(crate) fn check_with_ready(
@@ -265,6 +474,7 @@ impl Lean {
         project: &Path,
         request: &Value,
         cancel: &AtomicBool,
+        queued_environment: Option<&str>,
         ready: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         let started = Instant::now();
@@ -281,15 +491,20 @@ impl Lean {
             end: started + Duration::from_millis(timeout),
         };
         deadline.check()?;
-        let mode = text_field(request, "mode")?.unwrap_or("development");
-        ensure!(
-            matches!(mode, "interactive" | "development" | "certify"),
-            "Unknown Lean mode"
-        );
-        let certify = mode == "certify";
+        let mode = match text_field(request, "mode")? {
+            None | Some("check" | "interactive" | "development") => Mode::Check,
+            Some("certify") => Mode::Certify,
+            Some(_) => anyhow::bail!("Unknown Lean mode"),
+        };
+        let certify = mode == Mode::Certify;
         let mut plan = Plan::new(request, certify)?;
         let identify = || project::fingerprint_with(project, || deadline.check());
         let key = identify()?;
+        // This scan guards both the queued inputs and reuse of a warm process.
+        ensure!(
+            queued_environment.is_none_or(|expected| expected == key),
+            "Lean project changed while queued"
+        );
         let mut worker = match self
             .warm
             .take()
@@ -309,11 +524,20 @@ impl Lean {
                 .as_str()
                 .context("Missing Lean version")?,
         )?;
-        if request["statementOnly"] == true {
+        if matches!(plan.subject, Subject::Statement) {
             result["statementOnly"] = json!(true);
         }
-        if result["status"] == "checked" || result["status"] == "valid" {
-            ensure!(result["kernelReplay"] == true, "Missing kernel replay");
+        let verdict = plan.verdict(&result)?;
+        result["status"] = json!(verdict);
+        if matches!(verdict, Verdict::Checked | Verdict::Valid) {
+            if plan.audit == Audit::Objective {
+                let identity = result
+                    .as_object_mut()
+                    .and_then(|row| row.remove("objective"))
+                    .filter(|identity| identity.as_array().is_some_and(|rows| !rows.is_empty()))
+                    .context("Missing elaborated Lean objective")?;
+                result["objectiveHash"] = json!(digest(serde_json::to_vec(&identity)?));
+            }
             let source = result["source"]
                 .as_str()
                 .context("Missing checked source")?;
@@ -325,14 +549,10 @@ impl Lean {
                 )),
                 "Unapproved axiom in Lean input"
             );
-            ensure!(
-                result["errors"] == json!([]) && result["gaps"] == json!([]),
-                "Incomplete Lean input"
-            );
             if certify {
                 worker.replay(source, &deadline)?;
             }
-            if let Some(name) = plan.name {
+            if let Subject::Proof(name) = plan.subject {
                 let expected = expected
                     .as_str()
                     .filter(|e| !e.is_empty())
@@ -349,6 +569,13 @@ impl Lean {
                     "leanVersion":result["leanVersion"],"toolchain":worker.compiler.toolchain,
                     "kernelReplay":true,"freshReplay":certify
                 });
+                if plan.audit == Audit::Objective {
+                    result["verification"]["objectiveHash"] = result["objectiveHash"].clone();
+                }
+                if let Some(evidence) = result.as_object_mut().and_then(|r| r.remove("importCheck"))
+                {
+                    result["verification"]["importCheck"] = evidence;
+                }
             }
         }
         deadline.check()?;

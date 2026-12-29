@@ -1,3 +1,25 @@
+// Mount only the branches being opened and let the existing grid transition
+// finish before retiring a branch. Reversing a click reuses its live rows.
+export async function transitionFolders(root,ids,open,content){
+  const branches=[];
+  for(const button of root.querySelectorAll('.folder')){
+    if(!ids.has(button.dataset.id)||button.getAttribute('aria-expanded')===String(open))continue;
+    const group=button.parentElement;
+    if(open&&!button.nextElementSibling)group.insertAdjacentHTML('beforeend',content(button.dataset.id));
+    branches.push(button.nextElementSibling);
+  }
+  // Establish the starting track size once for every newly inserted branch.
+  if(open&&branches.length)root.getBoundingClientRect();
+  for(const branch of branches){
+    branch.inert=!open;
+    branch.parentElement.classList.toggle('collapsed',!open);
+  }
+  if(open)return;
+  const animations=branches.flatMap(branch=>branch.getAnimations());
+  await Promise.allSettled(animations.map(a=>a.finished));
+  for(const branch of branches)if(branch.inert)branch.remove();
+}
+
 // Preferred widths survive smaller windows. Only an explicit resize updates them.
 const sides=['left','right'];
 const minimum={left:190,right:246};

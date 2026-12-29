@@ -32,9 +32,21 @@ fn limit(request: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
         .with_context(|| format!("{key} must be an integer between 1 and {max}"))
 }
 
+/// Available program formats. Runtime tools are optional and discovered locally.
+pub const LANGUAGES: &[&str] = &[
+    "python",
+    "javascript",
+    "shell",
+    "rust",
+    "sympy",
+    "sage",
+    "gp",
+    "z3",
+];
+
 fn executable(language: &str) -> Result<(PathBuf, &'static str)> {
     let (name, suffix) = match language {
-        "python" => {
+        "python" | "sympy" => {
             if let Some(path) = env::var_os("PROPOLIS_PYTHON") {
                 return Ok((path.into(), ".py"));
             }
@@ -44,7 +56,10 @@ fn executable(language: &str) -> Result<(PathBuf, &'static str)> {
         "shell" if cfg!(windows) => ("powershell", ".ps1"),
         "shell" => return Ok(("/bin/sh".into(), ".sh")),
         "rust" => ("rustc", ".rs"),
-        _ => bail!("Expected python, javascript, shell or rust"),
+        "sage" => ("sage", ".py"),
+        "gp" => ("gp", ".gp"),
+        "z3" => ("z3", ".smt2"),
+        _ => bail!("Unsupported language {language}"),
     };
     let file = format!("{name}{}", env::consts::EXE_SUFFIX);
     for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
@@ -188,6 +203,77 @@ fn text(bytes: &[u8]) -> String {
     s[..s.floor_char_boundary(bytes.len().min(s.len()))].to_owned()
 }
 
+// Keep discovery and execution on exactly the same interpreter and flags.
+// SymPy is a package, so probe its version in the selected Python environment.
+fn version_args(language: &str) -> &'static [&'static str] {
+    match language {
+        "sympy" => &[
+            "-c",
+            "import sys, sympy; print('Python', sys.version.split()[0], 'SymPy', sympy.__version__)",
+        ],
+        "rust" => &["-Vv"],
+        "z3" => &["-version"],
+        "gp" => &["--version-short"],
+        _ => &["--version"],
+    }
+}
+
+fn version(
+    language: &str,
+    tool: &Path,
+    project: Option<&Path>,
+    out: &mut Output,
+    budget: &Budget,
+) -> Result<String> {
+    let mut probe = Command::new(tool);
+    probe.stdin(Stdio::null()).args(version_args(language));
+    // Do not import a project's local sympy.py during runtime discovery.
+    let isolated;
+    if language == "sympy" {
+        isolated = tempfile::tempdir()?;
+        probe.current_dir(isolated.path());
+    } else if let Some(dir) = project {
+        probe.current_dir(dir);
+    }
+    out.execute(&mut probe, budget, 4096)
+        .with_context(|| format!("Cannot probe {language}"))?;
+    let banner = if out.stdout.is_empty() {
+        &out.stderr
+    } else {
+        &out.stdout
+    };
+    Ok(text(banner).trim().to_owned())
+}
+
+/// Report locally available experiment tools without installing or running a project.
+pub fn runtimes() -> Value {
+    let mut report = json!({});
+    for &language in LANGUAGES {
+        let mut info = json!({});
+        let result = executable(language).and_then(|(tool, _)| {
+            info["executable"] = json!(tool.to_string_lossy());
+            if language != "shell" {
+                let budget = Budget {
+                    cancel: &AtomicBool::new(false),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    timeout_ms: 5_000,
+                };
+                let banner = version(language, &tool, None, &mut Output::default(), &budget)?;
+                info["version"] = json!(banner);
+            } else {
+                ensure!(tool.is_file(), "Cannot find system shell");
+            }
+            Ok(())
+        });
+        info["available"] = json!(result.is_ok());
+        if let Err(error) = result {
+            info["error"] = json!(format!("{error:#}"));
+        }
+        report[language] = info;
+    }
+    report
+}
+
 /// Run trusted source with pinned JSON inputs and bounded output.
 ///
 /// # Errors
@@ -209,6 +295,11 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
     let no_inputs = json!([]);
     let inputs = request.get("inputs").unwrap_or(&no_inputs);
     ensure!(inputs.is_array(), "Expected pinned inputs as an array");
+    let batch = matches!(language, "gp" | "z3");
+    ensure!(
+        !batch || inputs.as_array().is_some_and(Vec::is_empty),
+        "{language} accepts self-contained source only. Use Python for JSON inputs."
+    );
     let bytes = serde_json::to_vec(inputs)?;
     let mut meta = json!({
         "language":language, "timeoutMs":timeout_ms, "outputLimit":output_limit,
@@ -225,39 +316,31 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
         // Record a version without exposing the ambient environment, which
         // may contain credentials. This probe shares the overall deadline.
         if language != "shell" {
-            let mut version = Output::default();
-            let mut probe = Command::new(&tool);
-            probe
-                .current_dir(&project)
-                .stdin(Stdio::null())
-                .arg(if language == "rust" {
-                    "-Vv"
-                } else {
-                    "--version"
-                });
-            if let Err(error) = version.execute(&mut probe, &budget, 4096) {
-                // A failed probe should leave the tool's actual diagnostic.
-                version.stdout.truncate(output_limit);
-                version.stderr.truncate(output_limit - version.stdout.len());
-                out = version;
-                return Err(error);
+            let mut probe = Output::default();
+            match version(language, &tool, Some(&project), &mut probe, &budget) {
+                Ok(banner) => meta["version"] = json!(banner),
+                Err(error) => {
+                    probe.stdout.truncate(output_limit);
+                    probe.stderr.truncate(output_limit - probe.stdout.len());
+                    out = probe;
+                    return Err(error);
+                }
             }
-            // Some Python distributions write --version on stderr.
-            let banner = if version.stdout.is_empty() {
-                &version.stderr
-            } else {
-                &version.stdout
-            };
-            meta["version"] = json!(text(banner).trim());
         } else if let Ok(file) = std::fs::File::open(&tool) {
             meta["binaryHash"] = json!(executable_hash(file, &budget)?);
         }
         // A seekable stdin avoids blocked writer threads when a program
         // ignores a large pinned input. No input or code in the command line.
         budget.check()?;
-        let mut stdin = tempfile::tempfile()?;
-        stdin.write_all(&bytes)?;
-        stdin.rewind()?;
+        let stdin = if batch {
+            // GP continues reading commands after a script. Never parse pins as GP source.
+            Stdio::null()
+        } else {
+            let mut data = tempfile::tempfile()?;
+            data.write_all(&bytes)?;
+            data.rewind()?;
+            Stdio::from(data)
+        };
         // Putting scripts in the project supports relative Python/ES imports.
         let mut script = tempfile::Builder::new()
             .prefix(".propolis-")
@@ -301,8 +384,17 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
                         .context("Missing experiment script name")?,
                 );
             }
-            "python" => {
+            "sage" | "sympy" | "python" => {
+                if language == "sage" {
+                    command.arg("-python");
+                }
                 command.args(["-X", "utf8", "-u"]).arg(&script);
+            }
+            "gp" => {
+                command.args(["-f", "-q", "-D", "recover=0"]).arg(&script);
+            }
+            "z3" => {
+                command.arg("-smt2").arg(&script);
             }
             "shell" if cfg!(windows) => {
                 // Parse separately so using/param can appear first and
@@ -324,7 +416,7 @@ if (-not $?) { exit 1 }",
             _ => bail!("Unsupported experiment language {language}"),
         }
         phase = "execute";
-        command.current_dir(&project).stdin(Stdio::from(stdin));
+        command.current_dir(&project).stdin(stdin);
         out.execute(&mut command, &budget, output_limit)
     })();
     let mut result = json!({

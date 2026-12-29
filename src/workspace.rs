@@ -1,11 +1,10 @@
 //! Resolve the request at the service boundary. No transport-specific state
 //! participates in selecting an investigation or committing a change.
 use crate::{
-    guide,
-    protocol::{self, Op},
+    protocol::{self, Command, Op},
     store::Store,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -18,6 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod finalize;
 mod jobs;
 mod query;
 mod write;
@@ -63,15 +63,8 @@ impl Drop for Workspace {
     }
 }
 
-fn required<'a>(q: &'a Value, key: &str) -> Result<&'a str> {
-    q[key]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .with_context(|| format!("Provide {key}"))
-}
-
-fn select_root(roots: &[String], q: &Value) -> Result<String> {
-    if let Some(id) = q["root"].as_str() {
+fn select_root(roots: &[String], root: Option<&str>) -> Result<String> {
+    if let Some(id) = root {
         ensure!(
             roots.iter().any(|r| r == id),
             "Unknown investigation. Use list."
@@ -125,7 +118,7 @@ impl Workspace {
     }
     /// Returns true while work is queued or running, or the queue cannot be inspected.
     pub fn busy(&self) -> bool {
-        self.shared.lock().db.busy().unwrap_or(true)
+        self.shared.lock().busy().unwrap_or(true)
     }
     /// Stop accepting work, cancel pending jobs and join the workers.
     pub fn shutdown(&self) {
@@ -150,46 +143,34 @@ impl Workspace {
     ///
     /// Returns an error for malformed requests, ambiguous investigations,
     /// stale revisions, unavailable dependencies or storage failures.
-    pub fn handle(&self, mut q: Value) -> Result<Value> {
-        let op = protocol::normalize(&mut q)?;
-        match op {
-            Op::Guide => Ok(guide()),
-            Op::Schema => protocol::describe(&q),
-            Op::Open => {
-                if q.get("objective").is_some() {
-                    q["root"] = self.open_objective(&q)?.into();
+    pub fn handle(&self, request: Value) -> Result<Value> {
+        self.handle_observed(request, || false)
+    }
+
+    // Disconnecting abandons a wait. Only an explicit cancellation can stop a durable job.
+    pub(crate) fn handle_observed(
+        &self,
+        request: Value,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value> {
+        match protocol::decode(request)? {
+            Command::Answer(value) => Ok(value),
+            Command::Query(query) => self.query(query, &cancelled),
+            Command::Open {
+                agent,
+                seed,
+                mut resume,
+            } => {
+                let root = self.open_objective(&agent, &seed)?;
+                if resume.op == Op::Read {
+                    resume.id = Some(root.clone());
                 }
-                q["op"] = "context".into();
-                self.query(Op::Context, q)
+                resume.root = Some(root);
+                self.query(resume, &cancelled)
             }
-            Op::Job => {
-                let timeout = if q["wait"] == true {
-                    q["waitMs"].as_u64()
-                } else {
-                    Some(0)
-                };
-                self.wait(required(&q, "job")?, timeout, q["detail"] == true)
-            }
-            Op::Cancel => self.cancel(required(&q, "job")?),
-            Op::Start
-            | Op::Create
-            | Op::Write
-            | Op::Edit
-            | Op::Restore
-            | Op::Discharge
-            | Op::Run
-            | Op::Check => self.mutate(op, &q),
-            Op::Read
-            | Op::Export
-            | Op::History
-            | Op::Jobs
-            | Op::Events
-            | Op::Context
-            | Op::Snapshot
-            | Op::Graph
-            | Op::Search
-            | Op::List
-            | Op::Library => self.query(op, q),
+            Command::Change(change) => self.mutate(*change, &cancelled),
+            Command::Wait { query, timeout } => self.job_reply(&query, timeout, &cancelled),
+            Command::Cancel { root, job } => self.cancel(root.as_deref(), &job),
         }
     }
 }

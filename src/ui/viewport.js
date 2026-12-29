@@ -1,20 +1,25 @@
-import {drawMap,focusMap,workspaceMap} from './map.js';
+import {drawMap,focusMap,mapWindow,proofMap,workspaceMap} from './map.js';
 
 // World coordinates are in CSS pixels. Retain the camera across live updates
 // and sidebar resizes, including the user's position in a long investigation.
 export function mapViewport(onZoom){
   let plane,model,scene,w,h,zoom=1,x=0,y=0,drag,reset=true;
-  let frame,percent;
+  let frame,percent,coverage,restoring=false;
   const observer=new ResizeObserver(()=>layout());
   const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
   const fitScale=()=>Math.min(1,(w-44)/scene.width,(h-48)/scene.height);
-  function position(smooth=false){
+  function position(smooth=false,force=false){
     if(!scene||!plane)return;
     x=clamp(x,Math.min(26,w/2-scene.width*zoom),Math.max(w/2,w-26-scene.width*zoom));
     y=clamp(y,Math.min(24,h/2-scene.height*zoom),Math.max(h/2,h-24-scene.height*zoom));
     const layer=plane.querySelector('#layer');
     layer.classList.toggle('glide',smooth);
     layer.style.transform='translate('+x+'px,'+y+'px) scale('+zoom+')';
+    const next=mapWindow(scene,x,y,w,h,zoom,coverage);
+    if(force||coverage!==next){
+      coverage=next;
+      paint(layer);
+    }
     if(percent!==Math.round(zoom*100)&&!frame)frame=requestAnimationFrame(()=>{
       frame=null;
       if(!plane)return;
@@ -45,29 +50,36 @@ export function mapViewport(onZoom){
     x+=Math.max(0,18-left)-Math.max(0,right+18-w);
     y+=Math.max(0,18-top)-Math.max(0,bottom+18-h);
   }
-  function layout(force=false){
-    if(!plane||!plane.clientWidth||!plane.clientHeight)return;
-    const width=Math.max(120,plane.clientWidth),height=Math.max(120,plane.clientHeight);
-    if(!force&&w===width&&h===height)return;
-    const {id,items,by,root,links,focus,card}=model;
-    const old=scene?.cards.get(id);
-    scene=focus?focusMap(id,links,width):workspaceMap(items,root,by,links,width);
-    const layer=plane.querySelector('#layer');
-    const html=drawMap(scene,id,card);
+  function paint(layer){
+    const focused=layer.contains(document.activeElement)?document.activeElement.dataset.id:null;
+    const html=drawMap(scene,model.id,model.card,coverage,focused);
     if(layer._last!==html){
-      const focused=layer.contains(document.activeElement)?document.activeElement.dataset.id:null;
       // Keep the mounted glass surface when a resize reflows the cards
       // without a React render or a zoom change.
       const lens=layer.querySelector('[data-slot=selection]');
       layer.innerHTML=html;
       if(lens)layer.querySelector('[data-slot=selection]')?.replaceWith(lens);
       layer._last=html;
-      if(focused)layer.querySelector('[data-id="'+CSS.escape(focused)+'"]')?.focus({preventScroll:true});
+      if(focused){
+        restoring=true;
+        layer.querySelector('[data-id="'+CSS.escape(focused)+'"]')?.focus({preventScroll:true});
+        restoring=false;
+      }
+      highlight(layer.querySelector('.node:focus-visible,.node:hover')?.dataset.id);
     }
+  }
+  function layout(force=false){
+    if(!plane||!plane.clientWidth||!plane.clientHeight)return;
+    const width=Math.max(120,plane.clientWidth),height=Math.max(120,plane.clientHeight);
+    if(!force&&w===width&&h===height)return;
+    const {id,items,by,root,links,focus,nodes}=model;
+    const old=scene?.cards.get(id);
+    scene=nodes?proofMap(nodes,links,width):focus?focusMap(id,links,width):workspaceMap(items,root,by,links,width);
     const current=scene.cards.get(id);
     if(reset){
       // Open at readable scale. Fit is an explicit way to see the entire canvas.
-      zoom=Math.min(1,Math.max(.78,(width-48)/scene.width));
+      zoom=nodes?Math.max(.72,Math.min(1,(width-44)/scene.width,(height-48)/scene.height)):
+        Math.min(1,Math.max(.78,(width-48)/scene.width));
       x=(width-scene.width*zoom)/2;
       y=Math.max(22,(height-scene.height*zoom)/2);
       if(focus&&current&&!current.objective)y=height/2-(current.y+current.height/2)*zoom;
@@ -85,16 +97,21 @@ export function mapViewport(onZoom){
       reveal(id);
       model.reveal=false;
     }
-    position();
+    position(false,true);
   }
   function highlight(id){
-    const neighbors=model.near.get(id);
-    plane.classList.toggle('tracing',!!neighbors?.size);
-    for(const path of plane.querySelectorAll('.wire')){
-      path.classList.toggle('traced',path.dataset.from===id||path.dataset.to===id);
+    // Trace only visible edges. A filtered-out neighbor cannot be highlighted.
+    const neighbors=new Set();
+    for(const edge of plane.querySelectorAll('.wire')){
+      const {from,to}=edge.dataset;
+      const linked=from===id||to===id;
+      edge.classList.toggle('traced',linked);
+      edge.classList.toggle('outgoing',from===id);
+      if(linked)neighbors.add(from===id?to:from);
     }
+    plane.classList.toggle('tracing',neighbors.size>0);
     for(const node of plane.querySelectorAll('.node')){
-      node.classList.toggle('traced',id===node.dataset.id||!!neighbors?.has(node.dataset.id));
+      node.classList.toggle('traced',id===node.dataset.id||neighbors.has(node.dataset.id));
     }
   }
   function bind(){
@@ -123,7 +140,16 @@ export function mapViewport(onZoom){
     },{passive:false});
     plane.onkeydown=e=>{
       if(e.ctrlKey||e.metaKey||e.altKey)return;
-      if(e.key==='+'||e.key==='=')scale(1.2);
+      if(e.key==='Tab'&&coverage&&e.target.dataset.id){
+        const ids=[...scene.cards.keys()];
+        const id=ids[ids.indexOf(e.target.dataset.id)+(e.shiftKey?-1:1)];
+        if(!id)return;
+        const selector='[data-id="'+CSS.escape(id)+'"]';
+        if(plane.querySelector(selector))return;
+        reveal(id);
+        position();
+        plane.querySelector(selector)?.focus({preventScroll:true});
+      }else if(e.key==='+'||e.key==='=')scale(1.2);
       else if(e.key==='-')scale(1/1.2);
       else if(e.key==='0')fit();
       else if(e.key.startsWith('Arrow')){
@@ -138,17 +164,20 @@ export function mapViewport(onZoom){
       plane.addEventListener(type,e=>{
         const node=e.target.closest('.node');
         if(!node||node.contains(e.relatedTarget))return;
-        if(type==='focusin'&&node.matches(':focus-visible')){
+        if(type==='focusin'&&!restoring&&node.matches(':focus-visible')){
           reveal(node.dataset.id);
           position();
         }
-        highlight(type==='focusin'||type==='pointerover'?node.dataset.id:null);
+        const next=type==='focusin'||type==='pointerover'?node:
+          plane.querySelector(type==='pointerout'?'.node:focus-visible':'.node:hover');
+        highlight(next?.dataset.id);
       });
     }
   }
   function disconnect(){
     observer.disconnect();
     plane=model=scene=drag=null;
+    coverage=undefined;
     reset=true;
     zoom=1;
   }
@@ -166,7 +195,6 @@ export function mapViewport(onZoom){
         model.filter!==next.filter||next.focus&&model.id!==next.id)reset=true;
       next.reveal=reset||next.id!==model?.id;
       model=next;
-      plane.classList.remove('tracing');
       layout(true);
     }
   };

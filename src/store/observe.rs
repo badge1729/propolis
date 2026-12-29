@@ -1,7 +1,10 @@
-//! Desktop fallback for projects without a reachable service. Open SQLite as
-//! an ordinary WAL reader so committed frames are visible between polls.
+//! WAL snapshots for service queries and the read-only desktop fallback.
 use super::{Store, schema::SCHEMA_VERSION};
-use crate::{model::Graph, views};
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+use crate::{
+    protocol::{MAX_SEARCH_HITS, Op, Query},
+    views,
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -10,7 +13,7 @@ use std::{path::Path, time::Duration};
 impl Store {
     // Deliberately skip initialize(), writer.lock, recovery and worker startup.
     // A fresh connection also releases the WAL read mark after every poll.
-    fn observer(project: &Path) -> Result<Self> {
+    pub(crate) fn observer(project: &Path) -> Result<Self> {
         let home = project.join(".propolis");
         let db = Connection::open_with_flags(
             home.join("workspace.sqlite3"),
@@ -20,16 +23,18 @@ impl Store {
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            version == SCHEMA_VERSION,
+            (2..=SCHEMA_VERSION).contains(&version),
             "Use the project service to open schema version {version}"
         );
         Ok(Self {
             db,
-            blobs: Some(home.join("objects")),
+            legacy_objects: Some(home.join("objects")),
             _lock: None,
         })
     }
+}
 
+impl Store {
     pub(crate) fn observed_roots(project: &Path) -> Result<Vec<Value>> {
         let reader = Self::observer(project)?;
         let _tx = reader.transaction()?;
@@ -46,7 +51,10 @@ impl Store {
         }
         Ok(roots)
     }
+}
 
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+impl Store {
     pub(crate) fn observed_snapshot(
         project: &Path,
         root: &str,
@@ -65,13 +73,53 @@ impl Store {
             }
         }
         let events = reader.events(root, None, 40)?;
-        let graph = Graph::new(reader.heads(root)?);
         // Only the running verifier knows its epoch and Lean environment.
-        // Use an independent epoch so old checks remain historical.
-        let rows = graph.enrich(&reader, &uuid::Uuid::new_v4().to_string(), "")?;
+        let request = Query {
+            op: Op::Snapshot,
+            root: Some(root.into()),
+            ..Default::default()
+        };
+        let rows = reader.view_rows(root, &request, None)?;
         tx.commit()?;
-        let request = json!({"op":"snapshot","root":root});
-        Ok(Some(views::query(project, &request, &rows, &events)?))
+        Ok(Some(views::query(&request, &rows, &events)?))
+    }
+
+    pub(crate) fn observed_read(
+        project: &Path,
+        root: &str,
+        id: &str,
+        revision: i64,
+        job: Option<&str>,
+    ) -> Result<Value> {
+        let reader = Self::observer(project)?;
+        let tx = reader.transaction()?;
+        let q = Query {
+            op: Op::Read,
+            detail: true,
+            revision: Some(revision),
+            job: job.map(str::to_owned),
+            ..Default::default()
+        };
+        let row = reader.read_selected(root, id, &q, None)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub(crate) fn observed_search(project: &Path, root: &str, term: &str) -> Result<Value> {
+        let reader = Self::observer(project)?;
+        let tx = reader.transaction()?;
+        let q = Query {
+            op: Op::Search,
+            root: Some(root.into()),
+            query: Some(term.into()),
+            project_files: Some(false),
+            limit: Some(MAX_SEARCH_HITS),
+            ..Default::default()
+        };
+        let mut search = views::Search::new(&q)?;
+        reader.search(root, &mut search, None)?;
+        tx.commit()?;
+        Ok(search.finish(project))
     }
 }
 
@@ -114,7 +162,7 @@ mod tests {
             id: "@1".into(),
             kind: "note".into(),
             title: "Note".into(),
-            content: "α".repeat(9000),
+            content: format!("{}needle", "α".repeat(9000)),
             updated: "2026-01-03".into(),
             ..root()
         };
@@ -123,7 +171,12 @@ mod tests {
         assert_eq!(Store::observed_roots(project)?[0]["updated"], "2026-01-02");
         tx.commit()?;
         let frame = Store::observed_snapshot(project, "r", Some(cursor))?.unwrap();
-        assert_eq!(frame["items"][0]["content"], note.content);
+        assert_eq!(frame["records"][1]["id"], note.id);
+        assert!(frame["records"][1].get("content").is_none());
+        let detail = Store::observed_read(project, "r", "@1", 1, None)?;
+        assert_eq!(detail["content"], note.content);
+        let search = Store::observed_search(project, "r", "needle")?;
+        assert_eq!(search["hits"][0]["id"], note.id);
         assert_eq!(Store::observed_roots(project)?[0]["updated"], note.updated);
         assert_eq!(writer.job("wait", false)?["status"], "queued");
         Ok(())
@@ -140,12 +193,59 @@ mod tests {
             "status":"queued", "lane":"lean", "epoch":"old", "environment":"old"
         });
         writer.submit(&mut job, &json!({}))?;
+        writer.claim_for_test(&mut job)?;
         writer.finish_job(&mut job, &json!({"status":"checked"}))?;
         let frame = Store::observed_snapshot(project, "r", None)?.unwrap();
-        let goal = &frame["notebooks"][0];
+        let goal = &frame["records"][0];
         assert_eq!(goal["previouslyChecked"], true);
         assert_eq!(goal["status"], "open");
         assert!(goal.get("check").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn schema_two_is_readable_before_writer_upgrades_and_indexes_its_heads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path();
+        let writer = Store::open(project, false)?;
+        let mut goal = root();
+        goal.formal = "True".into();
+        writer.append(&goal, "start")?;
+        let proof = Record {
+            id: "@1".into(),
+            kind: "proof".into(),
+            content: "x".repeat(9000),
+            links: vec![crate::Link {
+                id: "r".into(),
+                rel: "proves".into(),
+                version: 1,
+                revision: 1,
+            }],
+            ..root()
+        };
+        writer.append(&proof, "write")?;
+        writer.db.execute_batch(
+            "DROP INDEX heads_by_area; DROP INDEX lean_runs;
+             ALTER TABLE heads DROP COLUMN area; ALTER TABLE heads DROP COLUMN preview;
+             ALTER TABLE sealed DROP COLUMN objective_hash;
+             PRAGMA user_version=2;",
+        )?;
+        let old = Store::observed_snapshot(project, "r", None)?.unwrap();
+        let detail = Store::observed_read(project, "r", "@1", 1, None)?;
+        assert_eq!(detail["proposition"], "True");
+        assert_eq!(detail["content"], proof.content);
+        assert!(writer.db.prepare("SELECT preview FROM heads").is_err());
+        drop(writer);
+        let writer = Store::open(project, false)?;
+        assert_eq!(writer.record("r", "@1", 1)?.content, proof.content);
+        let q = Query {
+            op: Op::Snapshot,
+            ..Default::default()
+        };
+        let rows = writer.view_rows("r", &q, None)?;
+        assert_eq!(rows[1]["preview"], true);
+        let new = Store::observed_snapshot(project, "r", None)?.unwrap();
+        assert_eq!(old["records"][1]["id"], new["records"][1]["id"]);
         Ok(())
     }
 

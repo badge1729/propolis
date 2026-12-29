@@ -75,11 +75,8 @@ fn versioned_links_and_research_cycles_survive_recovery() -> Result<()> {
     assert_eq!(restored["content"], "def x := 3");
     assert_eq!(restored["revision"], 4);
     assert_eq!(w.handle(json!({"op":"history","id":"@2"}))?["total"], 4);
-    let object = fs::read_dir(tmp.path().join(".propolis/objects"))?
-        .next()
-        .unwrap()?
-        .path();
-    fs::write(object, b"invalid")?;
+    rusqlite::Connection::open(tmp.path().join(".propolis/workspace.sqlite3"))?
+        .execute("UPDATE attachments SET bytes=?1", [b"invalid".as_slice()])?;
     // An unrelated corrupt blob cannot prevent reading this small note.
     assert_eq!(
         w.handle(json!({"op":"read","id":"@1"}))?["content"],
@@ -145,10 +142,49 @@ fn collaboration_conflicts_and_isolation() -> Result<()> {
     );
     assert_eq!(
         w.handle(json!({"op":"snapshot","root":root}))?["format"],
-        "propolis/2"
+        "propolis/4"
     );
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
+}
+
+#[test]
+fn relabelling_a_running_experiment_does_not_rewrite_its_submitter() -> Result<()> {
+    let dir = tempdir()?;
+    let ws = Workspace::open(dir.path(), false)?;
+    ws.handle(json!({"op":"open","objective":"Two contributors"}))?;
+    thread::scope(|threads| -> Result<()> {
+        let submitted = threads.spawn(|| ws.handle(json!({
+            "op":"run","agent":"first","title":"Original","waitMs":30000,"timeoutMs":15000,
+            "python":"from pathlib import Path\nimport time\nwhile not Path('continue').exists(): time.sleep(0.01)\nprint(17)"
+        })));
+        let mut query = json!({"op":"events","since":0,"waitMs":5000});
+        loop {
+            let page = ws.handle(query)?;
+            let events = page["events"].as_array().unwrap();
+            if events.iter().any(|e| e["kind"] == "job") {
+                break;
+            }
+            assert!(!events.is_empty(), "The job was never queued");
+            query = page["nextRequest"].clone();
+        }
+        let edited = ws.handle(json!({"op":"write","agent":"second","id":"@1",
+            "revision":1,"title":"Revised label"}))?;
+        fs::write(dir.path().join("continue"), "")?;
+        let reply = submitted.join().unwrap()?;
+        assert_eq!(reply["status"], "finished", "{reply}");
+        assert_eq!(reply["revision"], 1);
+        assert_eq!(reply["title"], "Original");
+        assert_eq!(reply["agent"], "first");
+        let current = ws.handle(json!({"op":"read","id":"@1"}))?;
+        assert_eq!(current["revision"], 2);
+        assert_eq!(current["title"], edited["title"]);
+        assert_eq!(current["agent"], "second");
+        assert_eq!(current["job"]["id"], reply["job"]["id"]);
+        assert_eq!(current["job"]["revision"], 1);
+        assert_eq!(current["job"]["agent"], "first");
+        Ok(())
+    })
 }
 
 #[test]
@@ -232,13 +268,27 @@ fn changed_inputs_stop_running_and_queued_experiments() -> Result<()> {
 fn live_from_research_to_certification() -> Result<()> {
     let tmp = tempdir()?;
     let w = Workspace::open(tmp.path(), false)?;
+    // A check can outlive the first reply. Follow the job Propolis returned
+    // and verify that the proof we inspect still belongs to that job.
+    let check = |request| -> Result<serde_json::Value> {
+        let reply = w.handle(request)?;
+        let Some(mut next) = reply.get("next").cloned() else {
+            return Ok(reply);
+        };
+        next["waitMs"] = json!(120_000);
+        let job = w.handle(next)?;
+        assert!(job.get("next").is_none(), "Check did not finish: {job}");
+        let proof = w.handle(json!({"op":"read","id":reply["id"]}))?;
+        assert_eq!(proof["job"]["id"], reply["job"]["id"], "{proof}");
+        Ok(proof)
+    };
     let root = w.handle(json!({"op":"start","title":"Identity","formal":"True"}))?["root"].clone();
     w.handle(json!({
         "op":"create", "kind":"experiment", "language":"python", "title":"Experiment",
         "content":"print(1)"
     }))?;
     w.handle(json!({"op":"create","kind":"statement","title":"Lemma","formal":"1 = 1"}))?;
-    let conditional = w.handle(json!({
+    let conditional = check(json!({
         "op":"create", "kind":"proof", "title":"Reduction",
         "links":[{"id":root,"rel":"proves"},{"id":"@2","rel":"requires"}],
         "content":"intro h\ntrivial", "check":true
@@ -246,7 +296,7 @@ fn live_from_research_to_certification() -> Result<()> {
     assert_eq!(conditional["status"], "conditional", "{conditional}");
     assert_eq!(conditional["check"]["verification"]["root"], false);
     assert_eq!(w.handle(json!({"op":"read","id":root}))?["status"], "open");
-    let proof = w.handle(json!({
+    let proof = check(json!({
         "op":"create", "kind":"proof", "title":"Equality", "agent":"helper",
         "name":"Aux.eq",
         "links":[{"id":"@2","rel":"proves"},{"id":"@1","rel":"inspired_by"}],
@@ -256,7 +306,10 @@ fn live_from_research_to_certification() -> Result<()> {
     let renamed_goal =
         w.handle(json!({"op":"edit","id":root,"revision":1,"title":"Identity revisited"}))?;
     assert_eq!(renamed_goal["version"], 1);
-    let result = w.handle(json!({"op":"discharge","id":"@3","revision":1,"with":["@4"]}))?;
+    let result = check(json!({
+        "op":"check","proves":root,"uses":["@3","@4"],
+        "lean":format!("exact {} Aux.eq",conditional["name"].as_str().unwrap())
+    }))?;
     assert_eq!(result["status"], "replayed", "{result}");
     assert!(
         w.handle(json!({"op":"edit","id":root,"revision":2,"formal":"False"}))
@@ -264,7 +317,7 @@ fn live_from_research_to_certification() -> Result<()> {
     );
     let export = json!({"op":"export","id":"@5","revision":1});
     assert!(w.handle(export.clone()).is_err());
-    let checked = w.handle(json!({"op":"certify","id":"@5","revision":1}))?;
+    let checked = check(json!({"op":"certify","id":"@5","revision":1,"wait":false}))?;
     assert_eq!(
         checked["check"]["verification"]["freshReplay"], true,
         "{checked}"
@@ -281,7 +334,7 @@ fn live_from_research_to_certification() -> Result<()> {
     let page = w.handle(json!({"op":"read","id":"@4","field":"source","limit":13}))?;
     assert_eq!(page["pageRequest"]["job"], proof["job"]["id"]);
     let unfinished =
-        w.handle(json!({"op":"edit","id":"@4","revision":2,"content":"sorry","check":true}))?;
+        check(json!({"op":"edit","id":"@4","revision":2,"content":"sorry","check":true}))?;
     assert_ne!(unfinished["status"], "replayed");
     let prior = w.handle(page["pageRequest"].clone())?;
     assert_eq!(prior["status"], "historical");
@@ -291,17 +344,17 @@ fn live_from_research_to_certification() -> Result<()> {
     assert!(old["check"].get("verification").is_none());
     assert!(w.handle(export.clone()).is_err());
     assert_eq!(w.handle(json!({"op":"read","id":"@5"}))?["status"], "stale");
-    let alternative = w.handle(json!({
+    let alternative = check(json!({
         "op":"create", "kind":"proof",
         "links":[{"rel":"proves","id":root}], "content":"trivial", "check":true
     }))?;
     assert_eq!(alternative["status"], "replayed");
-    assert_eq!(
-        w.handle(json!({"op":"read","id":root}))?["proofs"],
-        json!(["@6"])
-    );
+    let goal = w.handle(json!({"op":"read","id":root}))?;
+    assert_eq!(goal["status"], "open");
+    assert!(goal["proofs"].is_null());
+    assert_eq!(w.handle(json!({}))?["finishRequest"]["id"], "@6");
     let claim = w.handle(json!({"op":"create","kind":"statement","formal":"False"}))?;
-    let refutation = w.handle(json!({
+    let refutation = check(json!({
         "op":"create", "kind":"proof",
         "links":[{"id":claim["id"],"rel":"refutes"}], "content":"exact id", "check":true
     }))?;

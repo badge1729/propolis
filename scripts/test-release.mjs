@@ -11,10 +11,13 @@ const temp = mkdtempSync(join(tmpdir(), 'propolis-release-'));
 const exe = join(temp, basename(source));
 const project = join(temp, 'Research project');
 const options = {
-  cwd: temp,
+  // A service may still be exiting when stop returns. Its working
+  // directory must outlive the fixture on Windows.
+  cwd: tmpdir(),
+  windowsHide: true,
   encoding: 'utf8',
   timeout: 60_000,
-  env: { ...process.env, PROPOLIS_WORKSPACE_SESSION_DIR: join(temp, 'registry') },
+  env: { ...process.env, PROPOLIS_NO_UI: '1', PROPOLIS_WORKSPACE_SESSION_DIR: join(temp, 'registry') },
 };
 
 function run(...args) {
@@ -33,18 +36,28 @@ try {
     const { root, agentArgs } = open();
     assert.ok(root, 'Opening a new investigation should return its root');
     const content = 'One of the consecutive factors n and n+1 is even.';
-    const input = JSON.stringify({ op: 'write', area: 'Parity', role: 'handoff', content }) + '\n';
-    const { id } = JSON.parse(execFileSync(exe, [...agentArgs, '--agent', 'planner'], {
+    const input = JSON.stringify({ op: 'write', kind: 'document', area: 'Parity', content }) + '\n';
+    const { id, revision } = JSON.parse(execFileSync(exe, [...agentArgs, '--agent', 'planner'], {
       ...options, input,
     }));
     assert.ok(id);
+    assert.equal(revision, 1);
     run('stop');
 
     const resumed = open();
     assert.equal(resumed.root, root);
-    assert.equal(resumed.areas[0].handoff, id);
-    assert.equal(request({ op: 'read', root, id }).content, content);
-    console.log(version, 'opened a fresh project and resumed its handoff after restart');
+    const review = request({ op: 'context', root, id, review: true });
+    assert.equal(review.review, true);
+    assert.equal(review.focus.content, content);
+    assert.equal(review.focus.agent, undefined);
+    assert.equal(review.focus.status, undefined);
+
+    const next = content + ' Hence n(n+1) is even.';
+    const edit = request({ op: 'write', root, id, revision, content: next });
+    assert.equal(edit.revision, 2);
+    assert.equal(request({ op: 'read', root, id, revision }).content, content);
+    assert.equal(request({ op: 'read', root, id, revision: edit.revision }).content, next);
+    console.log(version, 'resumed, reviewed and revised a saved investigation after restart');
   } finally {
     if (existsSync(project)) run('stop');
   }

@@ -25,4 +25,4 @@ body:
     attributes:
       label: Propolis version and operating system
       description: Include `propolis --version` or the commit, your OS and the client you used, if known.
-      placeholder: propolis 0.3.0, Windows 11 x64, Claude Code via MCP
+      placeholder: propolis 0.4.0, Windows 11 x64, MCP client

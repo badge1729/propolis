@@ -1,28 +1,14 @@
 //! Agent reads are compact by default. Page offsets count Unicode scalar
 //! values in the original field, while budgets include all JSON escaping.
-use crate::Record;
+use crate::model::archived;
+use crate::{
+    protocol::{Op, Query, reference},
+    store::Investigation,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-pub(crate) fn option(
-    q: &Value,
-    key: &str,
-    default: usize,
-    min: usize,
-    max: usize,
-) -> Result<usize> {
-    let Some(raw) = q.get(key) else {
-        return Ok(default);
-    };
-    raw.as_u64()
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|n| (min..=max).contains(n))
-        .with_context(|| format!("{key} must be an integer in {min}..={max}"))
-}
-
-pub(crate) fn budget(q: &Value) -> Result<usize> {
-    option(q, "budget", 4096, 1024, 131072)
-}
+pub(crate) const DEFAULT_BUDGET: usize = 4096;
 
 fn width(c: char) -> usize {
     match c {
@@ -66,11 +52,113 @@ pub(crate) fn prefix(s: &str, room: usize, limit: usize) -> (&str, usize) {
 }
 
 pub(crate) fn read_request(root: &Value, row: &Value) -> Value {
-    let mut request = json!({"op":"read","root":root,"id":row["id"]});
-    if row["revision"].is_i64() {
-        request["revision"] = row["revision"].clone();
+    // Multiple checks can run against the same revision. For a job event
+    // the record ID alone would take the reader to a different receipt.
+    if row["kind"] == "job" && row["job"].is_string() {
+        return json!({"op":"job","root":root,"job":row["job"]});
+    }
+    if row["subject"].is_string() {
+        return json!({"op":"job","root":root,"job":row["id"]});
+    }
+    if row["scratch"] == true {
+        return json!({"op":"job","root":root,"job":row["job"]["id"]});
+    }
+    let mut request = reference(root, row);
+    request["op"] = json!("read");
+    if row["review"] == true {
+        request["review"] = json!(true);
     }
     request
+}
+
+fn detail_request(record: &Value) -> Value {
+    let mut detail = read_request(&record["root"], record);
+    detail["detail"] = json!(true);
+    if detail["op"] == "read" && record["job"]["id"].is_string() {
+        detail["job"] = record["job"]["id"].clone();
+    }
+    detail
+}
+
+pub(crate) fn next_job(root: &str, id: &str, q: &Query) -> Value {
+    // Preserve the selected page across waits. The previous wait deadline
+    // belongs to that one call, not to the next attempt.
+    let mut next = if q.op == Op::Job {
+        q.request()
+    } else {
+        json!({})
+    };
+    next.as_object_mut().unwrap().remove("waitMs");
+    next["op"] = json!("job");
+    next["root"] = json!(root);
+    next["job"] = json!(id);
+    next["wait"] = json!(true);
+    if q.detail {
+        next["detail"] = json!(true);
+    }
+    next
+}
+
+pub(crate) fn events_request(root: &Value, since: u64) -> Value {
+    json!({"op":"events","root":root,"since":since,"waitMs":10000})
+}
+
+pub(crate) fn missing(root: &str, id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Unknown record {id:.64} in this investigation. Send {} to browse saved IDs or follow eventsRequest from context for new work.",
+        json!({"op":"search","root":root})
+    )
+}
+
+// Use only saved revisions. A job can report an older revision or have a
+// different submitter. Show at most one record per teammate and never attach
+// old authorship to a record subsequently edited by the reader.
+pub(crate) fn record_reply(row: Value, q: &Query, events: &[Value]) -> Result<Value> {
+    let mut out = read(row, q)?;
+    if q.review || out["status"] == "historical" {
+        return Ok(out);
+    }
+    let Some(cursor) = events.last().and_then(|e| e["seq"].as_u64()) else {
+        return Ok(out);
+    };
+    let reader = q.agent.as_deref().unwrap_or("main");
+    let mut records = std::collections::HashSet::new();
+    let mut authors = std::collections::HashSet::from([reader]);
+    let mut team = Vec::new();
+    for event in events.iter().rev() {
+        if event["kind"] == "job" || event["id"] == out["id"] || event["id"] == out["root"] {
+            continue;
+        }
+        let (Some(id), Some(agent)) = (event["id"].as_str(), event["agent"].as_str()) else {
+            continue;
+        };
+        if !records.insert(id) || !authors.insert(agent) {
+            continue;
+        }
+        let title = event["title"].as_str().unwrap_or_default();
+        let (label, _) = prefix(title, 64, 64);
+        let mut item = json!({"agent":agent,"readRequest":read_request(&out["root"], event)});
+        if !label.is_empty() {
+            item["title"] = if label == title {
+                json!(label)
+            } else {
+                json!(format!("{label}…"))
+            };
+        }
+        team.push(item);
+        if team.len() == 2 {
+            break;
+        }
+    }
+    if team.is_empty() && reader == "main" {
+        return Ok(out);
+    }
+    let request = events_request(&out["root"], cursor);
+    add(&mut out, "eventsRequest", &request, q.budget());
+    while !team.is_empty() && !add(&mut out, "team", &json!(team), q.budget()) {
+        team.pop();
+    }
+    Ok(out)
 }
 
 // Checks can run repeatedly at the same revision. Bind a continuation to
@@ -86,7 +174,31 @@ fn continuation(record: &Value, field: &str, cap: usize, offset: usize) -> Value
     next
 }
 
-fn page(record: &Value, q: &Value, field: &str, cap: usize) -> Result<Value> {
+fn identity(record: &Value) -> Value {
+    let mut out = if record["subject"].is_string() {
+        let mut job = json!({"root":record["root"],"id":record["id"],"subject":record["subject"],
+            "revision":record["revision"],"version":record["version"],
+            "lane":record["lane"],"outcome":record["outcome"]});
+        if record["scratch"] == true {
+            job["scratch"] = json!(true);
+        }
+        job
+    } else if record["scratch"] == true {
+        json!({"root":record["root"],"scratch":true,"job":record["job"]})
+    } else {
+        json!({"root":record["root"],"id":record["id"],"revision":record["revision"]})
+    };
+    if record["review"] == true {
+        out["review"] = json!(true);
+    } else {
+        out["status"] = record["status"].clone();
+    }
+    out
+}
+
+pub(crate) fn page(record: &Value, q: &Query) -> Result<Value> {
+    let field = q.field.as_deref().unwrap_or("content");
+    let cap = q.budget();
     let value = match field {
         "content" | "formal" => &record[field],
         "output" | "stderr" if record["result"].is_object() => &record["result"][field],
@@ -98,8 +210,8 @@ fn page(record: &Value, q: &Value, field: &str, cap: usize) -> Result<Value> {
         .as_str()
         .with_context(|| format!("No {field} available for this revision"))?;
     let total = s.chars().count();
-    let start = option(q, "offset", 0, 0, usize::MAX)?;
-    let limit = option(q, "limit", cap, 1, usize::MAX)?;
+    let start = q.offset.unwrap_or_default();
+    let limit = q.limit.unwrap_or(cap);
     ensure!(
         start <= total,
         "Offset exceeds the {total} characters in {field}"
@@ -109,10 +221,31 @@ fn page(record: &Value, q: &Value, field: &str, cap: usize) -> Result<Value> {
     } else {
         &s[s.char_indices().nth(start).map_or(s.len(), |(i, _)| i)..]
     };
-    let mut out = json!({
-        "root":record["root"],"id":record["id"],"revision":record["revision"],
-        "status":record["status"],"field":field,"offset":start,"total":total,"text":""
-    });
+    let mut out = identity(record);
+    out["field"] = json!(field);
+    out["offset"] = json!(start);
+    out["total"] = json!(total);
+    out["text"] = json!("");
+    if matches!(field, "source" | "output" | "stderr") {
+        if let Some(job) = record["job"]["id"].as_str()
+            && record["review"] != true
+        {
+            out["job"] = json!({"id":job});
+        }
+        // Give a standalone output page enough context to interpret it.
+        // Never let a long scope or witness crowd out the next offset.
+        if let Some(scope) = record["scope"].as_str().filter(|s| !s.is_empty()) {
+            let trial = chars(&record["scope"]) + chars(&record["witness"]);
+            if trial <= cap / 4 {
+                out["scope"] = json!(scope);
+                if let Some(case) = record.get("witness") {
+                    out["witness"] = case.clone();
+                }
+            } else {
+                out["detailRequest"] = detail_request(record);
+            }
+        }
+    }
     if matches!(field, "output" | "stderr") && archived(record) {
         out["archived"] = json!(true);
     }
@@ -138,7 +271,7 @@ fn page(record: &Value, q: &Value, field: &str, cap: usize) -> Result<Value> {
 
 // Only insert complete properties. In particular an incomplete link array
 // could drop dependencies if an agent used it as a replacement during edit.
-fn add(out: &mut Value, key: &str, value: &Value, cap: usize) -> bool {
+pub(crate) fn add(out: &mut Value, key: &str, value: &Value, cap: usize) -> bool {
     if value.is_null() || value.as_str().is_some_and(|s| s.len() > 4 * cap) {
         return false;
     }
@@ -150,45 +283,65 @@ fn add(out: &mut Value, key: &str, value: &Value, cap: usize) -> bool {
     }
 }
 
-pub(crate) fn archived(row: &Value) -> bool {
-    row["legacy_result"].is_object() && !row["job"].is_object()
-}
-
-fn brief_check(check: &Value, cap: usize) -> Value {
+pub(crate) fn brief_check(check: &Value, cap: usize) -> Value {
     let mut brief = json!({"status":check["status"]});
     for key in [
         "error",
-        "verification",
         "errors",
-        "goals",
         "gaps",
+        "goals",
+        "delta",
+        "verification",
         "warnings",
     ] {
         if add(&mut brief, key, &check[key], cap) {
             continue;
         }
-        if let Some(first) = check[key].as_array().and_then(|a| a.first()) {
-            let message = first
-                .as_str()
-                .or_else(|| first["text"].as_str())
-                .unwrap_or("");
+        let first = check[key]
+            .as_array()
+            .and_then(|a| a.first())
+            .unwrap_or(&check[key]);
+        if let Some(message) = first.as_str().or_else(|| first["text"].as_str()) {
             let (snippet, _) = prefix(message, cap / 2, 512);
-            if !snippet.is_empty() {
-                add(&mut brief, key, &json!([snippet]), cap);
+            // The failure can belong to a helper. Preserve the exact
+            // location even when the full diagnostic is too large.
+            let mut item = json!(snippet);
+            if first.is_object() {
+                item = json!({"text":snippet});
+                for field in ["source", "revision", "line", "column"] {
+                    if let Some(value) = first.get(field) {
+                        item[field] = value.clone();
+                    }
+                }
             }
+            if check[key].is_array() {
+                item = Value::Array(vec![item]);
+            }
+            add(&mut brief, key, &item, cap);
         }
     }
     brief
 }
 
 fn compact(r: &Value, cap: usize) -> Result<Value> {
-    let mut detail = read_request(&r["root"], r);
-    detail["detail"] = json!(true);
-    let mut out = json!({
-        "root":r["root"], "id":r["id"], "revision":r["revision"],
-        "kind":r["kind"], "status":r["status"], "version":r["version"],
-        "truncated":true, "detailRequest":detail
-    });
+    let mut out = identity(r);
+    if r["scratch"] != true && r["subject"].is_null() {
+        out["kind"] = r["kind"].clone();
+        out["version"] = r["version"].clone();
+    }
+    out["truncated"] = json!(true);
+    out["detailRequest"] = detail_request(r);
+    // Navigation and identity must survive even if the scope or title alone
+    // could fill the reply. All optional presentation goes in the space left.
+    if r["next"].is_object() {
+        out["next"] = r["next"].clone();
+    }
+    if r["job"].is_object() && r["scratch"] != true && r["review"] != true {
+        out["job"] = json!({"id":r["job"]["id"],"status":r["job"]["status"]});
+        if let Some(revision) = r["job"].get("revision") {
+            out["job"]["revision"] = revision.clone();
+        }
+    }
     let run = if r["result"].is_object() {
         &r["result"]
     } else {
@@ -214,46 +367,69 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
         0
     };
     let metadata_cap = cap.saturating_sub(reserve);
+    if out["job"].is_object() && r["job"]["agent"].is_string() {
+        let extra = metadata_cap.saturating_sub(chars(&out));
+        let room = chars(&out["job"]) + extra;
+        add(&mut out["job"], "agent", &r["job"]["agent"], room);
+    }
     for key in [
-        "role",
         "stale",
         "previouslyChecked",
         "certified",
+        "revised",
+        "finishRequest",
+        "completion",
         "pinned",
         "validation",
         "archived",
     ] {
         add(&mut out, key, &r[key], metadata_cap);
     }
+    // Only this reply knows which records the write invalidated. A later
+    // detail read can recover the links, but not that change set.
+    if let Some(ids) = r["invalidated"].as_array()
+        && !add(&mut out, "invalidated", &r["invalidated"], metadata_cap)
+    {
+        add(
+            &mut out,
+            "invalidatedCount",
+            &json!(ids.len()),
+            metadata_cap,
+        );
+    }
+    if check.is_object() {
+        let room = metadata_cap.saturating_sub(chars(&out) + "check".len() + 4);
+        add(
+            &mut out,
+            "check",
+            &brief_check(check, (cap / 3).min(room)),
+            metadata_cap,
+        );
+    }
     if let Some(links) = r["links"].as_array()
         && !add(&mut out, "links", &r["links"], metadata_cap)
     {
-        out["linkCount"] = json!(links.len());
-        out["linksOmitted"] = json!(true);
+        add(&mut out, "linksOmitted", &json!(true), metadata_cap);
+        add(&mut out, "linkCount", &json!(links.len()), metadata_cap);
     }
-    add(&mut out, "invalidated", &r["invalidated"], metadata_cap);
-    if r["job"].is_object() {
-        let job = json!({"id":r["job"]["id"],"status":r["job"]["status"]});
-        add(&mut out, "job", &job, metadata_cap);
-    }
-    if run.is_object() {
-        let mut brief = json!({"status":run["status"]});
+    let scoped = (r["scope"].as_str().is_none_or(str::is_empty)
+        || add(&mut out, "scope", &r["scope"], metadata_cap))
+        && (r["witness"].is_null() || add(&mut out, "witness", &r["witness"], metadata_cap));
+    if scoped && run.is_object() {
+        let mut brief = json!({});
+        if r["review"] != true {
+            brief["status"] = run["status"].clone();
+        }
         for key in ["exitCode", "phase", "evidence", "error", "warning"] {
             add(&mut brief, key, &run[key], cap / 4);
         }
         add(&mut out, "result", &brief, metadata_cap);
     }
-    if check.is_object() {
-        add(
-            &mut out,
-            "check",
-            &brief_check(check, cap / 3),
-            metadata_cap,
-        );
-    }
+
     for key in [
         "title",
         "agent",
+        "tag",
         "area",
         "language",
         "name",
@@ -271,6 +447,9 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
             continue;
         };
         let nested = matches!(key, "output" | "stderr");
+        if nested && !scoped {
+            continue;
+        }
         let room = if key == "source" || (nested && !out["result"].is_object()) {
             0
         } else {
@@ -294,31 +473,75 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
             break;
         }
     }
-    for key in ["updated", "tag", "scope"] {
-        add(&mut out, key, &r[key], cap);
-    }
+    add(&mut out, "updated", &r["updated"], cap);
     ensure!(chars(&out) <= cap, "Budget too small for record identity");
     Ok(out)
 }
 
-pub(crate) fn read(mut record: Value, q: &Value) -> Result<Value> {
-    let cap = budget(q)?;
-    if q.get("field").is_some() || q.get("offset").is_some() || q.get("limit").is_some() {
-        return page(&record, q, q["field"].as_str().unwrap_or("content"), cap);
+// Redact before rendering so a detail or page continuation cannot reintroduce
+// an author's identity, unrelated links, diagnostics, or prior verdicts.
+fn redact(row: &mut Value) -> Result<()> {
+    let completed = crate::model::review_output(row).is_some();
+    let fields = row.as_object_mut().context("Missing record")?;
+    if !completed {
+        fields.remove("result");
     }
-    if q["detail"] == true {
+    fields.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "root"
+                | "id"
+                | "revision"
+                | "version"
+                | "kind"
+                | "title"
+                | "content"
+                | "formal"
+                | "modules"
+                | "links"
+                | "name"
+                | "language"
+                | "scope"
+                | "witness"
+                | "result"
+                | "job"
+        )
+    });
+    if let Some(links) = row.get_mut("links").and_then(Value::as_array_mut) {
+        links.retain(|l| l["rel"].as_str().is_some_and(crate::model::is_material));
+    }
+    if let Some(job) = row.get_mut("job").and_then(Value::as_object_mut) {
+        job.retain(|key, _| key == "id");
+    }
+    if let Some(result) = row.get_mut("result").and_then(Value::as_object_mut) {
+        result.retain(|key, _| key == "output");
+    }
+    row["review"] = json!(true);
+    Ok(())
+}
+
+pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
+    if q.review {
+        redact(&mut record)?;
+    }
+    if q.field.is_some() || q.offset.is_some() || q.limit.is_some() {
+        return page(&record, q);
+    }
+    if q.detail {
         return Ok(record);
     }
+    let cap = q.budget();
     if archived(&record) {
         record["archived"] = json!(true);
     }
     // Keep runtime metadata such as paths and input hashes in detail reads.
     if let Some(job) = record["job"].as_object_mut() {
-        job.retain(|key, _| matches!(key.as_str(), "id" | "status"));
+        job.retain(|key, _| matches!(key.as_str(), "id" | "status" | "revision" | "agent"));
     }
     for key in ["result", "check"] {
         if let Some(result) = record[key].as_object_mut() {
             result.remove("environment");
+            result.remove("proofTrace");
             result
                 .retain(|_, v| !v.is_null() && v != "" && !v.as_array().is_some_and(Vec::is_empty));
         }
@@ -331,7 +554,10 @@ pub(crate) fn read(mut record: Value, q: &Value) -> Result<Value> {
     record
         .as_object_mut()
         .context("Missing record")?
-        .retain(|_, v| !v.is_null() && v != "" && !v.as_array().is_some_and(|a| a.is_empty()));
+        .retain(|key, v| {
+            key == "witness"
+                || !v.is_null() && v != "" && !v.as_array().is_some_and(|a| a.is_empty())
+        });
     let large = [
         "/content",
         "/formal",
@@ -355,8 +581,8 @@ pub(crate) fn read(mut record: Value, q: &Value) -> Result<Value> {
     compact(&record, cap)
 }
 
-pub(crate) fn list(roots: &[Record], q: &Value) -> Result<Value> {
-    let row = |r: &Record| {
+pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
+    let row = |r: &Investigation| {
         json!({
             "id":r.id, "title":r.title, "agent":r.agent, "updated":r.updated, "revision":r.revision
         })
@@ -367,19 +593,17 @@ pub(crate) fn list(roots: &[Record], q: &Value) -> Result<Value> {
         "Choose an investigation and send its ID as root, or start a client with --root UUID."
     };
     // Existing catalog consumers need every saved root. The implicit
-    // multi-investigation handoff always stays within its context budget.
-    if q["op"] == "list"
-        && ["budget", "limit", "offset"]
-            .iter()
-            .all(|k| q.get(k).is_none())
-    {
-        return Ok(json!({"investigations":roots.iter().map(row).collect::<Vec<_>>(),"next":hint}));
+    // multi-investigation catalog always stays within its context budget.
+    if q.op == Op::List && q.budget.is_none() && q.limit.is_none() && q.offset.is_none() {
+        return Ok(
+            json!({"total":roots.len(),"investigations":roots.iter().map(row).collect::<Vec<_>>(),"next":hint}),
+        );
     }
 
-    let cap = budget(q)?;
+    let cap = q.budget();
     let total = roots.len();
-    let start = option(q, "offset", 0, 0, usize::MAX)?.min(total);
-    let limit = option(q, "limit", total.max(1), 1, usize::MAX)?;
+    let start = q.offset.unwrap_or_default().min(total);
+    let limit = q.limit.unwrap_or(total.max(1));
     let mut out = json!({"investigations":[], "next":hint, "offset":start, "total":total});
     let mut next = json!({"op":"list","budget":cap,"limit":limit,"offset":total});
     let continuation = json!({"pageRequest":next,"nextOffset":total,"truncated":true});
@@ -419,26 +643,36 @@ mod tests {
         json!({
             "root":"f150e71a-4a7a-4216-b6c7-3e7e5b564a5b", "id":"@1", "revision":3,
             "status":"saved", "kind":"note", "title":"Read a mathematical note", "version":1,
-            "links":[{"id":"@2","rel":"related","revision":2,"version":1}]
+            "links":[{"root":"f150e71a-4a7a-4216-b6c7-3e7e5b564a5b","id":"@2","rel":"related","revision":2,"version":1}]
         })
     }
 
-    fn collect(r: &Value, mut q: Value) -> Result<String> {
+    fn small_read() -> Query {
+        Query {
+            op: Op::Read,
+            budget: Some(1024),
+            ..Query::default()
+        }
+    }
+
+    fn collect(r: &Value, mut request: Value) -> Result<String> {
         let mut text = String::new();
         loop {
+            let q: Query = serde_json::from_value(request)?;
+            assert_eq!(q.op, Op::Read);
             let reply = read(r.clone(), &q)?;
-            assert!(reply.to_string().chars().count() <= budget(&q)?);
+            assert!(reply.to_string().chars().count() <= q.budget());
             let chunk = reply["text"].as_str().unwrap();
             text.push_str(chunk);
             if reply.get("pageRequest").is_none() {
                 break;
             }
-            q = reply["pageRequest"].clone();
-            assert_eq!(q["revision"], r["revision"]);
-            assert_eq!(q["root"], r["root"]);
-            assert_eq!(q["id"], r["id"]);
+            request = reply["pageRequest"].clone();
+            assert_eq!(request["revision"], r["revision"]);
+            assert_eq!(request["root"], r["root"]);
+            assert_eq!(request["id"], r["id"]);
             assert_eq!(
-                q["offset"],
+                request["offset"],
                 reply["offset"].as_u64().unwrap() + chunk.chars().count() as u64
             );
             assert!(!chunk.is_empty());
@@ -463,7 +697,7 @@ mod tests {
         r["content"] = json!(text);
         for n in [300, 450, 560, 620, 700] {
             r["title"] = json!("t".repeat(n));
-            let reply = read(r.clone(), &json!({"budget":1024}))?;
+            let reply = read(r.clone(), &small_read())?;
             assert!(reply.to_string().chars().count() <= 1024);
             let next = &reply["pageRequest"];
             assert_eq!(next["field"], "content");
@@ -475,15 +709,39 @@ mod tests {
     }
 
     #[test]
-    fn large_handoffs_keep_their_contributor_and_work_area() -> Result<()> {
+    fn optional_metadata_never_displaces_the_active_job() -> Result<()> {
+        let mut r = record();
+        r["job"] = json!({"id":"f695ddcf-8b2b-4435-8794-c4edea635ea5","status":"running"});
+        r["status"] = json!("running");
+        r["content"] = json!("print(1)\n".repeat(500));
+        r["next"] = next_job(
+            r["root"].as_str().unwrap(),
+            r["job"]["id"].as_str().unwrap(),
+            &Query::default(),
+        );
+        for n in [250, 440, 3500, 3650, 6000] {
+            r["scope"] = json!("s".repeat(n));
+            for q in [small_read(), Query::default()] {
+                let out = read(r.clone(), &q)?;
+                assert_eq!(out["next"], r["next"]);
+                assert_eq!(out["job"], r["job"]);
+                assert_eq!(out["pageRequest"]["field"], "content");
+                assert!(chars(&out) <= q.budget());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_documents_keep_their_contributor_and_work_area() -> Result<()> {
         let mut r = record();
         r["kind"] = json!("document");
-        r["role"] = json!("handoff");
+        r["tag"] = json!("example");
         r["area"] = json!("Boundary cases");
         r["agent"] = json!("lab");
         r["content"] = json!("Long finding. ".repeat(1200));
-        let reply = read(r.clone(), &json!({"budget":1024}))?;
-        for key in ["agent", "area", "role"] {
+        let reply = read(r.clone(), &small_read())?;
+        for key in ["agent", "area", "tag"] {
             assert_eq!(reply[key], r[key]);
         }
         assert_eq!(reply["pageRequest"]["field"], "content");
@@ -496,16 +754,26 @@ mod tests {
         let mut r = record();
         let text = "∀x∈ℕ\n".repeat(560);
         r["legacy_result"] = json!({"output":text,"status":"finished"});
-        let head = read(r.clone(), &json!({"budget":1024}))?;
+        let head = read(r.clone(), &small_read())?;
         assert_eq!(head["archived"], true);
-        let page = read(r.clone(), &head["pageRequest"])?;
+        let page = read(
+            r.clone(),
+            &serde_json::from_value(head["pageRequest"].clone())?,
+        )?;
         assert_eq!(page["archived"], true);
         assert_eq!(
             head["result"]["output"].as_str().unwrap().to_owned()
                 + &collect(&r, head["pageRequest"].clone())?,
             text
         );
-        let end = read(r, &json!({"field":"output","offset":text.chars().count()}))?;
+        let end = read(
+            r,
+            &Query {
+                field: Some("output".into()),
+                offset: Some(text.chars().count()),
+                ..small_read()
+            },
+        )?;
         assert_eq!(end["text"], "");
         assert!(end["pageRequest"].is_null());
         Ok(())
@@ -516,10 +784,16 @@ mod tests {
         let mut r = record();
         let text = "∃🌿\0\"\\\n\t\r\u{8}\u{c}\u{1f}α".repeat(460);
         r["content"] = json!(text);
-        let reply = read(r.clone(), &json!({}))?;
-        assert!(chars(&reply) <= 4096);
+        let reply = read(r.clone(), &Query::default())?;
+        assert!(chars(&reply) <= DEFAULT_BUDGET);
         assert_eq!(reply["links"], r["links"]);
-        assert_eq!(read(r.clone(), &reply["detailRequest"])?, r);
+        assert_eq!(
+            read(
+                r.clone(),
+                &serde_json::from_value(reply["detailRequest"].clone())?
+            )?,
+            r
+        );
         assert_eq!(
             reply["content"].as_str().unwrap().to_owned()
                 + &collect(&r, reply["pageRequest"].clone())?,
@@ -528,12 +802,51 @@ mod tests {
         assert_eq!(
             collect(
                 &r,
-                json!({"field":"content","offset":2,"limit":220,"budget":1024})
+                json!({"op":"read","field":"content","offset":2,"limit":220,"budget":1024})
             )?,
             text.chars().skip(2).collect::<String>()
         );
-        assert!(read(r.clone(), &json!({"field":"source"})).is_err());
-        assert!(read(r, &json!({"offset":999999})).is_err());
+        assert!(
+            read(
+                r.clone(),
+                &Query {
+                    field: Some("source".into()),
+                    ..small_read()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            read(
+                r,
+                &Query {
+                    offset: Some(999999),
+                    ..small_read()
+                }
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_diagnostics_keep_the_failing_helper_location() -> Result<()> {
+        let mut r = record();
+        r["check"] = json!({"status":"repair","delta":{"firstNewError":"X".repeat(280)},
+            "errors":[{"text":"expected a proof\n".repeat(500),
+                "line":31,"column":7,"source":"@27","revision":5}]});
+        let reply = read(r.clone(), &small_read())?;
+        let err = &reply["check"]["errors"][0];
+        for field in ["line", "column", "source", "revision"] {
+            assert_eq!(err[field], r["check"]["errors"][0][field]);
+        }
+        assert!(
+            err["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("expected a proof")
+        );
+        assert!(chars(&reply) <= 1024);
         Ok(())
     }
 
@@ -544,7 +857,7 @@ mod tests {
         let text = "🙃".repeat(1500);
         r["check"] =
             json!({"status":"repair","errors":[{"text":"unknown identifier"}],"source":text});
-        let reply = read(r.clone(), &json!({"budget":1024}))?;
+        let reply = read(r.clone(), &small_read())?;
         assert!(chars(&reply) <= 1024);
         assert_eq!(reply["linkCount"], 120);
         assert_eq!(reply["linksOmitted"], true);
@@ -554,25 +867,33 @@ mod tests {
         r["formal"] = json!(text);
         r["result"] = json!({"output":text,"stderr":text});
         for field in ["output", "stderr", "formal"] {
-            assert_eq!(collect(&r, json!({"field":field,"budget":1024}))?, text);
+            assert_eq!(
+                collect(&r, json!({"op":"read","field":field,"budget":1024}))?,
+                text
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn multi_root_handoffs_page_even_when_the_first_title_is_enormous() -> Result<()> {
+    fn multi_root_catalogs_page_even_when_the_first_title_is_enormous() -> Result<()> {
         let roots: Vec<_> = (0..20)
-            .map(|i| Record {
+            .map(|i| Investigation {
                 id: format!("root-{i}"),
                 title: if i == 0 {
                     "\0".repeat(1024)
                 } else {
                     "Title".to_string()
                 },
-                ..Record::default()
+                ..Investigation::default()
             })
             .collect();
-        let mut q = json!({"op":"context","budget":1024,"limit":4});
+        let mut q = Query {
+            op: Op::Context,
+            budget: Some(1024),
+            limit: Some(4),
+            ..Query::default()
+        };
         let mut seen = 0;
         loop {
             let reply = list(&roots, &q)?;
@@ -586,12 +907,19 @@ mod tests {
             if reply.get("pageRequest").is_none() {
                 break;
             }
-            q = reply["pageRequest"].clone();
-            assert_eq!(q["offset"], seen);
+            q = serde_json::from_value(reply["pageRequest"].clone())?;
+            assert_eq!(q.op, Op::List);
+            assert_eq!(q.offset, Some(seen));
         }
         assert_eq!(seen, roots.len());
         assert_eq!(
-            list(&roots, &json!({"op":"list"}))?["investigations"]
+            list(
+                &roots,
+                &Query {
+                    op: Op::List,
+                    ..Query::default()
+                }
+            )?["investigations"]
                 .as_array()
                 .unwrap()
                 .len(),

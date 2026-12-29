@@ -165,6 +165,12 @@ sealed class Propolis : Form
                 while ((line = await input.ReadLineAsync()) != null)
                 {
                     if (IsDisposed) return;
+                    if (line == "@activate")
+                    {
+                        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                        Activate();
+                        continue;
+                    }
                     if (line.Length > 0 && web.Source != null && IsPage(web.Source.AbsoluteUri))
                         web.CoreWebView2.PostWebMessageAsJson(line);
                 }

@@ -54,7 +54,7 @@ jobs:
         run: |
           npm --prefix tools/desktop ci --ignore-scripts --no-fund --no-audit
           npm --prefix tools/desktop run build
-          git diff --exit-code -- src/ui/controls.js src/ui/third-party.txt
+          git diff --exit-code -- src/ui/controls.js src/ui/typeset.js src/ui/third-party.txt
       - name: Check Propolis
         shell: pwsh
         run: ./scripts/check.ps1 -Full:$IsLinux
@@ -66,3 +66,14 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
           node scripts/test-release.mjs "$exe"
           node scripts/test-install.mjs "$exe"
+      - name: Upgrade and restore a workspace from the published Windows v0.3.0 build
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous="$(cygpath -u "$RUNNER_TEMP")/propolis-v0.3.0.exe"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
+            https://github.com/badge1729/propolis/releases/download/v0.3.0/propolis-windows-x86_64.exe \
+            --output "$previous"
+          echo "fb3f727ac8ac1e61c937ca1cfb1f2f4b85b689cd3dcf8fe1510ead475313faa1  $previous" | sha256sum --check
+          node scripts/test-migration.mjs "$previous" target/release/propolis.exe

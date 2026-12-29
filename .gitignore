@@ -1,5 +1,8 @@
 .propolis-workspace/
 .propolis/
+.propolis-sessions/
+.propolis.previous
+.propolis.rollback
 /target/
 .lake/
 .runtime/

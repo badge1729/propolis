@@ -16,8 +16,7 @@ fn open_reuses_saved_work_across_restarts_and_selects_exact_titles() -> Result<(
         workspace.handle(first["readRequest"].clone())?["agent"],
         "ada"
     );
-    workspace
-        .handle(json!({"op":"write","role":"handoff","area":"Parity","content":"Try mod 8."}))?;
+    workspace.handle(json!({"op":"write","area":"Parity","content":"Try mod 8."}))?;
     let other = workspace.handle(json!({"op":"open","objective":"odd squares"}))?;
     assert_ne!(other["root"], first["root"]);
     drop(workspace);
@@ -25,9 +24,44 @@ fn open_reuses_saved_work_across_restarts_and_selects_exact_titles() -> Result<(
     let workspace = Workspace::open(project.path(), false)?;
     let joined = workspace.handle(json!({"op":"open","objective":"Odd squares","agent":"bob"}))?;
     assert_eq!(joined["root"], first["root"]);
-    assert_eq!(joined["areas"][0]["handoff"], "@1");
+    assert_eq!(joined["areas"][0]["area"], "Parity");
+    assert_eq!(joined["areas"][0]["records"], 1);
+    assert_eq!(joined["notes"][0]["id"], "@1");
+    assert_eq!(joined["notes"][0]["content"], "Try mod 8.");
     assert_eq!(joined, workspace.handle(json!({"root":first["root"]}))?);
     assert_eq!(workspace.handle(json!({"op":"open"}))?["total"], 2);
+    Ok(())
+}
+
+#[test]
+fn reopening_cannot_silently_change_the_question() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let w = Workspace::open(project.path(), true)?;
+    let seed = json!({"op":"open","objective":"Identity","formal":"∀ n : Nat, n = n","content":"For natural numbers."});
+    let created = w.handle(seed.clone())?;
+    assert_eq!(w.handle(seed.clone())?, created);
+    assert_eq!(created["target"], seed["formal"]);
+    assert_eq!(created["revision"], 1);
+    for (key, proposed) in [
+        ("formal", json!("False")),
+        ("content", json!("Integers.")),
+        ("modules", json!(["Std"])),
+    ] {
+        let mut changed = seed.clone();
+        changed[key] = proposed;
+        assert!(w.handle(changed).is_err());
+    }
+    assert_eq!(
+        w.handle(json!({"op":"open","objective":"Identity"}))?,
+        created
+    );
+    assert_eq!(
+        w.handle(json!({"op":"events"}))?["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -43,9 +77,9 @@ fn a_prose_argument_can_target_an_informal_objective() -> Result<()> {
     let error = w.handle(claim.clone()).unwrap_err();
     assert!(error.to_string().contains("argument"));
     claim.as_object_mut().unwrap().remove("kind");
-    claim["role"] = json!("argument");
     let record = w.handle(claim)?;
-    assert_eq!(record["role"], "argument");
+    assert_eq!(record["kind"], "document");
+    assert!(record.get("role").is_none());
     assert_eq!(record["links"][0]["id"], root["root"]);
     assert_eq!(w.handle(json!({}))?["status"], "open");
     Ok(())
@@ -55,10 +89,16 @@ fn a_prose_argument_can_target_an_informal_objective() -> Result<()> {
 fn ambiguous_or_invalid_names_never_create_a_root() -> Result<()> {
     let project = tempfile::tempdir()?;
     let w = Workspace::open(project.path(), true)?;
-    let first = w.handle(json!({"op":"write","objective":"A"}))?;
-    w.handle(json!({"op":"write","objective":" A "}))?;
-    let error = w.handle(json!({"op":"open","objective":"A"})).unwrap_err();
-    assert!(error.to_string().contains("list"));
+    let first = w.handle(json!({"op":"open","objective":"A"}))?;
+    let reopened = w.handle(json!({"op":"write","objective":" A "}))?;
+    assert_eq!(first["root"], reopened["root"]);
+    assert_eq!(
+        w.handle(json!({"op":"events"}))?["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     for request in [
         json!({"op":"open","objective":"  "}),
         json!({"op":"open","objective":"B","root":first["root"]}),
@@ -67,7 +107,42 @@ fn ambiguous_or_invalid_names_never_create_a_root() -> Result<()> {
     ] {
         assert!(w.handle(request).is_err());
     }
+    assert_eq!(w.handle(json!({"op":"list"}))?["total"], 1);
+
+    // Renaming another objective can still make an old workspace ambiguous.
+    let other = w.handle(json!({"op":"open","objective":"B"}))?;
+    w.handle(
+        json!({"op":"write","root":other["root"],"id":other["root"],"revision":1,"title":"A"}),
+    )?;
+    let error = w.handle(json!({"op":"open","objective":"A"})).unwrap_err();
+    assert!(error.to_string().contains("list"));
     assert_eq!(w.handle(json!({}))?["total"], 2);
+    Ok(())
+}
+
+#[test]
+fn a_claim_stored_in_the_title_invalidates_dependents_when_rewritten() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let w = Workspace::open(project.path(), true)?;
+    let original = "Every odd square equals 1 modulo 8";
+    let root = w.handle(json!({"op":"open","objective":original}))?["root"].clone();
+    w.handle(json!({"op":"write","content":"Use parity","proves":root}))?;
+    w.handle(json!({"op":"write","content":"Dependent note","inputs":["@1"]}))?;
+    let edit = w.handle(
+        json!({"op":"write","id":root,"revision":1,"title":"Every even square equals 1 modulo 8"}),
+    )?;
+    assert_eq!(edit["version"], 2);
+    assert_eq!(edit["invalidated"], json!(["@1", "@2"]));
+    let context = w.handle(json!({}))?;
+    assert_eq!(
+        w.handle(context["originalRequest"].clone())?["title"],
+        original
+    );
+
+    w.handle(json!({"op":"write","content":"Claim A","formal":"  "}))?;
+    w.handle(json!({"op":"write","content":"Depends on A","inputs":["@3"]}))?;
+    let changed = w.handle(json!({"op":"write","id":"@3","revision":1,"content":"Claim B"}))?;
+    assert_eq!(changed["invalidated"], json!(["@4"]));
     Ok(())
 }
 
@@ -86,7 +161,7 @@ fn simultaneous_agents_start_a_single_investigation() -> Result<()> {
             .into_iter()
             .map(|agent| agent.join().unwrap())
             .collect::<Result<Vec<_>>>()?;
-        assert!(responses.iter().all(|handoff| handoff == &responses[0]));
+        assert!(responses.iter().all(|response| response == &responses[0]));
         Ok(())
     })?;
     assert_eq!(

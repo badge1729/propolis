@@ -36,8 +36,8 @@ try {
     }
     Assert-PropolisCheckPassed 'Rust tests'
     if ($Full) {
-        cargo run --locked --release --example handoff
-        Assert-PropolisCheckPassed 'Two-agent handoff'
+        cargo run --locked --release --example research
+        Assert-PropolisCheckPassed 'Resume and certify an investigation'
     }
 
     foreach ($module in Get-ChildItem -LiteralPath src/ui -Filter '*.js' -File) {
@@ -46,6 +46,21 @@ try {
     }
     node --test 'src/desktop/*.test.mjs'
     Assert-PropolisCheckPassed 'Desktop renderer tests'
+
+    $previousBin = $env:PROPOLIS_EVAL_BIN
+    try {
+        if ($Full) {
+            $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+            Assert-PropolisCheckPassed 'Find integration test executable'
+            $name = if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) { 'propolis.exe' } else { 'propolis' }
+            $env:PROPOLIS_EVAL_BIN = Join-Path $metadata.target_directory "release/$name"
+        }
+        node --test 'eval/*.test.mjs'
+        Assert-PropolisCheckPassed 'Evaluation fixtures'
+    }
+    finally {
+        $env:PROPOLIS_EVAL_BIN = $previousBin
+    }
 }
 finally {
     Pop-Location

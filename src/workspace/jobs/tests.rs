@@ -12,20 +12,171 @@ fn sample(kind: &str) -> Record {
 }
 
 #[test]
+fn only_the_claimed_job_can_commit_a_lane_appropriate_result() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let db = Store::open(base.path(), true)?;
+    for (lane, verdict) in [("lean", "checked"), ("program", "finished")] {
+        let mut job = json!({"id":lane,"root":"root","subject":"@1","version":1,
+            "revision":1,"lane":lane,"status":"queued","scratch":true,"pins":[],
+            "environment":"original"});
+        db.submit(&mut job, &json!({}))?;
+        let result = json!({"status":verdict});
+        assert!(db.mark_running(&mut job).is_err());
+        assert!(db.finish_job(&mut job, &result).is_err());
+        let (mut worker, _) = db.pick(lane)?.unwrap();
+        if lane == "lean" {
+            assert!(db.finish_job(&mut worker, &result).is_err());
+            db.mark_running(&mut worker)?;
+        }
+        assert!(db.mark_running(&mut worker).is_err());
+        for (field, forged) in [
+            ("scratch", json!(false)),
+            ("environment", json!("replacement")),
+            ("agent", json!("unrelated")),
+            ("objectiveVersion", json!(1)),
+            ("pins", json!([{"id":"@2","version":1}])),
+        ] {
+            let mut changed = worker.clone();
+            changed[field] = forged;
+            assert!(db.finish_job(&mut changed, &result).is_err(), "{field}");
+        }
+        for invalid in [
+            "running",
+            "unknown",
+            if lane == "lean" {
+                "finished"
+            } else {
+                "checked"
+            },
+        ] {
+            assert!(
+                db.finish_job(&mut worker, &json!({"status":invalid}))
+                    .is_err()
+            );
+        }
+        assert_eq!(db.job_summary(lane)?, worker);
+        db.finish_job(&mut worker, &result)?;
+        assert!(
+            db.finish_job(&mut worker, &json!({"status":"failed"}))
+                .is_err()
+        );
+        assert_eq!(db.job(lane, false)?["result"], result);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_references_are_bound_once_and_cross_root_receipts_fail_closed() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let db = Store::open(base.path(), true)?;
+    let pin = json!({"id":"@1","revision":1,"version":1,"rel":"uses"});
+    let mut job = json!({"id":"check","root":"root","subject":"@2","version":1,
+        "revision":1,"lane":"lean","status":"queued","pins":[pin],"target":pin,"requires":[pin]});
+    db.submit(&mut job, &json!({}))?;
+    db.claim_for_test(&mut job)?;
+    db.finish_job(&mut job, &json!({"status":"checked","reused":[pin]}))?;
+    let tx = db.transaction()?;
+    tx.execute("UPDATE jobs SET metadata=json_remove(metadata,'$.target.root','$.requires[0].root','$.pins[0].root')",[])?;
+    let receipt = db.job("check", true)?;
+    for path in ["/target", "/requires/0", "/pins/0", "/result/reused/0"] {
+        assert_eq!(receipt.pointer(path).unwrap()["root"], "root");
+    }
+    tx.execute(
+        "UPDATE jobs SET metadata=json_set(metadata,'$.pins[0].root','other')",
+        [],
+    )?;
+    assert!(db.job("check", false).is_err());
+    tx.rollback()?;
+    Ok(())
+}
+
+#[test]
 fn queued_checks_coalesce_only_for_identical_requests() -> Result<()> {
     let project = tempfile::tempdir()?;
     let ws = Workspace::open(project.path(), true)?;
     let s = ws.shared.lock();
     let r = sample("definition");
-    let mut req = json!({"mode":"development", "source":"def x := 3", "timeoutMs":1000});
+    let mut req = json!({"mode":"check", "source":"def x := 3", "timeoutMs":1000});
     // Hold the scheduler lock to make the concurrent submissions deterministic.
     let tx = s.db.transaction()?;
     let id = ws.enqueue(&s.db, &r, "env", "alice", &req)?;
     assert_eq!(ws.enqueue(&s.db, &r, "env", "bob", &req)?, id);
+    let mut relabelled = r.clone();
+    relabelled.revision += 1;
+    assert!(ws.enqueue(&s.db, &relabelled, "env", "bob", &req).is_err());
     assert!(ws.enqueue(&s.db, &r, "changed", "bob", &req).is_err());
     req["timeoutMs"] = json!(5000);
     assert!(ws.enqueue(&s.db, &r, "env", "bob", &req).is_err());
     tx.rollback()?;
+    Ok(())
+}
+
+#[test]
+fn each_event_refers_to_its_own_job_even_at_the_same_revision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(dir.path(), true)?;
+    ws.handle(json!({"op":"open","objective":"Event identity"}))?;
+    let statement = ws.handle(json!({"op":"write","formal":"True"}))?;
+    let root = statement["root"].as_str().unwrap();
+    let first = {
+        // Hold the scheduler lock to finish both attempts without invoking Lean.
+        let state = ws.shared.lock();
+        let subject = state.db.record(root, "@1", 1)?;
+        let finish = |status: &str| -> Result<String> {
+            let id = ws.enqueue(
+                &state.db,
+                &subject,
+                "env",
+                "agent",
+                &json!({"mode":"check"}),
+            )?;
+            let mut job = state.db.job_summary(&id)?;
+            state.db.claim_for_test(&mut job)?;
+            state.db.finish_job(&mut job, &json!({"status":status}))?;
+            Ok(id)
+        };
+        let first = finish("valid")?;
+        assert_ne!(first, finish("cancelled")?);
+        first
+    };
+    let events = ws.handle(json!({"op":"events","root":root}))?;
+    let finished = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["job"] == first && e["status"] == "finished")
+        .unwrap();
+    let receipt = ws.handle(finished["readRequest"].clone())?;
+    assert_eq!(receipt["id"], first);
+    assert_eq!(receipt["status"], "finished");
+    assert_eq!(receipt["outcome"], "valid");
+    assert_eq!(receipt["root"], root);
+    Ok(())
+}
+
+#[test]
+fn active_job_continuations_preserve_the_requested_page() -> Result<()> {
+    let job = json!({"root":"root","id":"first","subject":"@1","status":"running",
+        "revision":1,"version":1,"lane":"program"});
+    for detail in [true, false] {
+        let q: Query = serde_json::from_value(json!({
+            "op":"job", "job":"first", "field":"output", "offset":4,
+            "limit":2, "budget":1024,"waitMs":1,"detail":detail
+        }))?;
+        let waiting = render_job(job.clone(), &q)?;
+        assert_eq!(waiting["next"]["root"], "root");
+        assert_eq!(waiting["next"]["wait"], true);
+        let next: Query = serde_json::from_value(waiting["next"].clone())?;
+        assert_eq!(next.detail, detail);
+        assert_eq!(next.budget(), 1024);
+        let mut finished = job.clone();
+        finished["status"] = json!("finished");
+        finished["result"] = json!({"status":"finished","output":"0123456789"});
+        let page = render_job(finished, &next)?;
+        assert_eq!(page["text"], "45");
+        assert_eq!(page["pageRequest"]["job"], "first");
+        assert_eq!(page["pageRequest"]["offset"], 6);
+    }
     Ok(())
 }
 
@@ -49,7 +200,7 @@ fn changed_queue_payload_is_rejected_before_launch() -> Result<()> {
         id
     };
     ws.shared.ready.notify_all();
-    let job = ws.wait(&id, Some(5000), false)?;
+    let job = ws.wait(None, &id, Some(5000), false, &|| false)?;
     assert_eq!(job["status"], "failed", "{job}");
     assert!(
         job["result"]["error"]
@@ -74,7 +225,7 @@ fn job_completion_distinguishes_supersession_from_storage_failure() -> Result<()
     let tx = s.db.transaction()?;
     tx.execute("DELETE FROM attachments", [])?;
     tx.commit()?;
-    let job = json!({"root":"root","subject":"@1","version":1,"lane":"program"});
+    let job = json!({"id":"test","root":"root","subject":"@1","version":1,"revision":1,"lane":"program","status":"running"});
     let result = || Ok(json!({"status":"finished"}));
     assert_eq!(s.outcome(&job, result(), false)?["status"], "finished");
     assert_eq!(s.outcome(&job, result(), true)?["status"], "cancelled");
@@ -89,5 +240,239 @@ fn job_completion_distinguishes_supersession_from_storage_failure() -> Result<()
     tx.execute("DELETE FROM attachments", [])?;
     tx.commit()?;
     assert!(s.outcome(&job, result(), false).is_err());
+    Ok(())
+}
+
+#[test]
+fn scratch_follows_only_material_input_changes() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let ws = Workspace::open(project.path(), true)?;
+    let s = ws.shared.lock();
+    let mut data = sample("note");
+    s.db.append(&data, "write")?;
+    let mut program = sample("experiment");
+    program.id = "scratch-program".into();
+    program.links.push(crate::Link {
+        id: data.id.clone(),
+        rel: "input".into(),
+        revision: data.revision,
+        version: data.version,
+    });
+    let req = json!({"scratch":true,"language":"shell","source":"echo ignored"});
+    let id = ws.enqueue(&s.db, &program, "", "agent", &req)?;
+    let job = s.db.job(&id, false)?;
+    let result = || Ok(json!({"status":"finished"}));
+
+    data.revision += 1;
+    data.title = "A new label".into();
+    s.db.append(&data, "edit")?;
+    s.withdraw("root", "@2", &[])?;
+    assert_eq!(s.db.job(&id, false)?["status"], "queued");
+    assert_eq!(s.outcome(&job, result(), false)?["status"], "finished");
+
+    data.revision += 1;
+    data.version = data.revision;
+    data.content = "New input".into();
+    s.db.append(&data, "edit")?;
+    assert_eq!(s.outcome(&job, result(), false)?["status"], "superseded");
+    s.withdraw("root", &data.id, &[])?;
+    assert_eq!(s.db.job(&id, false)?["status"], "superseded");
+    Ok(())
+}
+
+#[test]
+fn scoped_edits_withdraw_only_affected_work_and_respect_rollback() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let ws = Workspace::open(project.path(), true)?;
+    let mut s = ws.shared.lock();
+    // Hold the scheduler lock and explicitly claim one job in each branch.
+    let submit = |root: &str, id: &str, input: Option<&str>| {
+        let mut program = sample("program");
+        program.root = root.into();
+        program.id = id.into();
+        if let Some(input) = input {
+            program.links.push(crate::Link {
+                id: input.into(),
+                rel: "input".into(),
+                revision: 1,
+                version: 1,
+            });
+        }
+        let req = json!({"scratch":input.is_some(),"language":"shell","source":"echo test"});
+        ws.enqueue(&s.db, &program, "", "agent", &req)
+    };
+    let active = submit("root", "scratch-a", Some("@2"))?;
+    let unrelated = submit("root", "@3", None)?;
+    let changed = submit("root", "@1", None)?;
+    let stale = submit("root", "@2", None)?;
+    let dependent = submit("root", "scratch-b", Some("@1"))?;
+    let independent = submit("root", "scratch-c", Some("@3"))?;
+    let different_root = submit("other", "@1", None)?;
+    for id in [&active, &unrelated] {
+        let (job, _) = s.db.pick("program")?.unwrap();
+        assert_eq!(job["id"], id.as_str());
+        s.running
+            .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+    }
+    let tx = s.db.transaction()?;
+    let flags = s.withdraw("root", "@1", &["@2".into()])?;
+    assert_eq!(flags.len(), 1);
+    assert!(Arc::ptr_eq(&flags[0], &s.running[&active]));
+    assert!(s.running.values().all(|flag| !flag.load(Ordering::Acquire)));
+    for id in [&changed, &stale, &dependent] {
+        assert_eq!(s.db.job(id, false)?["status"], "superseded");
+    }
+    for id in [&independent, &different_root] {
+        assert_eq!(s.db.job(id, false)?["status"], "queued");
+    }
+    tx.rollback()?;
+    assert_eq!(s.db.pending_jobs(None)?.len(), 7);
+    for id in [active, unrelated] {
+        s.running.remove(&id);
+        let mut job = s.db.job(&id, false)?;
+        s.db.finish_job(&mut job, &json!({"status":"cancelled"}))?;
+    }
+    s.db.cancel_queued()?;
+    Ok(())
+}
+
+#[test]
+fn scratch_checks_never_seal_the_objective_and_compare_like_targets_only() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let ws = Workspace::open(project.path(), true)?;
+    let s = ws.shared.lock();
+    let mut root = sample("problem");
+    root.id = root.root.clone();
+    root.formal = "True".into();
+    s.db.append(&root, "start")?;
+    let mut proof = sample("proof");
+    proof.id = "scratch-proof".into();
+    proof.links.push(crate::Link {
+        id: root.id.clone(),
+        rel: "proves".into(),
+        revision: root.revision,
+        version: root.version,
+    });
+    let mut req = json!({"scratch":true,"target":"True","draft":"trivial","mode":"check"});
+    let enqueue = |r: &Record, env: &str, q: &Value| ws.enqueue(&s.db, r, env, "agent", q);
+    let first = enqueue(&proof, "env", &req)?;
+    let mut job = s.db.job(&first, false)?;
+    assert!(job["objectiveVersion"].is_null());
+    s.db.claim_for_test(&mut job)?;
+    s.db.finish_job(&mut job, &json!({"status":"checked","environment":"env"}))?;
+    assert!(!s.db.sealed(&root)?);
+    assert_eq!(s.db.events("root", None, 10)?.len(), 1);
+    assert!(s.db.latest(&proof)?.is_none());
+
+    req["compareTo"] = json!(first);
+    req["draft"] = json!("exact True.intro");
+    assert!(enqueue(&proof, "changed", &req).is_err());
+    let mut other = proof.clone();
+    other.links[0].revision += 1;
+    assert!(enqueue(&other, "env", &req).is_err());
+    let mut conditional = proof.clone();
+    conditional.links.push(crate::Link {
+        id: "@2".into(),
+        rel: "requires".into(),
+        revision: 1,
+        version: 1,
+    });
+    assert!(enqueue(&conditional, "env", &req).is_err());
+    let mut changed = req.clone();
+    changed["target"] = json!("(True) → True");
+    assert!(enqueue(&proof, "env", &changed).is_err());
+    let mut helpers = req.clone();
+    helpers["helpers"] = json!([{"id":"@2","revision":1,"content":"def h := True"}]);
+    assert!(enqueue(&proof, "env", &helpers).is_err());
+    let second = enqueue(&proof, "env", &req)?;
+    assert_ne!(first, second);
+    req["compareTo"] = json!(second);
+    assert!(enqueue(&proof, "env", &req).is_err());
+    s.db.cancel_queued()?;
+    Ok(())
+}
+
+#[test]
+fn lost_worker_receipts_reconcile_without_rerunning_the_program() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(dir.path(), true)?;
+    let id = {
+        let s = ws.shared.lock();
+        let id = ws.enqueue(
+            &s.db,
+            &sample("program"),
+            "",
+            "test",
+            &json!({"language":"shell","source":"echo unexpected > launched"}),
+        )?;
+        let (mut j, _) = s.db.pick("program")?.unwrap();
+        // Simulate a storage outage for both the payload and fallback receipt.
+        let tx = s.db.transaction()?;
+        tx.execute_batch("CREATE TEMP TRIGGER offline BEFORE UPDATE ON jobs BEGIN SELECT RAISE(FAIL,'full'); END;")?;
+        assert!(
+            s.finish(&mut j, json!({"status":"finished"}), Instant::now())
+                .is_err()
+        );
+        assert!(s.busy().is_err());
+        tx.rollback()?;
+        id
+    };
+    assert!(!ws.busy());
+    assert_eq!(
+        ws.handle(json!({"op":"job","job":id}))?["status"],
+        "interrupted"
+    );
+    assert!(!dir.path().join("launched").exists());
+    Ok(())
+}
+
+#[test]
+fn ordinary_checks_do_not_restore_a_certificate_after_failed_replay() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let ws = Workspace::open(project.path(), true)?;
+    let opened = ws.handle(json!({"op":"open","objective":"Replay","formal":"True"}))?;
+    let root = opened["root"].as_str().unwrap();
+    ws.handle(json!({"op":"write","proves":root,"lean":"trivial"}))?;
+    let s = ws.shared.lock();
+    let graph = Graph::new(s.db.focused(root, "@1")?);
+    let proof = graph.current("@1")?;
+    // Feed worker outcomes in a fixed order, under the scheduler lock. No
+    // compiler is needed and this test doesn't depend on timing out a replay.
+    let complete = |mode: &str, success: bool| -> Result<Value> {
+        let req = json!({"mode":mode,"target":"True","draft":"trivial"});
+        let id = ws.enqueue(&s.db, proof, "env", "agent", &req)?;
+        let mut job = s.db.job(&id, false)?;
+        let result = if success {
+            json!({"status":"checked","source":"test","environment":"env","objectiveHash":"a".repeat(64),"verification":{
+                "freshReplay":mode == "certify","objectiveHash":"a".repeat(64),"kernelReplay":true, "sourceHash":crate::digest("test"), "targetHash":"target",
+                "theorem":proof.lean_name(), "environment":"env"
+            }})
+        } else {
+            json!({"status":"failed","error":"fresh replay failed"})
+        };
+        s.db.claim_for_test(&mut job)?;
+        s.db.finish_job(&mut job, &result)?;
+        graph.focus_row(&s.db, Some((&ws.shared.epoch, "env")), &proof.id)
+    };
+    let objective = || graph.focus_row(&s.db, Some((&ws.shared.epoch, "env")), root);
+    assert_eq!(complete("check", true)?["certified"], false);
+    assert_eq!(objective()?["status"], "open");
+    assert_eq!(complete("certify", true)?["certified"], true);
+    assert_eq!(objective()?["proofs"], json!(["@1"]));
+    assert_eq!(complete("check", true)?["certified"], true);
+    assert_eq!(objective()?["status"], "replayed");
+    assert_eq!(
+        graph.focus_row(&s.db, Some(("other", "env")), root)?["status"],
+        "open"
+    );
+    assert_eq!(
+        graph.focus_row(&s.db, Some((&ws.shared.epoch, "changed")), root)?["status"],
+        "open"
+    );
+    assert_eq!(complete("certify", false)?["status"], "failed");
+    let retried = complete("check", true)?;
+    assert_eq!(retried["certified"], false);
+    assert!(retried["check"].get("certificateJob").is_none());
+    assert_eq!(objective()?["status"], "open");
     Ok(())
 }

@@ -32,13 +32,17 @@ const FILES: &[(&str, &[u8])] = &[
     ("ui/controls.js", include_bytes!("../ui/controls.js")),
     ("ui/app.js", include_bytes!("../ui/app.js")),
     ("ui/graph.js", include_bytes!("../ui/graph.js")),
+    ("ui/reader.js", include_bytes!("../ui/reader.js")),
+    ("ui/sessions.js", include_bytes!("../ui/sessions.js")),
     (
         "ui/organization.js",
         include_bytes!("../ui/organization.js"),
     ),
     ("ui/map.js", include_bytes!("../ui/map.js")),
+    ("ui/proof.js", include_bytes!("../ui/proof.js")),
     ("ui/viewport.js", include_bytes!("../ui/viewport.js")),
     ("ui/content.js", include_bytes!("../ui/content.js")),
+    ("ui/typeset.js", include_bytes!("../ui/typeset.js")),
     ("ui/panels.js", include_bytes!("../ui/panels.js")),
     (
         "ui/third-party.txt",
@@ -108,9 +112,35 @@ fn desktop_unpacks_an_embedded_executable_and_preserves_in_use_caches() -> Resul
     Ok(())
 }
 
-pub(super) fn launch(project: &Path, library: Option<&Path>, capture: Option<&Path>) -> Result<()> {
+pub(super) fn launch(
+    project: &Path,
+    library: Option<&Path>,
+    capture: Option<&Path>,
+    selection: (bool, Option<uuid::Uuid>),
+    automatic: bool,
+) -> Result<()> {
     let project = crate::transport::project_path(project)?;
     let library = library.map(crate::transport::project_path).transpose()?;
+    // Offscreen previews are independent of the interactive window.
+    let viewer = if capture.is_none() {
+        let instance = super::instance::Instance::current()?;
+        let Some(lease) = instance.claim(automatic)? else {
+            if !automatic {
+                let request = super::bridge::Activation {
+                    project: (selection.0 || selection.1.is_some() || library.is_some())
+                        .then_some(project),
+                    explicit: selection.0,
+                    library,
+                    root: selection.1,
+                };
+                crate::transport::publish(&instance.activate, &serde_json::to_vec(&request)?)?;
+            }
+            return Ok(());
+        };
+        Some((lease, instance.activate))
+    } else {
+        None
+    };
     let cache = PathBuf::from(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
         .join("Propolis Workspace")
         .join("Desktop");
@@ -128,7 +158,14 @@ pub(super) fn launch(project: &Path, library: Option<&Path>, capture: Option<&Pa
         .context("Could not start Propolis Desktop")?;
     let input = child.stdout.take().expect("piped stdout");
     let output = child.stdin.take().expect("piped stdin");
-    let result = monitor(project, library, input, output);
+    let result = monitor(
+        project,
+        library,
+        selection,
+        viewer.as_ref().map(|(_, path)| path.as_path()),
+        input,
+        output,
+    );
     let status = child.wait()?;
     ensure!(status.success(), "Propolis Desktop exited with {status}");
     result

@@ -2,12 +2,15 @@
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{self, Write},
     path::Path,
-    process::Command,
 };
+
+mod update;
+pub use update::update;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Tool {
@@ -30,74 +33,52 @@ pub fn install(tool: Tool, project: &Path) -> Result<Value> {
 }
 
 fn skill(dir: &Path) -> Result<Value> {
-    const SKILL: &[u8] = include_bytes!("../skills/propolis/SKILL.md");
+    let text = include_str!("../skills/propolis/SKILL.md").replace("\r\n", "\n");
     let path = dir.join("SKILL.md");
     let name = serde_json::to_value(&path)?;
     fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(SKILL)?;
+    file.write_all(text.as_bytes())?;
     let installed = match file.persist_noclobber(&path) {
         Ok(_) => true,
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
             ensure!(
-                fs::read(&path)? == SKILL,
+                path.metadata()?.is_file(),
+                "Expected a regular file at {}.",
+                path.display()
+            );
+            let previous = fs::read_to_string(&path)?.replace("\r\n", "\n");
+            if previous == text {
+                return Ok(json!({"skill":name,"installed":false}));
+            }
+            // Reading through a symlink then persisting would silently break
+            // a user-managed link, even if it points to an official guide.
+            ensure!(
+                path.symlink_metadata()?.is_file(),
+                "Update the linked skill at {} separately.",
+                path.display()
+            );
+            // Only replace known, unedited copies of the v0.3 and preview guides.
+            ensure!(
+                matches!(
+                    hex::encode(Sha256::digest(previous.as_bytes())).as_str(),
+                    "998382696019e053bf43db14f4d31bee9021266124992ecd7f9ab5810769da47"
+                        | "880b1b350a79a9d488317ec1a8333a863a76eede1cc9a9673a4e0a4853ecea56"
+                        | "3fdd6d645d050bc632433c3cd36e07fff6472c4d91efa0c4b672a6559fcaedc6"
+                        | "bf3a77f691e20d64a0c54593652f2f91c0c4576835569c62b9872e31dcfc3069"
+                        | "3eaada8a3c230770ab7873adaa534977fe223495bfe6337c70e7a3bf26f8070f"
+                ),
                 "{} already contains a different skill. Review it before replacing it.",
                 path.display()
             );
-            false
+            e.file.persist(&path)?;
+            true
         }
         Err(e) => return Err(e.error.into()),
     };
     Ok(
         json!({"skill":name, "installed":installed,"hint":"Start a new agent session and ask it to use Propolis."}),
     )
-}
-
-pub fn update(version: Option<String>) -> Result<Value> {
-    let current = env::current_exe()?;
-    let dir = current.parent().context("Missing executable directory")?;
-    let name = format!("propolis{}", env::consts::EXE_SUFFIX);
-    ensure!(
-        current.file_name() == Some(name.as_ref()),
-        "Rename the downloaded file to {name} or use the release installer before updating."
-    );
-    let path = serde_json::to_value(&current)?;
-    let result = installer()
-        .env("PROPOLIS_INSTALL_DIR", dir)
-        .env("PROPOLIS_VERSION", version.as_deref().unwrap_or("latest"))
-        .output()
-        .context("Launching the Propolis installer")?;
-    ensure!(
-        result.status.success(),
-        "Update failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-            .lines()
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or("Installer exited without a diagnostic")
-    );
-    Ok(
-        json!({"executable":path, "hint":"New clients use this version. Existing services keep their version until restarted."}),
-    )
-}
-
-// Use the same checksum-verifying scripts as the first download.
-// Pass user input as data, separate from the script itself.
-fn installer() -> Command {
-    #[cfg(windows)]
-    let (program, args) = (
-        "powershell.exe",
-        [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("../scripts/install.ps1"),
-        ],
-    );
-    #[cfg(not(windows))]
-    let (program, args) = ("sh", ["-c", include_str!("../scripts/install.sh")]);
-    let mut command = Command::new(program);
-    command.args(args);
-    command
 }
 
 #[cfg(test)]
@@ -111,6 +92,29 @@ mod tests {
         assert_eq!(skill(&dir)?["installed"], true);
         assert_eq!(skill(&dir)?["installed"], false);
         let path = dir.join("SKILL.md");
+        let current = fs::read_to_string(&path)?;
+        let previous = current
+            .replace("Keep the agent connection open. ", "")
+            .split("\n\n")
+            .filter(|p| !p.starts_with("Use `{\"op\":\"search\""))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        #[cfg(unix)]
+        {
+            let linked = tmp.path().join("managed");
+            fs::create_dir(&linked)?;
+            std::os::unix::fs::symlink(&path, linked.join("SKILL.md"))?;
+            assert_eq!(skill(&linked)?["installed"], false);
+            fs::write(&path, &previous)?;
+            assert!(skill(&linked).is_err());
+            assert_eq!(fs::read_link(linked.join("SKILL.md"))?, path);
+        }
+        fs::write(&path, previous.replace('\n', "\r\n"))?;
+        assert_eq!(skill(&dir)?["installed"], true);
+        assert_eq!(fs::read_to_string(&path)?, current);
+        let windows = current.replace('\n', "\r\n");
+        fs::write(&path, windows)?;
+        assert_eq!(skill(&dir)?["installed"], false);
         fs::write(&path, "Personal changes")?;
         assert!(skill(&dir).is_err());
         assert_eq!(fs::read_to_string(path)?, "Personal changes");

@@ -3,21 +3,170 @@ use super::{Store, digest};
 use crate::{Record, now};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Row, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Lane {
+    Lean,
+    Program,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Phase {
+    Queued,
+    Starting,
+    Running,
+    Finished,
+    Failed,
+    Cancelled,
+    Interrupted,
+    Superseded,
+}
+
+impl Phase {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Starting | Self::Running)
+    }
+}
+
+pub(crate) fn job_active(status: &Value) -> bool {
+    Phase::deserialize(status).is_ok_and(Phase::active)
+}
+
+// A worker's verdict and the queue's lifecycle are different. In particular
+// a Lean repair is a finished check, never an execution failure.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Checked,
+    Valid,
+    Repair,
+    Open,
+    #[serde(alias = "completed")]
+    Finished,
+    Failed,
+    Cancelled,
+    Interrupted,
+    Superseded,
+}
+
+impl Outcome {
+    fn phase(self, lane: Lane) -> Result<Phase> {
+        Ok(match self {
+            Self::Checked | Self::Valid | Self::Repair | Self::Open if lane == Lane::Lean => {
+                Phase::Finished
+            }
+            Self::Finished if lane == Lane::Program => Phase::Finished,
+            Self::Failed => Phase::Failed,
+            Self::Cancelled => Phase::Cancelled,
+            Self::Interrupted => Phase::Interrupted,
+            Self::Superseded => Phase::Superseded,
+            _ => anyhow::bail!("Job outcome belongs to a different lane"),
+        })
+    }
+}
+
+// Borrow immutable identity from the persisted envelope. Extra historical
+// metadata stays intact, without participating in worker dispatch.
 #[derive(Deserialize)]
-struct Identity<'a> {
-    id: &'a str,
-    root: &'a str,
-    subject: &'a str,
-    lane: &'a str,
-    revision: i64,
-    version: i64,
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Job<'a> {
+    pub id: &'a str,
+    pub root: &'a str,
+    pub subject: &'a str,
+    pub lane: Lane,
+    pub revision: i64,
+    pub version: i64,
+    pub status: Phase,
+    #[serde(default)]
+    pub scratch: bool,
+    objective_version: Option<i64>,
+    outcome: Option<Outcome>,
+}
+
+enum Transition<'a> {
+    Claim,
+    Ready,
+    Complete(&'a Value),
+}
+
+impl<'a> Job<'a> {
+    pub fn read(raw: &'a Value) -> Result<Self> {
+        let key = Self::deserialize(raw).context("Malformed job metadata")?;
+        ensure!(
+            !key.id.is_empty()
+                && !key.root.is_empty()
+                && !key.subject.is_empty()
+                && key.version > 0
+                && key.revision >= key.version,
+            "Invalid job identity"
+        );
+        ensure!(
+            key.status != Phase::Starting || key.lane == Lane::Lean,
+            "Invalid job startup"
+        );
+        if let Some(outcome) = key.outcome {
+            ensure!(
+                outcome.phase(key.lane)? == key.status,
+                "Job outcome mismatch for {}",
+                key.id
+            );
+        }
+        Ok(key)
+    }
+
+    fn next(&self, action: &Transition<'_>) -> Result<Phase> {
+        use Phase::{Queued, Running, Starting};
+        ensure!(self.status.active(), "Job already finished");
+        match (self.status, action) {
+            (Queued, Transition::Claim) => Ok(match self.lane {
+                Lane::Lean => Starting,
+                Lane::Program => Running,
+            }),
+            (Starting, Transition::Ready) => Ok(Running),
+            (_, Transition::Complete(result)) => {
+                let outcome =
+                    Outcome::deserialize(&result["status"]).context("Invalid worker outcome")?;
+                let status = outcome.phase(self.lane)?;
+                ensure!(
+                    status != Phase::Finished || self.status == Running,
+                    "Job has not started"
+                );
+                Ok(status)
+            }
+            _ => anyhow::bail!("Invalid job transition from {:?}", self.status),
+        }
+    }
+}
+
+// Resolve older implicitly local links at the storage boundary. Keep the
+// hashed request intact and check result integrity before attaching roots.
+pub(crate) fn scope_job_links(value: &mut Value, root: &str) -> Result<()> {
+    let bind = |link: &mut Value| -> Result<()> {
+        ensure!(
+            link.is_object() && link.get("root").is_none_or(|v| v == root),
+            "Job reference belongs to another investigation"
+        );
+        link["root"] = json!(root);
+        Ok(())
+    };
+    if let Some(target) = value.get_mut("target").filter(|v| v.is_object()) {
+        bind(target)?;
+    }
+    for field in ["pins", "requires", "reused"] {
+        if let Some(links) = value.get_mut(field).and_then(Value::as_array_mut) {
+            links.iter_mut().try_for_each(bind)?;
+        }
+    }
+    Ok(())
 }
 
 const JOB_COLUMNS: &str = "id,root,subject,version,lane,status,metadata";
-const LATEST: &str = "root=?1 AND subject=?2 AND version=?3 ORDER BY rowid DESC LIMIT 1";
+const LATEST: &str = "root=?1 AND subject=?2 AND version=?3
+    AND json_extract(metadata,'$.scratch') IS NOT 1 ORDER BY rowid DESC LIMIT 1";
 
 enum Detail {
     Metadata,
@@ -30,13 +179,14 @@ enum Detail {
 fn decode_job(row: &Row<'_>) -> Result<(Value, Option<Value>)> {
     let id = row.get_ref("id")?.as_str()?;
     let mut value: Value = serde_json::from_str(row.get_ref("metadata")?.as_str()?)?;
-    let key = Identity::deserialize(&value).context("Malformed job metadata")?;
+    scope_job_links(&mut value, row.get_ref("root")?.as_str()?)?;
+    let key = Job::read(&value)?;
     ensure!(
         key.id == id
             && key.root == row.get_ref("root")?.as_str()?
             && key.subject == row.get_ref("subject")?.as_str()?
             && key.version == row.get::<_, i64>("version")?
-            && key.lane == row.get_ref("lane")?.as_str()?
+            && value["lane"] == row.get_ref("lane")?.as_str()?
             && value["status"] == row.get_ref("status")?.as_str()?,
         "Job metadata mismatch for {id}"
     );
@@ -159,10 +309,16 @@ impl Store {
                 job["id"]
             );
         }
+        ensure!(
+            result.is_some() != super::job_active(&job["status"]),
+            "Job state and result disagree"
+        );
         if let Some(data) = result {
-            let result: Value = self.unpack(data)?;
+            let mut result: Value = self.unpack(data)?;
+            let key = Job::read(&job)?;
+            scope_job_links(&mut result, key.root)?;
             ensure!(
-                result["status"].is_string()
+                Outcome::deserialize(&result["status"])?.phase(key.lane)? == key.status
                     && job.get("outcome").is_none_or(|v| *v == result["status"]),
                 "Job outcome mismatch for {}",
                 job["id"]
@@ -178,6 +334,39 @@ impl Store {
             .context("Unknown job")
     }
 
+    pub fn job_summary(&self, id: &str) -> Result<Value> {
+        self.lookup_job("id=?1", [id], Detail::Metadata)?
+            .context("Unknown job")
+    }
+
+    /// A scoped trial carries its evidence with its immutable request. Load
+    /// it only on the final read, never on each scheduler poll or listing.
+    pub fn receipt(&self, metadata: Value, full: bool) -> Result<Value> {
+        if super::job_active(&metadata["status"]) && !full {
+            return Ok(metadata);
+        }
+        let id = metadata["id"].as_str().context("Missing job ID")?;
+        let mut job = self.job(id, full || metadata["scoped"] == true)?;
+        if job["lane"] == "program" && job["request"].is_object() {
+            let first = &job["request"]["inputs"][0];
+            let scope = job["request"]
+                .get("scope")
+                .or_else(|| first.get("testScope"))
+                .cloned();
+            let witness = first.get("witness").cloned();
+            if !full {
+                job.as_object_mut().unwrap().remove("request");
+            }
+            if let Some(scope) = scope {
+                job["scope"] = scope;
+            }
+            if let Some(witness) = witness {
+                job["witness"] = witness;
+            }
+        }
+        Ok(job)
+    }
+
     pub fn latest(&self, r: &Record) -> Result<Option<Value>> {
         self.lookup_job(LATEST, params![r.root, r.id, r.version], Detail::Metadata)
     }
@@ -186,27 +375,35 @@ impl Store {
         self.lookup_job(LATEST, params![r.root, r.id, r.version], Detail::Output)
     }
 
-    /// A later development check does not erase a successful certificate.
+    /// Development checks preserve the latest certificate. An unsuccessful
+    /// recertification supersedes it, even if a later ordinary check succeeds.
     pub fn certificate(&self, r: &Record, epoch: &str, env: &str) -> Result<Option<Value>> {
         self.lookup_job(
-            "root=?1 AND subject=?2 AND version=?3 AND lane='lean'
+            "rowid=(SELECT rowid FROM jobs
+                    WHERE root=?1 AND subject=?2 AND version=?3 AND lane='lean'
+                      AND json_extract(metadata,'$.scratch') IS NOT 1
+                      AND json_extract(metadata,'$.mode')='certify'
+                      AND json_extract(metadata,'$.epoch')=?4
+                      AND json_extract(metadata,'$.environment')=?5
+                    ORDER BY rowid DESC LIMIT 1)
              AND status='finished' AND result IS NOT NULL
-             AND json_extract(metadata,'$.mode')='certify'
-             AND json_extract(metadata,'$.outcome')='checked'
-             AND json_extract(metadata,'$.epoch')=?4
-             AND json_extract(metadata,'$.environment')=?5
-             ORDER BY rowid DESC LIMIT 1",
+             AND json_extract(metadata,'$.outcome')='checked'",
             params![r.root, r.id, r.version, epoch, env],
             Detail::Full,
         )
     }
 
     pub fn submit(&self, job: &mut Value, req: &Value) -> Result<()> {
-        ensure!(job["status"] == "queued", "Expected a queued job");
+        let root = Job::read(job)?.root.to_owned();
+        scope_job_links(job, &root)?;
+        ensure!(
+            job["status"] == "queued" && job.get("resultHash").is_none(),
+            "Expected a queued job"
+        );
         self.atomic(|| {
             let payload = self.packed(req)?;
             job["inputHash"] = json!(payload_hash(&payload));
-            let key = Identity::deserialize(&*job).context("Malformed job metadata")?;
+            let key = Job::read(job)?;
             self.db.execute(
                 "INSERT INTO jobs(id,root,subject,version,lane,status,metadata,request,result)
                  VALUES(?1,?2,?3,?4,?5,'queued',?6,?7,NULL)",
@@ -215,7 +412,7 @@ impl Store {
                     key.root,
                     key.subject,
                     key.version,
-                    key.lane,
+                    job["lane"].as_str(),
                     job.to_string(),
                     payload
                 ],
@@ -224,7 +421,10 @@ impl Store {
         })
     }
 
-    fn job_event(&self, key: &Identity<'_>, job: &Value) -> Result<()> {
+    fn job_event(&self, key: &Job<'_>, job: &Value) -> Result<()> {
+        if key.scratch {
+            return Ok(());
+        }
         self.event(
             key.root,
             key.subject,
@@ -237,63 +437,68 @@ impl Store {
     }
 
     pub fn mark_running(&self, job: &mut Value) -> Result<()> {
-        self.transition(job, "running", None)
+        self.transition(job, Transition::Ready)
     }
 
     pub fn finish_job(&self, job: &mut Value, result: &Value) -> Result<()> {
-        let outcome = result["status"]
-            .as_str()
-            .context("Missing worker outcome")?;
-        let status = match outcome {
-            "failed" | "cancelled" | "superseded" | "interrupted" => outcome,
-            _ => "finished",
-        };
-        self.transition(job, status, Some(result))
+        self.transition(job, Transition::Complete(result))
     }
 
-    fn transition(&self, job: &mut Value, status: &str, result: Option<&Value>) -> Result<()> {
-        ensure!(super::job_active(&job["status"]), "Job already finished");
-        let previous = job["status"].as_str().context("Missing job status")?;
+    fn transition(&self, job: &mut Value, action: Transition<'_>) -> Result<()> {
+        let before = Job::read(job)?;
+        let status = before.next(&action)?;
         let mut updated = job.clone();
         updated["status"] = json!(status);
         updated["updated"] = json!(now());
         match status {
-            "starting" => updated["starting"] = updated["updated"].clone(),
-            "running" => updated["started"] = updated["updated"].clone(),
+            Phase::Starting => updated["starting"] = updated["updated"].clone(),
+            Phase::Running => updated["started"] = updated["updated"].clone(),
             _ => (),
         }
         self.atomic(|| {
-            let payload = result.map(|v| self.packed(v)).transpose()?;
-            if let (Some(r), Some(data)) = (result, &payload) {
-                updated["outcome"] = r["status"].clone();
-                updated["elapsedMs"] = r["elapsedMs"].clone();
-                updated["resultHash"] = json!(payload_hash(data));
-            }
-            let key = Identity::deserialize(&updated).context("Malformed job metadata")?;
+            // Check the entire submitted identity under the same transaction
+            // as the update. A stale worker cannot replace the environment,
+            // change a target or promote a scratch receipt to a saved proof.
+            ensure!(
+                self.job_summary(before.id)? == *job,
+                "Stale or inconsistent job {}",
+                before.id
+            );
+            let payload = if let Transition::Complete(result) = action {
+                let data = self.packed(result)?;
+                updated["outcome"] = result["status"].clone();
+                updated["elapsedMs"] = result["elapsedMs"].clone();
+                updated["resultHash"] = json!(payload_hash(&data));
+                Some(data)
+            } else {
+                None
+            };
+            let key = Job::read(&updated)?;
             let changed = self.db.execute(
-                "UPDATE jobs SET status=?1, metadata=?2, result=?3
-                 WHERE id=?4 AND root=?5 AND subject=?6 AND version=?7 AND lane=?8
-                   AND json_extract(metadata,'$.revision')=?9 AND status=?10",
+                "UPDATE jobs SET status=?1, metadata=?2, result=?3 WHERE id=?4 AND status=?5",
                 params![
-                    status,
+                    updated["status"].as_str(),
                     updated.to_string(),
                     payload,
                     key.id,
-                    key.root,
-                    key.subject,
-                    key.version,
-                    key.lane,
-                    key.revision,
-                    previous
+                    job["status"].as_str()
                 ],
             )?;
             ensure!(changed == 1, "Unknown or inconsistent job {}", key.id);
-            if status == "finished"
-                && key.lane == "lean"
-                && let Some(version) = updated["objectiveVersion"].as_i64()
-                && matches!(updated["outcome"].as_str(), Some("checked" | "valid"))
+            if !key.scratch
+                && let Some(version) = key.objective_version
+                && let Some(outcome @ (Outcome::Checked | Outcome::Valid)) = key.outcome
+                && let Transition::Complete(result) = action
             {
-                self.seal(key.root, version)?;
+                let hash = result["objectiveHash"]
+                    .as_str()
+                    .context("Missing Lean objective identity")?;
+                self.seal(
+                    key.root,
+                    version,
+                    hash,
+                    key.subject == key.root && outcome == Outcome::Valid,
+                )?;
             }
             self.job_event(&key, &updated)
         })?;
@@ -301,6 +506,19 @@ impl Store {
             .as_object_mut()
             .and_then(|obj| obj.remove("resultHash"));
         *job = updated;
+        Ok(())
+    }
+
+    /// Drive synthetic workers through the same claims as production.
+    #[cfg(test)]
+    pub fn claim_for_test(&self, job: &mut Value) -> Result<()> {
+        let lane = job["lane"].as_str().unwrap();
+        let (mut claimed, _) = self.pick(lane)?.context("No queued job")?;
+        assert_eq!(claimed["id"], job["id"]);
+        if lane == "lean" {
+            self.mark_running(&mut claimed)?;
+        }
+        *job = claimed;
         Ok(())
     }
 
@@ -332,12 +550,7 @@ impl Store {
                 return Err(err);
             }
         };
-        let next = if lane == "lean" {
-            "starting"
-        } else {
-            "running"
-        };
-        self.transition(&mut job, next, None)?;
+        self.transition(&mut job, Transition::Claim)?;
         Ok(Some((job, request)))
     }
 }

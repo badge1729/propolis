@@ -12,13 +12,14 @@ if (($env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE) -notcontains 'AMD
 
 $releases = 'https://github.com/badge1729/propolis/releases'
 if (!$Version -or $Version -eq 'latest') {
-    $response = (Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$releases/latest").BaseResponse
+    $response = (Invoke-WebRequest -UseBasicParsing -Method Head -Uri "$releases/latest" -TimeoutSec 180).BaseResponse
     $uri = if ($response.ResponseUri) { $response.ResponseUri } else { $response.RequestMessage.RequestUri }
     $Version = $uri.Segments[-1]
 }
 if ($Version -cnotmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)$') {
-    throw 'Expected a release version such as v0.3.0.'
+    throw 'Expected a release version such as v0.4.0.'
 }
+if ($env:PROPOLIS_RESOLVE_ONLY -eq '1') { return $Matches[1] }
 $url = "$releases/download/v$($Matches[1])"
 $asset = 'propolis-windows-x86_64.exe'
 if (!$InstallDir) { $InstallDir = Join-Path $HOME '.local\bin' }
@@ -36,29 +37,25 @@ function Get-PropolisDigest([string] $Path) {
 }
 
 try {
-    Invoke-WebRequest -UseBasicParsing -Uri "$url/SHA256SUMS" -OutFile $staged
+    Invoke-WebRequest -UseBasicParsing -Uri "$url/SHA256SUMS" -OutFile $staged -TimeoutSec 180
     $pattern = '^([0-9a-fA-F]{64})  ' + [regex]::Escape($asset) + '$'
     $hashes = @(foreach ($line in [IO.File]::ReadLines($staged)) {
         if ($line -cmatch $pattern) { $Matches[1] }
     })
     if ($hashes.Count -ne 1) { throw "Expected one SHA256SUMS entry for $asset." }
     $expected = $hashes[0]
-    if ([IO.File]::Exists($exe) -and (Get-PropolisDigest $exe) -eq $expected) {
+    if ([IO.File]::Exists($exe)) {
+        if (([IO.File]::GetAttributes($exe) -band [IO.FileAttributes]::ReparsePoint) -or (Get-PropolisDigest $exe) -ne $expected) {
+            throw "A different executable exists at $exe. For v0.4.0 or newer, run propolis update. For older versions use -InstallDir with an empty directory."
+        }
         return $exe
     }
-    Invoke-WebRequest -UseBasicParsing -Uri "$url/$asset" -OutFile $staged
+    Invoke-WebRequest -UseBasicParsing -Uri "$url/$asset" -OutFile $staged -TimeoutSec 180
     if ((Get-PropolisDigest $staged) -ne $expected) {
         throw "SHA-256 mismatch for $asset. Installation cancelled."
     }
-    if ([IO.File]::Exists($exe)) {
-        # Running services retain their old executable until they exit. Reuse
-        # one backup name so repeated updates don't accumulate old versions.
-        $backup = Join-Path $directory '.propolis.exe.previous'
-        [IO.File]::Replace($staged, $exe, $backup)
-        Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue
-    } else {
-        [IO.File]::Move($staged, $exe)
-    }
+    # Move refuses to replace a file created by a concurrent installer.
+    [IO.File]::Move($staged, $exe)
     $exe
 } finally {
     [IO.File]::Delete($staged)

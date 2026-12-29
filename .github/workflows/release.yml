@@ -126,7 +126,16 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS
           test "$(grep -Ec '^[a-f0-9]{64}  [^ ]+$' SHA256SUMS)" -eq "${#assets[@]}"
           sha256sum --check SHA256SUMS
+          notes="../docs/releases/$RELEASE_TAG.md"
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG"
+          {
+            if [[ -f "$notes" ]]; then
+              cat "$notes"
+              printf '\n\n'
+            fi
+            echo "[Installation and quickstart]($base/docs/getting-started.md) · [Agent guide]($base/AGENTS.md)"
+          } > notes.md
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Propolis $RELEASE_TAG" \
-            --notes "[Installation and quickstart]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/getting-started.md) · [Agent guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/AGENTS.md)" \
+            --notes-file notes.md \
             "${assets[@]}" SHA256SUMS

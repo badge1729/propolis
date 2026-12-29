@@ -1,27 +1,127 @@
 # Running Propolis
 
+[Get started](getting-started.md) · [Agent guide](../AGENTS.md) · [Windows viewer](../src/desktop/README.md)
+
 ## CLI reference
 
-In these commands, `DIR` is a trusted project directory and `ROOT` is an investigation UUID. Without `--project`, Propolis finds the nearest Propolis or Lean project, falling back to the current directory.
+Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. Without `--project`, Propolis finds the nearest Propolis or Lean project, falling back to the current directory.
 
 | Command | Purpose |
 | --- | --- |
 | `propolis open "Title" --project DIR` | Create or resume by exact title |
-| `propolis update` | Verify and install the latest release alongside any active services |
-| `propolis request --project DIR -` | Read a single request from stdin |
-| `propolis agent --project DIR --root ROOT --agent NAME` | Send a stream of JSON requests |
-| `propolis list --project DIR` | List investigations |
-| `propolis status --project DIR ROOT` | Read a handoff |
-| `propolis guide` | Print the workflow and examples |
-| `propolis schema` | Print the request schema used by MCP |
-| `propolis serve --project DIR` | Run a foreground service in environments that reap background processes |
-| `propolis stop --project DIR` | Stop that service and cancel outstanding jobs |
+| `propolis sessions` | List running projects, versions and investigations for this installation |
+| `propolis sessions --recent` | Include saved projects without starting any services |
+| `propolis ui` | On Windows x64, follow active work or choose a workspace with Ctrl+O |
+| `propolis ui --auto off` or `propolis ui --auto on` | Disable or re-enable the first agent's automatic viewer launch each Windows sign-in |
+| `propolis ui --project DIR --root ROOT` | Follow one specific investigation through restarts |
+| `propolis list --project DIR` | Find existing investigations |
+| `propolis status --project DIR ROOT` | Read current research context |
+| `propolis request --project DIR -` | Read one JSON request from stdin |
+| `propolis agent --project DIR --root ROOT --agent NAME` | Send one JSON request per line |
+| `propolis finalize '@3' --project DIR --root ROOT` | Certify a saved proof or refutation of the original conjecture and write the Lean file and receipt |
+| `propolis guide` or `propolis schema` | Inspect examples or the request schema |
+| `propolis doctor --project DIR` | Inspect the project, Lean pin, service and local runtimes |
+| `propolis serve --project DIR` | Keep a service running if the shell reaps background processes |
+| `propolis stop --project DIR` | Stop the shared service and cancel outstanding work |
 
-See [Getting started](getting-started.md) for installation, agent setup and a worked example. The [Windows viewer](../src/desktop/README.md) can follow the same project.
+## Share a project service
 
-The CLI starts a service on demand. Idle automatic services exit after 30 minutes. Reopening a project retains records and results. The [Rust library](../src/lib.rs) can own a workspace directly. A persistent `transport::Client` connects to an existing service by default. For startup from an embedding application, pass the trusted CLI path to `Client::with_autostart`.
+The CLI starts one service per persistent project on demand. Automatic services exit after 30 idle minutes. Clients exchange temporary request and reply files with the service. The service opens no network port.
+
+Use the same trusted account. The [viewer](../src/desktop/README.md) and `sessions` list projects this installation started or joined, including projects served by another compatible installation. They keep 24 recent paths plus active projects. Each owner registers independently so a damaged recent list cannot block work. Browsing does not start a worker or keep an idle service alive.
+
+The first successful agent request that identifies an investigation opens one shared Windows viewer per sign-in. If startup fails before the viewer is ready, another request can retry after a minute. Closing it suppresses future automatic launches until the next sign-in. Set `PROPOLIS_NO_UI=1` to keep a particular run headless. Explicit launches and offscreen captures remain available.
+
+- Windows desktop clients and isolated shells share `.propolis/sessions` inside the project. Propolis creates this directory with a protected access list for the current user and checks it before use. It refuses redirected or broadly accessible session directories. The project list lives in a private `.propolis-sessions` folder beside the executable when writable. Otherwise it uses the profile's temporary session directory. If clients cannot share the list, use `propolis ui --project DIR` to connect directly.
+- Linux and macOS clients use `propolis-<uid>` under `$XDG_RUNTIME_DIR` or the temporary directory if unset.
+
+For a separate set of sessions, set `PROPOLIS_WORKSPACE_SESSION_DIR` to a private absolute local directory outside the project (mode `0700` on Unix). Use that same setting for the agent, viewer and updater. Each override isolates both discovery and communication. Updating or rolling back the same executable still requires all its project services to stop, including those using another directory.
+
+- When Windows ties child processes to the launching command, that client waits for other in-flight calls to finish before it exits. For detached jobs (`wait:false`) or work that needs to outlive the shell, run `propolis serve --project DIR` in a persistent terminal.
+- Once the service has started, check `serviceRunning` with `propolis doctor --project DIR` from each client. If the project is locked but the service is unreachable, compare paths and permissions with the original session. Changing the session directory cannot create a second owner.
+
+For the [Rust library](../src/lib.rs), use `Workspace` to own the project or `transport::Client` to join a service. Supply a trusted CLI path to `Client::with_autostart` to enable automatic startup.
+
+## Work on a conjecture
+
+In a new stream, send `{"op":"open","objective":"Title"}` to create or resume by title. Initial `content`, Lean `formal` and `modules` are optional. Share the returned `root`. In a project with multiple investigations, set `--root ROOT` on the client or include `root` on subsequent requests. With a root already selected, send `{}` to resume. An explicit `root` or `open` with an `objective` overrides `--root` for that request only.
+
+`open` never overwrites existing work. Use the supplied Lean target when present. To formalize an existing prose question, read its root statement and use `write` with the returned ID and revision. For example, `{"op":"write","id":"ROOT","revision":1,"formal":"∀ k : Int, (2*k+1)^2 % 8 = 1"}` formalizes the [odd squares example](getting-started.md#resolve-it-in-lean). Study variants in separate statements.
+
+| Request | When to use it |
+| --- | --- |
+| `{}` | Resume the investigation |
+| `{"op":"search"}` | Browse saved records, newest first. Follow `readRequest` for one revision or `pageRequest` for more results |
+| `{"op":"context","id":"@1"}` | Inspect one statement, its dependencies, prior attempts and downstream use |
+| `{"op":"context","id":"@2","review":true}` | Review an attempt and its exact inputs without prior verdicts |
+| `{"op":"read","id":"@2"}` | Read a record. Follow `pageRequest` or `detailRequest` if truncated |
+| `{"op":"write","id":"@2","revision":1,"append":"Checked the base case."}` | Amend a record. On conflict, reread before retrying |
+| `{"op":"search","query":"Nat.add_comm","mathlib":true}` | Look for a declaration in locally available Mathlib sources |
+| `{"op":"schema","for":"run"}` | Inspect the fields for an operation |
+
+Omit `id` and `revision` on `write` to add a record. With a `proves` or `refutes` target, `content` gives a prose argument and `lean` supplies a proof draft.
+
+On edit, send only the fields that changed. For example, `{"op":"write","id":"@5","revision":2,"uses":[{"id":"@3","revision":4}]}` replaces the helper list while preserving the target, assumptions and background. Omit a list to keep it or supply `[]` to clear it. The conclusion has one slot shared by `proves` and `refutes`. For lower-level edits use either a complete `links` array or `addLinks` and `removeLinks` separately from the shortcuts.
+
+Work areas are optional. A new record inherits the most specific area shared by its labeled inputs. For example, inputs from `Graph theory / Packing` and `Graph theory / Covering` give the result the area `Graph theory`. Background references guide placement only when no input has a label. Unrelated areas leave the record unassigned. Set `area` to choose a different topic or `""` to leave it unassigned. Edits keep the existing area unless you change it.
+
+Follow an area's `contextRequest` to see its subareas. An area filter on `context`, `search` or `library` includes descendants and ignores case and extra whitespace. Only a spaced slash creates a subarea, so `Z/nZ` stays together.
+
+| What the author means | Field | Effect |
+| --- | --- | --- |
+| My conclusion relies on this work | `uses` in prose | A change to the evidence flags the conclusion and its dependents for review. |
+| My Lean code needs these declarations | `uses` in Lean | Includes definitions and, for proofs, helper proofs in dependency order. |
+| My argument assumes these statements | `requires` | A Lean check proves an implication. |
+| My program reads these records | `inputs` | Supplies exact snapshots on stdin, in the order listed. |
+| This inspired the approach | `related` | Keeps a reference without propagating staleness. |
+
+For example, after saving a successful experiment as `@1`, write a note that relies on its result.
+
+```jsonl
+{"op":"write","title":"Cases checked","content":"The identity holds for n from 0 through 11.","uses":[{"id":"@1","revision":1}]}
+```
+
+If the experiment changes or runs again, review the note. An independent Lean proof can cite the note as `related`. Prose `uses` and the existing `inputs` spelling both return `rel:"input"` on reads. When converting a note into Lean, replace its evidence links with the actual formal dependencies and keep any background separately.
+
+Pass the returned `pin` unchanged, as in `"uses":[{"root":"ROOT","id":"@1","revision":2}]`. A pin for a different investigation is rejected. Within the selected investigation you can also specify ID and revision alone. Material shortcuts accept a bare ID only on version 1. An explicit `links` entry without a revision selects the current head. Changing the only text of a claim, even a document title, invalidates its dependents.
+
+For independent review, include the candidate's `revision` with `review:true`. Follow the returned requests to keep the same evidence and omit authorship and verdict metadata across pages. Review shows the target and premises. Only completed, current runs supply output. The saved prose and program output can still contain names or conclusions.
+
+Follow the `pageRequest` from a search. If the ranking changes between pages, use the returned `restartRequest` to avoid skipping or duplicating results.
+
+## Follow teammates
+
+Keep one `propolis agent` or MCP process open for a sequence of requests. Follow `proofsRequest` or send `{"op":"search","kind":"proof"}` to browse declarations with checked proofs first. Add `query` to find a theorem by name or type. Each signature comes from the target and ordered premises. For long types follow the detailed `readRequest`. A draft signature helps other agents coordinate. To reuse a checked theorem, include the returned `pin` in `uses` and call its `name` in Lean.
+
+Give each contributor a distinct `--agent NAME`. Live reads and writes can show recent `team` entries with a `readRequest` for each saved revision. For the full list of saved records, follow `browseRequest` from context. Use the IDs Propolis returns.
+
+To wait for new work, send the returned `eventsRequest`. It waits up to ten seconds for an edit or job update anywhere in the investigation. Follow the event feed's `nextRequest` to continue from the last event, even after an empty reply. Set `waitMs` to `0` for an immediate reply. Record events link to the saved revision and job events link to the exact run or check. A context refresh with `since` summarizes changes and offers `eventsRequest` from that same starting cursor for the full log. Use it when `changesTruncated` is true.
+
+## Run an experiment
+
+Check `doctor` for Python, JavaScript, Rust, shell, SymPy, Sage, PARI/GP and Z3. Install only what the investigation needs. Set `PROPOLIS_PYTHON` to choose a Python interpreter. Try an inline program with `{"op":"run","scratch":true,"python":"print(1**2 > 1)"}`.
+
+To keep a reproducible test case, save its program, scope and a non-null JSON `witness` of at most 4,096 encoded bytes. Put the tested statement first in `inputs`. The program receives a JSON array on stdin. The first snapshot includes `witness` and `testScope`. PARI/GP and Z3 take self-contained source only, so choose a different runtime for tests that read inputs.
+
+```jsonl
+{"op":"open","objective":"When does squaring increase a natural number?"}
+{"op":"write","title":"Strict increase","formal":"∀ n : Nat, n < n ^ 2"}
+{"op":"run","inputs":["@1"],"scope":"Check the boundary n = 1","witness":{"n":1},"python":"import json, sys\ns = json.load(sys.stdin)[0]\nn = s['witness']['n']\nprint(s['formal'], n, n**2)"}
+{"op":"write","id":"@1","revision":1,"formal":"∀ n : Nat, 2 ≤ n → n < n ^ 2"}
+{"op":"run","id":"@2","revision":1,"against":2}
+```
+
+These lines assume a fresh investigation. The final request creates a new program using revision 2 of the original statement. Check whether the witness still applies. Here the values are still equal, but the revised hypothesis excludes 1. Experiments supply evidence and never establish a formal verdict.
 
 ## Verify a result
+
+After changing a helper's tactics, check or finalize the **consumer**. For example, if `@7` uses `@6` which uses `@2`, write the new body of `@2` and send `{"op":"check","id":"@7","revision":1}` with the current revision. Propolis refreshes the inherited helper pins on that path and checks the assembled source in one job. No intermediate checks are needed.
+
+Use the returned revision for the next edit or export. A refresh records new revisions, preserves the authors and leaves unrelated branches alone. Intermediate proofs get no independent verdict from the combined check. Changed statements, premises, definitions, theorem names or dependency lists require explicit review, even when another agent already updated an intermediate helper. Historical records and exports stay fixed.
+
+An edit returns the IDs it newly marked stale in `invalidated`. If the list exceeds the reply budget, `invalidatedCount` reports its size. Use `context` with the edited ID to inspect downstream work. For a Lean error in a helper, `source` and `revision` identify the input to inspect. Follow `detailRequest` for the complete diagnostic.
+
+An investigation stays open through exploration, written arguments and ordinary Lean checks. **Resolution requires a fresh Lean certificate for the full root statement or its negation.** The root reports `replayed` for a proof and `refuted` for a refutation. These statuses on a helper describe that helper alone.
 
 For a formal check, prepare Lean in the trusted project. This reuses an installed compiler or installs the selected toolchain via [Elan](https://github.com/leanprover/elan). Installing Elan itself needs `curl` and `tar`. Existing `lean-toolchain` pins take precedence over the [built-in default](../lean-toolchain). Build any dependencies of your Lake project first.
 
@@ -30,15 +130,77 @@ propolis setup lean --project DIR
 propolis doctor --check --project DIR
 ```
 
-The check certifies an in-memory proof about odd squares. Use `propolis demo` to see the exported Lean source. Python 3, Node.js, Rust and shell experiments require their respective runtimes. Set `PROPOLIS_PYTHON` to select an interpreter.
+The check certifies an in-memory proof about odd squares. Use `propolis demo` to see the exported Lean source. For your own proof, send these lines to `propolis agent --project DIR`. Substitute the returned `root` UUID for `ROOT` and the first completed check's `job.id` for `JOB`.
 
-A finished experiment supplies evidence. A successful statement check validates the proposition's form. For a proof, inspect the target, direction, assumptions and `verification.root`. Certification replays the assembled module in a fresh process. Recheck a proof after a service restart before exporting it.
+```jsonl
+{"op":"open","objective":"Reflexivity","formal":"∀ n : Nat, n = n"}
+{"op":"check","root":"ROOT","proves":"ROOT","lean":"intro n","scratch":true}
+{"op":"check","root":"ROOT","proves":"ROOT","lean":"intro n\nrfl","scratch":true,"compareTo":"JOB"}
+{"op":"write","root":"ROOT","proves":"ROOT","name":"nat_reflexivity","lean":"intro n\nrfl"}
+```
+
+- Scratch runs and checks keep a job receipt without creating a record, pinning a target or publishing a verdict. `compareTo` requires a finished proof check against the same target revision, assumptions and Lean environment. `check.delta` compares rendered goals and errors. Goals can disappear after a syntax error.
+- A statement check validates the proposition's form. For a saved proof, inspect the target, direction, assumptions and `check.verification.root`. A proof with `requires` establishes an implication. To finish it, use the implication and proofs of its premises as `uses` in a new check.
+- For a side theorem, in-memory project or source-only response, use `check` with the saved proof's `id`, `revision` and `certify:true`, then `export` with that ID and revision. Recertify after a service restart or a change in the Lean environment.
+
+## Finalize a proof
+
+Compare the formal claim with the opening question. Follow `originalRequest` when present. Check the definitions, domains, quantifiers and assumptions yourself. Lean checks the formal proposition and cannot judge whether it captures the prose.
+
+In a persistent project, give `finalize` the saved **proof ID**. Use `proves` to target the root or `refutes` to prove its negation. Discharge all extra premises. The example above creates `@1` in a fresh investigation. Use the ID your write returned.
+
+A saved root draft can return a ready-to-send `finishRequest` with the exact revision. Resuming with `{}` also offers this request when a candidate is available. In memory it requests certification, followed by `export` via `solutions[].nextRequest`. A proposed request carries no verdict.
+
+The first formalization of a prose question needs no extra step. Replacing a formal target, even after clearing it, requires explicit acceptance before checking an unconditional root proof. Review the change and its dependencies before sending `{"op":"check","root":"ROOT","id":"ROOT","revision":2,"pin":true}` with the actual ID and current revision. This seals the target. If the opening question already contained a formal statement, a different target can be certified and exported separately but cannot pass `finalize` or resolve the original. Use scratch checks to explore drafts first.
+
+```sh
+propolis finalize '@1' --project DIR
+```
+
+Add `--root UUID` when the project has multiple investigations. The command selects the current revision and waits for certification. Use `--revision 1` to require a particular revision. For a large proof, `--timeout-ms` sets the Lean execution limit.
+
+An agent connected to the investigation can follow the saved proof’s `finishRequest` or send the same request directly.
+
+```jsonl
+{"op":"finalize","id":"@1","revision":1}
+```
+
+A successful reply has `status:"finalized"`, a `verdict` of `replayed` or `refuted`, and two absolute paths under `dist/propolis/<theorem>-<digest>/`.
+
+- `file` points to `Proof.lean`. It contains the exact module replayed by Lean, with imported modules, definitions and helper proofs from transitive `uses` links in dependency order. External imports still require the corresponding Lean project and packages.
+- `receipt` points to `Proof.json`. Compare `originalObjective` with `acceptedObjective`. `verification.objectiveStatus` distinguishes `original`, `firstFormalization` and `revised`. The receipt also records the proof revision, inputs, theorem name, toolchain, axioms and source digest.
+
+The receipt’s `inputs` list includes every helper supplied to Lean. When available, `proofTrace` identifies the proof in `subject` and the local records reachable from its type and proof term in `inputs`. Each `edges` pair lists the consumer ID first and its dependency ID second. For example, `["@5","@3"]` means `@5` uses `@3`. Imported library declarations are outside this trace. If `complete` is false, some local references could not be mapped to records. The [proof map](../src/desktop/README.md#trace-a-result-on-the-map) uses this same evidence automatically.
+
+A failed check produces no new files. Repeating a successful request reuses identical files and preserves local edits. A changed receipt creates a separate directory.
+
+Build dependencies before certification. The verifier rejects newer local sources and source hashes that disagree with available Lake build traces. In `verification.importCheck`, compare `projectModules` with `sourceTimesChecked` and `sourceHashesChecked` to see coverage. Without a matching build record, a preserved timestamp can hide changes. Rebuild from clean sources, including external dependencies, for reproducibility.
+
+## Follow a job
+
+After 60 seconds without a Lean job the service releases its idle compiler. The next Lean request starts it again. Saved work and verification status remain available in the same service.
+
+Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself.
+
+- If the job is active, keep sending the returned `next` request until it finishes. Resubmitting the original request can duplicate work.
+- Immediate and deferred results use the same bounded format for saved work and scratch trials. Follow `pageRequest` for more output. Use `{"op":"job","root":"ROOT","job":"JOB","detail":true}` for the full request and result or `{"op":"cancel","root":"ROOT","job":"JOB"}` to cancel one job. A mismatched root is rejected. A finished job can still report proof errors.
+- If a job was superseded, inspect the current inputs. If a reply is lost, the service may already have saved the edit or started the job. Propolis never automatically resubmits a claimed request. Query `{"op":"jobs"}` and check the saved records before retrying.
 
 ## Back up and upgrade
 
-Use `propolis update` for a standard installation. Each running service keeps its current executable until it exits. If an older service does not recognize `open`, let active jobs finish before restarting it.
+Stop the project service after outstanding work finishes. Before opening an older workspace, copy the whole project, including `.propolis`, legacy `.propolis/objects`, any `.propolis-workspace` directory, Lean sources, manifests and toolchain pin. Exclude temporary `.propolis/sessions` channels. The first writer upgrades older databases to schema 5 in one transaction. Older binaries may require the original backup.
 
-Stop the project service before copying the whole project, including `.propolis`, any `.propolis-workspace` directory, Lean source, manifests and toolchain pin. Keep the database and its objects together. Back up before opening an older Rust workspace. Schema upgrades run on first open. Restart services after replacing the binary.
+The upgrade rechecks legacy dependencies, including those in schema 4 previews. A correction appends a revision and marks affected deductions stale. Inspect the changed claim before updating its pins. Historical revisions remain available. Older titles are preserved when their authorship is unknown.
+
+For a pre-0.4 installation or an earlier preview, use the old executable to stop its services. Install the new executable in an empty directory with `--install-dir DIR` on Unix or `-InstallDir DIR` in PowerShell. Keep the old executable with your backup.
+
+`propolis update` checks GitHub and installs a newer published release. An equal or newer local build stays in place. To choose a specific release from v0.4.0 onward, use `propolis update --version X.Y.Z`.
+
+The updater verifies the download and its version before contacting any services. It checks the projects in this installation's session directory, then retires idle automatic services. A busy project blocks the switch. Let its work finish and retry. For a foreground `serve`, stop it explicitly after the work finishes. Close older services that predate the project list with their original executable. The next project request starts the updated service. Restart long-lived agents or MCP clients to load the new executable.
+
+`propolis update --rollback` restores the previous executable offline after checking the backup against its receipt. This leaves project data and schema versions untouched. A newer schema can require the newer executable.
+
+An older seal has no record of the imported definitions at the time of sealing. Compare the original question, saved target and current imports before accepting them with `{"op":"check","id":"ROOT","revision":1,"pin":true}`, using the actual root ID and current revision. This establishes a baseline from now on. A later change to a sealed dependency blocks publication. Restore the original imports or study the changed claim separately.
 
 ### Older notebooks
 

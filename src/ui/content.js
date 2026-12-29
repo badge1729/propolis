@@ -1,64 +1,119 @@
+import {Marked,renderToString} from './typeset.js';
+
 export const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-// Tokenize the source once. Record references navigate within this snapshot
-// only. Keep powers like x**2 and identifiers like x_n intact.
-function inline(line,byId){
-  const tokens=/`([^`]+)`|\$[^$]*\$|(?<![\p{ID_Continue}*])\*\*(?!\s)([^*]+)(?<!\s)\*\*(?![\p{ID_Continue}*])|(?<![\p{ID_Continue}@])@[1-9]\d*(?![\p{ID_Continue}@])/gu;
-  let html='',last=0;
-  for(const match of line.matchAll(tokens)){
-    const [raw,code,bold]=match;
-    html+=esc(line.slice(last,match.index));
-    if(code)html+='<code>'+esc(code)+'</code>';
-    else if(bold)html+='<strong>'+esc(bold)+'</strong>';
-    else if(raw.startsWith('@')&&byId?.has(raw)){
-      const title=byId.get(raw).title;
-      const label='Open '+raw+(title?' · '+String(title).slice(0,140):'');
-      html+='<button type="button" class="record-ref" data-act="inspect" data-id="'+raw+
-        '" aria-label="'+esc(label)+'" title="'+esc(label)+'">'+raw+'</button>';
-    }else html+=esc(raw);
-    last=match.index+raw.length;
-  }
-  return html+esc(line.slice(last));
+export function button(action,caption,label,kind='plain',id='',revision){
+  const pin=revision?` data-revision="${esc(revision)}"`:'';
+  return `<button type="button" class="${kind}" data-act="${action}" data-id="${esc(id)}"${pin} title="${esc(label)}" aria-label="${esc(label)}">${caption}</button>`;
 }
 
-// A deliberately small prose format. No raw markup, external links or embeds.
-export function prose(text,byId){
+// Only the saved revision can name the evidence. A later head may have
+// a different title, kind or claim even when it shares the same ID.
+export function referenceButton({id,revision},head,kind,caption,sidebarTitle){
+  const current=!revision||revision===head?.revision;
+  const name=current&&(sidebarTitle||head?.title)||(head?.isRoot?'Objective':sidebarTitle?'Earlier revision':id);
+  const label=['Open '+(sidebarTitle?name:id),revision&&'Revision '+revision,!sidebarTitle&&current&&head?.title?.slice(0,140),
+    !current&&head&&'Current revision '+head.revision].filter(Boolean).join(' · ');
+  const body=caption?caption(esc(name),current):esc(name)+(revision?' · r'+esc(revision):'');
+  return button(revision?'pinned':'inspect',body,label,kind,id,revision);
+}
+
+// Math must be tokenized before Markdown can consume its backslashes,
+// exponents, alignment rows or references. Code spans and fences stay literal.
+const display=/^ {0,3}(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n|$)/;
+const inline=/^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$(?![\s$])((?:\\[^\n]|[^\\$\n])+?)(?<!\s)\$(?!\d))/;
+function formula(source,pattern){
+  const m=pattern.exec(source);
+  if(m)return {type:'formula',raw:m[0],text:m.slice(1).find(Boolean).trim(),display:!!(m[1]||m[2])};
+}
+const markdown=new Marked({extensions:[
+  {name:'display',level:'block',start:s=>s.search(/(?:^|\n) {0,3}(?:\$\$|\\\[)/),
+    tokenizer:s=>formula(s,display)},
+  {name:'formula',level:'inline',start:s=>s.search(/\$|\\[[(]/),
+    tokenizer(s,tokens){
+      // x**2 and a*b are common in math notes.
+      if(s[0]==='*'&&/[\p{ID_Continue})\]]$/u.test(tokens.at(-1)?.raw||'')){
+        const raw=s.startsWith('**')?'**':'*';
+        return {type:'text',raw,text:raw};
+      }
+      return formula(s,inline);
+    }}
+]});
+
+function typeset({text,display,raw}){
+  try{
+    if(text&&text.length<=6000){
+      const markup=renderToString(text,{output:'mathml',displayMode:display,trust:false,
+        throwOnError:true,strict:'ignore',maxExpand:500,maxSize:12});
+      return display?'<span class="equation">'+markup+'</span>':markup;
+    }
+  }catch{
+    // A partial or unsupported expression must not hide the surrounding note.
+  }
+  return '<code class="formula-source">'+esc(raw.trim())+'</code>';
+}
+
+// Only emit our own elements. Source HTML, links and images are inert text.
+// Never substitute record buttons into an expression, code or generated HTML.
+function renderTokens(tokens,reference=esc){
+  const render=rows=>renderTokens(rows,reference);
+  const cell=(tag,c)=>'<'+tag+'>'+render(c.tokens)+'</'+tag+'>';
+  return tokens.map((t,i)=>{
+    switch(t.type){
+      case 'space':case 'def':return '';
+      case 'formula':return typeset(t);
+      case 'text':return t.tokens?render(t.tokens):reference(t.text);
+      case 'escape':return esc(t.text);
+      case 'br':return '<br>';
+      case 'hr':return '<hr>';
+      case 'checkbox':return t.checked?'☑ ':'☐ ';
+      case 'codespan':return '<code>'+esc(t.text)+'</code>';
+      case 'code':return '<pre>'+esc(t.text)+'</pre>';
+      case 'heading':return cell(t.depth<=2?'h2':'h3',t);
+      case 'paragraph':return cell('p',t);
+      case 'em':case 'strong':case 'del':case 'blockquote':return cell(t.type,t);
+      case 'list':{
+        const tag=t.ordered?'ol':'ul';
+        // Markdown treats a switch from "1." to "2)" as a new list.
+        // Keep neighboring cases together and preserve skipped numbers.
+        const same=other=>other?.type==='list'&&other.ordered===t.ordered;
+        const rows=t.items.map(item=>{
+          const number=t.ordered&&/^\s*(\d{1,9})/.exec(item.raw)?.[1];
+          return '<li'+(number?' value="'+number+'"':'')+'>'+render(item.tokens)+'</li>';
+        }).join('\n');
+        return (same(tokens[i-1])?'\n':'<'+tag+'>')+rows+(same(tokens[i+1])?'':'</'+tag+'>');
+      }
+      case 'table':{
+        const row=(tag,cells)=>'<tr>'+cells.map(c=>cell(tag,c)).join('')+'</tr>';
+        return '<div class="table-scroll"><table><thead>'+row('th',t.header)+'</thead><tbody>'+
+          t.rows.map(cells=>row('td',cells)).join('')+'</tbody></table></div>';
+      }
+      default:return esc(t.raw);
+    }
+  }).join('');
+}
+
+export function headingText(text){
+  if(text.length>2000)return esc(text);
+  try{return renderTokens(markdown.Lexer.lexInline(text.replace(/^#{1,6}\s+/,''),markdown.defaults))}
+  catch{return esc(text)}
+}
+
+export function prose(text,byId,links=[],title=''){
   const source=String(text??'').replace(/\r\n?/g,'\n');
-  if(source.length>180000)return '<div class="prose"><p>'+esc(source)+'</p></div>';
-  const lines=source.split('\n'),blocks=[];
-  let group='',rows=[];
-  function flush(){
-    if(rows.length)blocks.push('<'+group+'>'+rows.join('\n')+'</'+group+'>');
-    rows=[];
-  }
-  for(let i=0;i<lines.length;i++){
-    const line=lines[i],trim=line.trim();
-    if(!trim){flush();continue}
-    if(trim.startsWith('```')||trim==='$$'||trim==='\\['){
-      flush();
-      const code=trim.startsWith('```'),end=code?'```':trim==='$$'?'$$':'\\]';
-      const start=code?i+1:i;
-      while(++i<lines.length&&lines[i].trim()!==end){}
-      const body=esc(lines.slice(start,code?i:i+1).join('\n'));
-      blocks.push(code?'<pre>'+body+'</pre>':'<p>'+body+'</p>');
-      continue;
-    }
-    const marker=/^(#{1,3}|[-*]|\d{1,9}[.)])[ \t]+/.exec(line);
-    const prefix=marker?.[1],body=inline(line.slice(marker?.[0].length??0),byId);
-    if(prefix?.startsWith('#')){
-      flush();
-      blocks.push(prefix==='###'?'<h3>'+body+'</h3>':'<h2>'+body+'</h2>');
-      continue;
-    }
-    const next=!prefix?'p':prefix.length===1?'ul':'ol';
-    if(group!==next)flush();
-    group=next;
-    // Preserve the agent's numbering, including omitted cases.
-    const value=next==='ol'?' value="'+prefix.slice(0,-1)+'"':'';
-    rows.push(next==='p'?body:'<li'+value+'>'+body+'</li>');
-  }
-  flush();
-  return '<div class="prose">'+blocks.join('')+'</div>';
+  const plain=()=>'<div class="prose"><p>'+esc(source)+'</p></div>';
+  if(source.length>180000)return plain();
+  // Prefer the material pin over a newer background citation.
+  const pins=new Map();
+  for(const link of links)if(link.rel!=='related'||!pins.has(link.id))pins.set(link.id,link);
+  const reference=s=>esc(s).replace(/(?<![\p{ID_Continue}@])@[1-9]\d*(?![\p{ID_Continue}@])/gu,id=>
+    byId?.has(id)?referenceButton(pins.get(id)??{id},byId.get(id),'record-ref',()=>id):id);
+  try{
+    const tokens=markdown.lexer(source);
+    const first=tokens[0];
+    if(first?.type==='heading'&&first.text===title.replace(/^#{1,6}\s+/,''))tokens.shift();
+    return '<div class="prose">'+renderTokens(tokens,reference)+'</div>';
+  }catch{return plain()}
 }
 
 // Search the original strings, then escape both the matches and their context.
@@ -101,7 +156,7 @@ const rustKeywords=new Set('fn mod impl pub self Self super crate mut ref enum t
 // Keep block comment depth across lines, including Lean's nested comments.
 // Never run syntax or search substitutions over emitted HTML.
 export function highlighter(kind){
-  const lean=kind==='lean'||kind==='draft',js=kind==='javascript'||kind==='rust';
+  const lean=kind==='lean',js=kind==='javascript'||kind==='rust';
   if(!lean&&!js&&!['python','shell'].includes(kind))return esc;
   const common=/"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|\p{ID_Start}[\p{ID_Continue}']*|\d+(?:\.\d+)?|:=|=>|->|[→←↔∀∃∧∨¬≠≤≥∈ℕℤℚℝℂ]/u;
   const token=new RegExp((lean?/--.*|\/-/:js?/\/\/.*|\/\*|`(?:[^`\\]|\\.)*`?/:/#.*/).source+'|'+common.source,'gu');

@@ -1,11 +1,17 @@
 const ok=new Set(['replayed','checked','certified','proved','refuted']);
 const pending=new Set(['checking','running','pending','queued','starting']);
-const problem=new Set(['failed','open','repair','error','stale','limited','interrupted','timeout','blocked','conflict','cancelled']);
+const problem=new Set(['failed','repair','error','stale','limited','interrupted','timeout','blocked','conflict','cancelled']);
 const failed=new Set(['failed','repair','stale','error','blocked','conflict']);
 
 export function stage(item){
   if(item.stale)return 'stale';
-  return pending.has(item.status)&&pending.has(item.jobStage)?item.jobStage:item.status;
+  if(problem.has(item.validation))return item.validation;
+  // Older services reported ordinary replays without a list of decisive proofs.
+  if(item.isRoot&&(item.status==='replayed'||item.status==='refuted')){
+    if(item.revised||!item.proofs?.length)return 'open';
+    return item.status==='replayed'?'proved':'refuted';
+  }
+  return pending.has(item.status)&&pending.has(item.job?.status)?item.job.status:item.status;
 }
 export const verified=status=>ok.has(status)||status==='completed';
 export const inProgress=status=>pending.has(status);
@@ -28,25 +34,39 @@ export function diagnostics(item){
   return [...new Set(messages.filter(Boolean))].join('\n');
 }
 
+export function statusGroup(item){
+  const status=stage(item);
+  if(problem.has(status)||item.warning)return 'Needs attention';
+  if(pending.has(status))return 'In progress';
+  if(status==='open')return 'Open';
+  if(ok.has(status))return 'Checked';
+  if(item.previouslyChecked)return 'Earlier checks';
+  if(status==='conditional')return 'Conditional';
+  return 'Other';
+}
+
+const statementOrder=new Intl.Collator('en',{numeric:true});
 export function activitySummary(items){
-  const counts=new Map(),attention=[],running=[];
+  const counts=new Map(),attention=[],running=[],open=[];
   let checked=0;
   for(const item of items){
     if(item.agent)counts.set(item.agent,(counts.get(item.agent)??0)+1);
-    if(item.stale||problem.has(item.status)||item.result?.warning)attention.push(item);
-    else if(pending.has(item.status))running.push(item);
-    else if(ok.has(item.status))checked++;
+    switch(statusGroup(item)){
+      case 'Needs attention':attention.push(item);break;
+      case 'In progress':running.push(item);break;
+      case 'Open':if(!item.isRoot)open.push(item);break;
+      case 'Checked':checked++;break;
+    }
   }
-  return {checked,running,attention,counts};
+  // Edits change activity order. Keep the picker in creation order.
+  open.sort((a,b)=>statementOrder.compare(a.id,b.id));
+  return {checked,running,attention,open,counts};
 }
 
-// A notebook mirrors an attempt's draft. Editing the attempt changes only
-// one record, even when both appear in the new snapshot.
 export function changedDocuments(previous,items){
   return items.filter(item=>{
     const old=previous.byId.get(item.id);
-    if(!old||item.revision!==old.revision)return true;
-    return item.kind!=='draft'&&item.content!==old.content;
+    return !old||old.revision!==item.revision;
   });
 }
 
@@ -54,36 +74,19 @@ const date=value=>Date.parse(value)||0;
 export function activityEvents(data,{items,byId}){
   const seen=new Set();
   const stream=(data.events??[]).map(e=>{
-    const item=byId.get(e.file||e.id);
-    if(item&&e.kind!=='job'&&e.at===item.updated)seen.add(item);
-    // The event stores its historical title. Clicking it opens today's head.
-    return {item,who:e.agent||item?.agent,at:e.at,status:e.status||e.type||'Updated',
-      title:e.title||item?.title||e.reason};
+    const item=byId.get(e.id);
+    if(item&&e.kind!=='job'&&e.updated===item.updated)seen.add(item);
+    // The event belongs to a saved revision, even when that record has
+    // since acquired a different title or kind.
+    const historical=e.revision&&item&&e.revision!==item.revision;
+    return {item,id:e.id,revision:e.revision,who:e.agent||(historical?null:item?.agent),
+      at:e.updated,status:e.status||e.type||'Updated',
+      title:e.title||(historical?e.id:item?.title)||e.reason};
   });
   for(const item of items)if(!seen.has(item)){
-    stream.push({item,who:item.agent,at:item.updated,status:item.revision>1?'Updated':'Added',title:item.title});
+    stream.push({item,id:item.id,revision:item.revision,who:item.agent,at:item.updated,status:item.revision>1?'Updated':'Added',title:item.title});
   }
   return stream.reverse().sort((a,b)=>date(b.at)-date(a.at));
-}
-
-// The service and read-only observer both send propolis/2 projections.
-// Rust resolves pin validity, proof authority and legacy imports before the
-// renderer sees them. Never infer mathematical validity from revision numbers.
-function documents(data){
-  const byId=new Map();
-  function add(item){
-    if(item.stale||item.status==='stale'){
-      item.stale=true;
-      item.status='stale';
-    }
-    if(item.stale||item.check?.revision!=null&&item.check.revision!==item.revision)delete item.check;
-    byId.set(item.id,item);
-  }
-  for(const item of data.items??[])add({...item});
-  for(const book of data.notebooks??[]){
-    add({...book,kind:'draft',title:book.title||book.goal,content:book.draft??'',prose:book.content});
-  }
-  return byId;
 }
 
 // Merge relations only at the same pin. A historical lead and a current
@@ -92,14 +95,15 @@ function dependencies(items,byId){
   const inputs=new Map(),uses=new Map(items.map(i=>[i.id,[]]));
   for(const item of items){
     const refs=new Map(),sources=new Set();
-    for(const {id,revision,rel,changed,stale:outdated} of item.from??[]){
+    for(const pin of item.links??[]){
+      const {id,revision,version,rel,changed,pinned,stale:outdated}=pin;
       if(!id||id===item.id)continue;
       const stale=!!outdated||!byId.has(id);
-      const key=JSON.stringify([id,revision,stale,!!changed]);
+      const key=JSON.stringify([id,revision,version,stale,!!changed,!!pinned]);
       const prior=refs.get(key);
       if(prior){
         if(rel)prior.rel=[prior.rel,rel].filter(Boolean).join(' · ');
-      }else refs.set(key,{id,revision,rel,changed,stale});
+      }else refs.set(key,{...pin,stale});
       if(!stale)sources.add(id);
     }
     inputs.set(item.id,[...refs.values()]);
@@ -108,23 +112,10 @@ function dependencies(items,byId){
   return {inputs,uses};
 }
 
-// A proof of ¬P or Q → P must never be presented as establishing P.
-function attachPropositions(items,byId){
-  for(const proof of items){
-    if(proof.type!=='proof'||proof.stale||!proof.conclusion||proof.conclusion.stale)continue;
-    const goal=byId.get(proof.conclusion.id);
-    const required=(proof.from??[]).filter(l=>l.rel==='requires').map(l=>!l.stale&&byId.get(l.id)?.research);
-    if(!goal?.research||required.some(p=>!p))continue;
-    const target=proof.conclusion.rel==='refutes'?'¬ (\n'+goal.research+'\n)':goal.research;
-    proof.proposition=required.map(p=>'(\n'+p+'\n) →\n').join('')+target;
-    if(goal.draftId===proof.id&&proof.proposition!==goal.research)goal.draftTarget=proof.proposition;
-  }
-}
-
 export function graph(data){
-  const byId=documents(data);
-  const items=[...byId.values()].sort((a,b)=>date(b.updated)-date(a.updated)||(b.sequence??0)-(a.sequence??0));
+  const items=data.records.map(row=>({...row,isRoot:row.id===data.root}));
+  items.sort((a,b)=>date(b.updated)-date(a.updated)||(b.sequence??0)-(a.sequence??0));
+  const byId=new Map(items.map(i=>[i.id,i]));
   const {inputs,uses}=dependencies(items,byId);
-  attachPropositions(items,byId);
-  return {items,byId,inputs,uses,goals:items.filter(i=>i.kind==='draft')};
+  return {items,byId,inputs,uses,goals:items.filter(i=>i.kind==='statement')};
 }

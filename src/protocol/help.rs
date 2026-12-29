@@ -11,16 +11,16 @@ pub fn schema() -> Value {
         "op":{"type":"string","default":"context","examples":PRIMARY}
     });
     for (op, fields) in [
-        (Op::Context, "root agent area id budget detail"),
+        (Op::Open, "objective"),
+        (Op::Context, "root agent area id budget detail review"),
         (Op::Schema, "for"),
-        (Op::Search, "query"),
+        (Op::Search, "query mathlib"),
         (
             Op::Write,
-            "objective title kind role content related inputs formal proves lean",
+            "title kind content uses requires related inputs formal proves refutes lean revision append",
         ),
-        (Op::Edit, "revision append"),
-        (Op::Run, "python"),
-        (Op::Check, "certify"),
+        (Op::Run, "python scratch"),
+        (Op::Check, "certify compareTo"),
     ] {
         for key in fields.split_whitespace() {
             properties[key] = SPECS[&op]["properties"][key].clone();
@@ -28,7 +28,7 @@ pub fn schema() -> Value {
     }
     json!({
         "type":"object",
-        "description":"Send {} to resume or {\"op\":\"open\",\"objective\":\"...\"} to create or join by title. Use {\"op\":\"guide\"} for examples or {\"op\":\"schema\",\"for\":\"write\"} for all fields of an operation.",
+        "description":format!("Send {{}} to resume or open by title. {} Use finalize on the saved proof ID. Ask for guide or schema for examples and fields.", super::COMPLETION),
         "properties":properties,
         "additionalProperties":true
     })
@@ -39,21 +39,26 @@ pub fn guide() -> Value {
     json!({
         "operations":PRIMARY,"kinds":PRIMITIVES,
         "workflow":[
-            "Send {} to resume, or open with an objective to join by exact title. Share a root per conjecture. Follow an area's contextRequest before adding work.",
-            "Use a stable agent name and a specific title. Link related work with related and dependencies with inputs. Update the area's handoff by id and revision.",
-            "Run only trusted code. Programs and Lean have local privileges. Validate statements with check. Certify proofs before export and inspect the target and assumptions.",
-            "For options send {\"op\":\"schema\",\"for\":\"write\"}. In this example replace ROOT, IDs and revisions with returned values. Confirm results before recording them."
+            "With --root, resume with {}. Otherwise open by exact title and use the returned root on subsequent requests.",
+            super::COMPLETION,
+            "Explore freely. Once the claim is clear, write formal on the root using its id and revision. Compare definitions, hypotheses and quantifiers with revision 1. A proof sketch, experiment or checked lemma is partial progress.",
+            "Follow team entries or send {\"op\":\"search\"} to browse saved work. Use readRequest for exact revisions. Follow pageRequest for more or restartRequest if results moved. Use eventsRequest and then nextRequest for the full change feed.",
+            "Focus context on a statement ID to see dependencies, attempts and evidence. For independent review, supply the candidate id, revision and review:true. Follow the returned redacted reads for more.",
+            "Use scratch:true for trial runs and checks. Programs and Lean run with your local privileges. If work is pending, follow next instead of resubmitting.",
+            crate::WRITING_HINT,
+            "Search with kind:proof for Lean names and signatures. Put a checked hit's pin in uses and call its name in Lean. Reserve related for background, requires for assumptions and inputs for program data.",
+            "Edit with write, id and revision. Each supplied link field replaces its group. Omit unchanged groups. After changing a helper body, check or finalize the consumer directly. Propolis refreshes compatible pins and checks the chain together. Review changed statements and definitions explicitly.",
+            "Save a named Lean proof with proves or refutes pointing to the root. Follow finishRequest to certify it and return the file and receipt. In memory, check with certify:true and export. An explicitly accepted revision of a different formal conjecture cannot resolve the original."
         ],
         "examples":[
-            {"op":"write","agent":"lead","objective":"Consecutive sums","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
-            {"op":"write","root":"ROOT","agent":"lead","area":"Pairing","role":"approach","title":"Group the two copies of n","content":"Expand 2*n and reassociate.","related":["ROOT"]},
-            {"op":"run","root":"ROOT","agent":"lab","title":"Test twelve sums","related":["@1"],"python":"print(all(n+(n+1) == 2*n+1 for n in range(12)))"},
-            {"op":"write","root":"ROOT","agent":"lab","role":"handoff","title":"Prove the identity","related":["@1"],"inputs":["@2"],"content":"The first twelve cases agree. Prove the general case by regrouping."},
-            {"op":"context","root":"ROOT","area":"Pairing"},
-            {"op":"check","root":"ROOT","agent":"algebra","title":"Expand and reassociate","proves":"ROOT","related":["@1"],"content":"intro n\nrw [Nat.two_mul, Nat.add_assoc]","certify":true},
-            {"op":"export","root":"ROOT","id":"@4","revision":1},
-            {"op":"edit","root":"ROOT","agent":"algebra","id":"@3","revision":1,"title":"Review the identity","content":"Review the target and assumptions of @4.","related":["@4"]}
-        ]
+            {"op":"open","objective":"Consecutive sums","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
+            {"op":"run","title":"Check the first twelve cases","scope":"0 through 11","python":"print(all(n+(n+1) == 2*n+1 for n in range(12)))"},
+            {"op":"write","title":"Consecutive sums through n = 11","area":"Arithmetic","content":"**Tested range** $0 ≤ n ≤ 11$\n\nEvery tested sum equals $2n+1$. Try reassociating for general $n$.","uses":["@1"]},
+            {"op":"context","id":"ROOT"},
+            {"op":"write","proves":"ROOT","name":"consecutive_sum","related":["@2"],"lean":"intro n\nrw [Nat.two_mul, Nat.add_assoc]"},
+            {"op":"finalize","id":"@3","revision":1}
+        ],
+        "placeholders":"This example starts in an empty project. Replace ROOT, local IDs and revisions with the values returned by Propolis."
     })
 }
 
@@ -63,8 +68,11 @@ pub fn guide() -> Value {
 ///
 /// Returns the request error or failed proof if any step cannot be verified.
 pub fn demo(w: &Workspace) -> Result<Value> {
+    // The ordinary client wait can expire during a cold compiler start.
+    // The in-memory demo needs a final result before dropping its workspace.
+    const WAIT_MS: u64 = crate::lean::DEFAULT_TIME + 30_000;
     let problem = w.handle(json!({
-        "op":"write", "objective":"Odd squares modulo eight", "agent":"lead",
+        "op":"open", "objective":"Odd squares modulo eight", "agent":"lead",
         "formal":"∀ k : Nat, (2*k+1)^2 % 8 = 1"
     }))?;
     let root = &problem["root"];
@@ -78,7 +86,7 @@ pub fn demo(w: &Workspace) -> Result<Value> {
     }))?;
     let proof = w.handle(json!({
         "op":"check", "root":root, "agent":"parity", "title":"Even consecutive factors",
-        "name":"consecutive_even", "proves":parity["id"],
+        "name":"consecutive_even", "proves":parity["id"], "waitMs":WAIT_MS,
         "content":"intro k\nrw [Nat.mul_mod]\nby_cases h : k % 2 = 0\n· simp [h]\n· have hs : (k+1) % 2 = 0 := by omega\n  simp [hs]"
     }))?;
     ensure!(
@@ -87,7 +95,7 @@ pub fn demo(w: &Workspace) -> Result<Value> {
     );
     let result = w.handle(json!({
         "op":"check", "root":root, "agent":"lead", "title":"Combine the two results",
-        "proves":root, "uses":[algebra["id"],proof["id"]], "certify":true,
+        "proves":root, "uses":[algebra["id"],proof["id"]], "certify":true, "waitMs":WAIT_MS,
         "content":"intro k\nrw [odd_expand k]\nhave h := consecutive_even k\nomega"
     }))?;
     ensure!(

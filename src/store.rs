@@ -1,13 +1,17 @@
-//! Only the service has a write handle. Publish blobs before their DB references.
+//! Only the service has a write handle. Records, jobs and objects commit together.
+mod catalog;
+pub(crate) use catalog::Investigation;
 mod jobs;
+pub(crate) use jobs::{Job, Lane, Phase, job_active, scope_job_links};
+mod objective;
 mod objects;
-#[cfg(any(windows, test))]
 mod observe;
+mod projection;
 mod schema;
 #[cfg(test)]
 mod tests;
 
-use crate::{Record, digest};
+use crate::{Kind, Record, digest};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use rusqlite::{Connection, Row, params};
@@ -17,23 +21,61 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn job_active(status: &Value) -> bool {
-    matches!(status.as_str(), Some("running" | "starting" | "queued"))
+const FOCUS: &str = "
+    SELECT ?2 UNION
+    SELECT subject FROM head_inputs WHERE root=?1 AND input=?2 AND verdict=1";
+
+// Validation also needs direct non-material references. Read only the
+// subject's links. Never walk chains of soft references.
+const SUBJECT_LINKS: &str = "
+    UNION SELECT json_extract(link.value,'$.id')
+      FROM heads h CROSS JOIN records r USING(root,id,revision)
+      CROSS JOIN json_each(coalesce(h.preview,r.data),'$.links') link
+      WHERE h.root=?1 AND h.id=?2";
+
+// Changing a version can affect every material dependent, including proofs
+// of that statement. New links do not invalidate their unrelated users.
+const CHANGE: &str = "
+    WITH RECURSIVE affected(id) AS (
+        SELECT ?2
+        UNION
+        SELECT i.subject FROM affected a CROSS JOIN head_inputs i
+          ON i.root=?1 AND i.input=a.id
+    )
+    SELECT id FROM affected
+    UNION SELECT value FROM json_each(?3)";
+
+// UNION deduplicates shared inputs and terminates cycles. Use the selected
+// IDs to drive both indexed lookups, preserving the same order as heads().
+fn dependency_sql(seed: &str, links: &str) -> String {
+    format!(
+        "WITH RECURSIVE selected(id) AS (
+               {seed}
+               UNION
+               SELECT i.input FROM selected s CROSS JOIN head_inputs i
+                 WHERE i.root=?1 AND i.subject=s.id
+             )
+             SELECT r.root, r.id, r.revision, r.version, r.data
+             FROM (SELECT id FROM selected {links}) s
+             CROSS JOIN heads h ON h.root=?1 AND h.id=s.id
+             CROSS JOIN records r ON r.root=h.root AND r.id=h.id AND r.revision=h.revision
+             ORDER BY r.rowid"
+    )
 }
 
 pub(crate) struct Store {
     db: Connection,
-    blobs: Option<PathBuf>,
+    legacy_objects: Option<PathBuf>,
     _lock: Option<File>,
 }
 
 impl Store {
     pub fn open(project: &Path, memory: bool) -> Result<Self> {
-        let (db, blobs, lock) = if memory {
+        let (db, legacy_objects, lock) = if memory {
             (Connection::open_in_memory()?, None, None)
         } else {
             let dir = project.join(".propolis");
-            fs::create_dir_all(dir.join("objects"))?;
+            fs::create_dir_all(&dir)?;
             // Keep a new local database out of the surrounding project's Git history.
             if !dir.join("workspace.sqlite3").try_exists()? {
                 match File::create_new(dir.join(".gitignore")) {
@@ -58,7 +100,7 @@ impl Store {
         };
         let store = Self {
             db,
-            blobs,
+            legacy_objects,
             _lock: lock,
         };
         store.initialize()?;
@@ -81,11 +123,36 @@ impl Store {
         Ok(value)
     }
 
-    fn seal(&self, root: &str, version: i64) -> Result<()> {
+    fn seal(&self, root: &str, version: i64, hash: &str, explicit_pin: bool) -> Result<()> {
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Lean objective identity"
+        );
         self.db.execute(
-            "INSERT OR IGNORE INTO sealed(root,version) VALUES(?1,?2)",
-            params![root, version],
+            "INSERT INTO sealed(root,version,objective_hash) VALUES(?1,?2,?3)
+             ON CONFLICT(root,version) DO UPDATE SET objective_hash=excluded.objective_hash
+             WHERE sealed.objective_hash IS NULL AND ?4",
+            params![root, version, hash, explicit_pin],
         )?;
+        self.verify_objective(root, version, hash)
+    }
+
+    pub fn verify_objective(&self, root: &str, version: i64, hash: &str) -> Result<()> {
+        let sealed: Option<String> = self
+            .db
+            .query_row(
+                "SELECT objective_hash FROM sealed WHERE root=?1 AND version=?2",
+                params![root, version],
+                |row| row.get(0),
+            )
+            .context("Missing objective seal")?;
+        let expected = sealed.context(
+            "This older seal lacks a Lean objective hash. Review the statement and its imports, then check the root with pin:true.",
+        )?;
+        ensure!(
+            expected == hash,
+            "The Lean objective or one of its definitions changed. Restore the original imports or start a new investigation."
+        );
         Ok(())
     }
 
@@ -109,7 +176,7 @@ impl Store {
                 "INSERT INTO records(root,id,revision,version,data) VALUES(?1,?2,?3,?4,?5)",
                 params![r.root, r.id, r.revision, r.version, data],
             )?;
-            self.advance_head(r)?;
+            self.advance_head(r, &data)?;
             self.index_inputs(r)?;
             self.event(&r.root, &r.id, r.revision, json!({
                 "agent":r.agent, "status":action, "kind":r.kind, "title":r.title, "updated":r.updated,
@@ -117,16 +184,19 @@ impl Store {
         })
     }
 
-    fn advance_head(&self, r: &Record) -> Result<()> {
+    fn advance_head(&self, r: &Record, data: &str) -> Result<()> {
+        let preview = Self::preview(r, data)?;
+        let objective = (r.id == r.root).then(|| r.title.trim());
         if r.revision == 1 {
             self.db.execute(
-                "INSERT INTO heads(root,id,revision) VALUES(?1,?2,?3)",
-                params![r.root, r.id, r.revision],
+                "INSERT INTO heads(root,id,revision,area,preview,objective) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![r.root, r.id, r.revision, r.area, preview, objective],
             )?;
         } else {
             let changed = self.db.execute(
-                "UPDATE heads SET revision=?3 WHERE root=?1 AND id=?2 AND revision=?3-1",
-                params![r.root, r.id, r.revision],
+                "UPDATE heads SET revision=?3, area=?4, preview=?5, objective=?6
+                 WHERE root=?1 AND id=?2 AND revision=?3-1",
+                params![r.root, r.id, r.revision, r.area, preview, objective],
             )?;
             ensure!(changed == 1, "Missing previous revision for {}", r.id);
             self.db.execute(
@@ -142,7 +212,7 @@ impl Store {
             "INSERT OR IGNORE INTO head_inputs(root,subject,input,verdict) VALUES(?1,?2,?3,?4)",
         )?;
         for link in r.live_inputs() {
-            let verdict = r.kind == "proof" && link.is_conclusion();
+            let verdict = r.kind == Kind::Proof && link.is_conclusion();
             insert.execute(params![r.root, r.id, link.id, verdict])?;
         }
         Ok(())
@@ -176,6 +246,7 @@ impl Store {
                     && v["revision"] == row.get::<_, i64>(2)?,
                 "Event identity mismatch at sequence {seq}"
             );
+            crate::model::present_kind(&mut v);
             v["seq"] = json!(seq);
             out.push(v);
         }
@@ -221,10 +292,6 @@ impl Store {
         Ok("@1".into())
     }
 
-    pub fn catalog(&self) -> Result<Vec<Record>> {
-        self.head_records("h.id=h.root", [])
-    }
-
     pub fn heads(&self, root: &str) -> Result<Vec<Record>> {
         self.head_records("h.root=?1", [root])
     }
@@ -247,12 +314,26 @@ impl Store {
     /// Include proofs of the requested goal, then follow dependencies only
     /// forward. A premise's other proofs cannot affect the selected verdict.
     pub fn focused(&self, root: &str, id: &str) -> Result<Vec<Record>> {
-        self.dependencies(
-            root,
-            "SELECT ?2 UNION
-            SELECT subject FROM head_inputs WHERE root=?1 AND input=?2 AND verdict=1",
-            id,
-        )
+        self.records(&dependency_sql(FOCUS, ""), params![root, id])
+    }
+
+    /// Labels leave versions unchanged. Validate direct links and keep the
+    /// goal's proof verdict without visiting downstream consumers.
+    pub fn for_metadata(&self, root: &str, id: &str) -> Result<Vec<Record>> {
+        self.records(&dependency_sql(FOCUS, SUBJECT_LINKS), params![root, id])
+    }
+
+    /// Load the old graph needed to compute exactly which dependents become
+    /// stale, plus prerequisites of added pins (including restored pins).
+    pub fn for_change(&self, root: &str, id: &str, added: &[&str]) -> Result<Vec<Record>> {
+        // Clearing the objective's proposition makes its frozen definitions
+        // live again. Their own prerequisites must be present for validation.
+        let sql = if root == id {
+            dependency_sql(&format!("{CHANGE}{SUBJECT_LINKS}"), "")
+        } else {
+            dependency_sql(CHANGE, SUBJECT_LINKS)
+        };
+        self.records(&sql, params![root, id, serde_json::to_string(added)?])
     }
 
     /// Resolve links and their current prerequisites without loading unrelated
@@ -261,30 +342,9 @@ impl Store {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        self.dependencies(
-            root,
-            "SELECT value FROM json_each(?2)",
-            &serde_json::to_string(ids)?,
-        )
-    }
-
-    fn dependencies(&self, root: &str, seed: &'static str, ids: &str) -> Result<Vec<Record>> {
-        // UNION deduplicates shared inputs (and breaks cycles). Drive both
-        // lookups from this set, preserving the same ordering as heads().
         self.records(
-            &format!(
-                "WITH RECURSIVE selected(id) AS (
-               {seed}
-               UNION
-               SELECT i.input FROM selected s CROSS JOIN head_inputs i
-                 WHERE i.root=?1 AND i.subject=s.id
-             )
-             SELECT r.root, r.id, r.revision, r.version, r.data FROM selected s
-             CROSS JOIN heads h ON h.root=?1 AND h.id=s.id
-             CROSS JOIN records r ON r.root=h.root AND r.id=h.id AND r.revision=h.revision
-             ORDER BY r.rowid"
-            ),
-            params![root, ids],
+            &dependency_sql("SELECT value FROM json_each(?2)", ""),
+            params![root, serde_json::to_string(ids)?],
         )
     }
 

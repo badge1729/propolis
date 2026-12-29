@@ -9,7 +9,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version) version=${2:?Missing release version} ;;
         --install-dir) directory=${2:?Missing install directory} ;;
-        *) fail "Usage: sh install.sh [--version v0.3.0] [--install-dir DIR]" ;;
+        *) fail "Usage: sh install.sh [--version v0.4.0] [--install-dir DIR]" ;;
     esac
     shift 2
 done
@@ -26,14 +26,15 @@ case "$(uname -m)" in
 esac
 asset=propolis-$os-$arch
 releases=https://github.com/badge1729/propolis/releases
-fetch() { curl -fsSL --proto '=https' --retry 2 "$@"; }
+fetch() { curl -q -fsSL --proto '=https' --max-time 180 --retry 2 "$@"; }
 if [ "$version" = latest ]; then
     location=$(fetch --head -o /dev/null -w '%{url_effective}' "$releases/latest")
     version=${location##*/}
 fi
 version=${version#v}
-case "$version" in *[!0-9.]*) fail 'Expected a release version such as v0.3.0.' ;; esac
-printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail 'Expected a release version such as v0.3.0.'
+case "$version" in *[!0-9.]*) fail 'Expected a release version such as v0.4.0.' ;; esac
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail 'Expected a release version such as v0.4.0.'
+if [ "${PROPOLIS_RESOLVE_ONLY:-}" = 1 ]; then printf '%s\n' "$version"; exit 0; fi
 url=$releases/download/v$version
 
 checksum() {
@@ -58,12 +59,15 @@ trap 'exit 1' INT TERM HUP
 fetch -o "$staged" "$url/SHA256SUMS"
 expected=$(awk -v name="$asset" 'substr($0,65)=="  "name {print substr($0,1,64)}' "$staged")
 [ "${#expected}" = 64 ] || fail "Expected one SHA256SUMS entry for $asset."
-if [ ! -f "$exe" ] || [ "$(checksum "$exe")" != "$expected" ]; then
+if [ -f "$exe" ]; then
+    [ "$(checksum "$exe")" = "$expected" ] ||
+        fail "A different executable exists at $exe. For v0.4.0 or newer, run propolis update. For older versions use --install-dir with an empty directory."
+    if [ ! -x "$exe" ]; then chmod 755 "$exe"; fi
+else
     fetch -o "$staged" "$url/$asset"
     [ "$(checksum "$staged")" = "$expected" ] || fail "SHA-256 mismatch for $asset. Installation cancelled."
     chmod 755 "$staged"
-    mv -f "$staged" "$exe"
-elif [ ! -x "$exe" ]; then
-    chmod 755 "$exe"
+    # Publish without replacing a concurrent install. The trap drops the staging link.
+    ln "$staged" "$exe" || fail "Cannot install at $exe. Check for a concurrent installation."
 fi
 printf '%s\n' "$exe"

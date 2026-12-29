@@ -3,17 +3,19 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, TcpStream},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Command, Output, Stdio},
-    time::Duration,
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 const EXE: &str = env!("CARGO_BIN_EXE_propolis");
 
 struct Project {
     _temp: tempfile::TempDir,
+    exe: PathBuf,
     project: PathBuf,
     sessions: PathBuf,
 }
@@ -23,15 +25,17 @@ impl Project {
         let project = temp.path().join("Proofs α β");
         fs::create_dir(&project).unwrap();
         Self {
+            exe: PathBuf::from(EXE),
             project,
-            sessions: temp.path().join("registry"),
+            sessions: temp.path().join("private sessions α"),
             _temp: temp,
         }
     }
 
     fn cli(&self) -> Command {
-        let mut cmd = Command::new(EXE);
-        cmd.env("PROPOLIS_WORKSPACE_SESSION_DIR", &self.sessions)
+        let mut cmd = Command::new(&self.exe);
+        cmd.env("PROPOLIS_NO_UI", "1")
+            .env("PROPOLIS_WORKSPACE_SESSION_DIR", &self.sessions)
             .arg("--project")
             .arg(&self.project);
         cmd
@@ -39,6 +43,101 @@ impl Project {
     fn run(&self, args: &[&str]) -> Value {
         let output = self.cli().args(args).output().unwrap();
         success_json(&output)
+    }
+    fn request(&self, request: Value) -> Value {
+        self.run(&["request", &request.to_string()])
+    }
+    fn spawn_agent(&self, name: &str, request: Value) -> Child {
+        let cwd = self._temp.path().join(name);
+        fs::create_dir(&cwd).unwrap();
+        self.cli()
+            .current_dir(cwd)
+            .args(["--agent", name, "request", &request.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+    // The client waits for the result. Release the program by removing "ready".
+    fn waiting_run(&self, root: &Value) -> Child {
+        let mut child = self.spawn_agent(
+            "long-run",
+            json!({
+                "op":"run", "root":root, "timeoutMs":30000, "waitMs":60000,
+                "python":r#"from pathlib import Path
+import time
+ready = Path("ready")
+ready.touch()
+while ready.exists():
+    time.sleep(0.01)
+print("done")"#
+            }),
+        );
+        let start = Instant::now();
+        while !self.project.join("ready").exists() {
+            if child.try_wait().unwrap().is_some() {
+                panic!(
+                    "program failed to start: {:?}",
+                    child.wait_with_output().unwrap()
+                );
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "program never started"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        child
+    }
+    fn marker_path(&self) -> PathBuf {
+        let mut markers = fs::read_dir(&self.sessions)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "propolis"));
+        let path = markers.next().expect("missing service marker");
+        assert!(markers.next().is_none(), "multiple service markers");
+        path
+    }
+    fn history_path(&self) -> PathBuf {
+        let project = propolis::transport::project_path(&self.project).unwrap();
+        fs::read_dir(&self.sessions)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|p| {
+                p.extension().is_some_and(|ext| ext == "projects")
+                    && serde_json::from_slice::<Vec<PathBuf>>(&fs::read(p).unwrap())
+                        .is_ok_and(|paths| paths.contains(&project))
+            })
+            .expect("missing project history")
+    }
+    fn instance(&self) -> Uuid {
+        let marker: Value = serde_json::from_slice(&fs::read(self.marker_path()).unwrap()).unwrap();
+        assert!(marker["api"].is_u64());
+        assert_eq!(
+            marker["project"],
+            json!(propolis::transport::project_path(&self.project).unwrap())
+        );
+        assert!(marker.get("port").is_none());
+        serde_json::from_value(marker["instance"].clone()).unwrap()
+    }
+    fn assert_no_channels(&self) {
+        for item in fs::read_dir(&self.sessions).unwrap() {
+            let path = item.unwrap().path();
+            assert!(
+                path.is_file()
+                    && matches!(
+                        path.extension().and_then(|ext| ext.to_str()),
+                        Some("projects" | "lock")
+                    ),
+                "unexpected channel {path:?}"
+            );
+        }
+    }
+    fn reject(&self, args: &[&str]) {
+        let output = self.cli().args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["status"], "error", "{reply}");
     }
 }
 
@@ -87,6 +186,151 @@ fn lines(command: &mut Command, stdin: impl AsRef<[u8]>) -> Vec<Value> {
 }
 
 #[test]
+fn inventory_distinguishes_saved_projects_without_restarting_services() {
+    let p = Project::new();
+    assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
+    assert!(!p.project.join(".propolis").exists());
+    let first = p.run(&["open", "Question"]);
+    assert_eq!(first["writingHint"], propolis::WRITING_HINT);
+    assert!(p.request(json!({})).get("writingHint").is_none());
+    let second = p.run(&["open", "Different question"]);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        assert_eq!(
+            first["uiArgs"],
+            json!(["ui", "--project", first["project"], "--root", first["root"]])
+        );
+        assert!(std::path::Path::new(first["executable"].as_str().unwrap()).is_file());
+    }
+    let instance = p.instance();
+    let inventory = p.run(&["sessions"]);
+    let projects = inventory["sessions"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["project"], first["project"]);
+    assert_eq!(projects[0]["status"], "running");
+    assert_eq!(projects[0]["automatic"], true);
+    assert_eq!(projects[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(projects[0]["investigations"][0]["id"], second["root"]);
+    assert_eq!(p.instance(), instance);
+    p.run(&["stop"]);
+    assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
+    let saved = p.run(&["sessions", "--recent"]);
+    assert_eq!(saved["sessions"][0]["status"], "saved");
+    assert_eq!(
+        saved["sessions"][0]["investigations"],
+        projects[0]["investigations"]
+    );
+    p.assert_no_channels();
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_and_an_agent_can_spell_the_same_installation_differently() {
+    let mut p = Project::new();
+    let bin = p._temp.path().join("Application");
+    fs::create_dir(&bin).unwrap();
+    p.exe = bin.join("propolis.exe");
+    fs::copy(EXE, &p.exe).unwrap();
+    let root = p.run(&["open", "Shared"])["root"].clone();
+    let owner = p.instance();
+    let alternate = p._temp.path().join("application");
+    if !alternate.is_dir() {
+        return;
+    } // Case-sensitive filesystem.
+    p.exe = alternate.join("propolis.exe");
+    p.project = p._temp.path().join("proofs α β");
+    let inventory = p.run(&["sessions"]);
+    assert_eq!(inventory["sessions"][0]["investigations"][0]["id"], root);
+    assert_eq!(p.run(&["open", "Shared"])["root"], root);
+    assert_eq!(p.instance(), owner);
+    p.run(&["stop"]);
+    p.run(&["open", "Shared"]);
+    assert_eq!(
+        p.run(&["sessions", "--recent"])["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+// A trailing byte changes the checksum without changing the test client's
+// behavior. Do not modify signed Mach-O images on Apple platforms.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
+    use sha2::{Digest, Sha256};
+    let mut p = Project::new();
+    let dir = p._temp.path().join("test installation");
+    fs::create_dir(&dir).unwrap();
+    p.exe = dir.join(format!("propolis{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(EXE, &p.exe).unwrap();
+    let previous = dir.join(".propolis.previous");
+    fs::copy(&p.exe, &previous).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&previous)
+        .unwrap()
+        .write_all(b"1")
+        .unwrap();
+    let hash = |path: &std::path::Path| hex::encode(Sha256::digest(fs::read(path).unwrap()));
+    let (before, after) = (hash(&p.exe), hash(&previous));
+    fs::write(dir.join(".propolis.rollback"), format!("{after} {before}")).unwrap();
+
+    // Share the same private session directory with another installation.
+    let mut other = Project::new();
+    other.sessions.clone_from(&p.sessions);
+    let unrelated = other.run(&["open", "Unrelated"]);
+    let root = p.run(&["open", "Personal"])["root"].clone();
+    let mut idle = Project::new();
+    idle.exe.clone_from(&p.exe);
+    idle.sessions.clone_from(&p.sessions);
+    idle.run(&["open", "Idle"]);
+    let update = ["update", "--rollback"];
+    // A different agent host sees no projects, yet it would replace the
+    // same executable. It must refuse activation without signalling either
+    // owner, even if the local startup gate and recent list are unrelated.
+    let mut hidden = Project::new();
+    hidden.exe.clone_from(&p.exe);
+    assert_eq!(hidden.run(&["sessions"])["sessions"], json!([]));
+    let refused = hidden.cli().args(update).output().unwrap();
+    assert!(!refused.status.success());
+    let reply: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert!(
+        reply["error"].as_str().unwrap().contains("Another session"),
+        "{reply}"
+    );
+    assert_eq!(hash(&p.exe), before);
+    assert_eq!(hash(&previous), after);
+    assert_eq!(p.run(&["list"])["investigations"][0]["id"], root);
+    let slow = p.waiting_run(&root);
+    // A missing history entry must not hide the busy owner from the updater.
+    fs::write(p.history_path(), "[]").unwrap();
+    p.reject(&update);
+    assert_eq!(hash(&p.exe), before);
+    assert_eq!(
+        p.run(&["sessions"])["sessions"].as_array().unwrap().len(),
+        2
+    );
+    fs::remove_file(p.project.join("ready")).unwrap();
+    let done = success_json(&slow.wait_with_output().unwrap());
+    assert_eq!(done["result"]["output"].as_str().unwrap().trim(), "done");
+    let result = p.run(&update);
+    assert_eq!(result["status"], "rolled-back");
+    assert_eq!(result["drained"].as_array().unwrap().len(), 2);
+    assert_eq!(hash(&p.exe), after);
+    assert_eq!(hash(&previous), before);
+    assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
+    assert_eq!(
+        other.run(&["sessions"])["sessions"][0]["investigations"][0]["id"],
+        unrelated["root"]
+    );
+    assert_eq!(p.run(&["open", "Personal"])["root"], root);
+    let saved = p.request(json!({"op":"read","id":done["id"]}));
+    assert_eq!(saved["result"], done["result"]);
+}
+
+#[test]
 fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
     let mut p = Project::new();
     p.project = p.project.join("Fresh investigation");
@@ -97,11 +341,15 @@ fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
     assert!(p.project.join(".propolis/workspace.sqlite3").is_file());
     assert!(p.project.join(".propolis/.gitignore").is_file());
     assert!(!p.project.join("lean-toolchain").exists());
-    assert_eq!(first["project"], p.project.to_str().unwrap());
+    assert_eq!(
+        first["project"],
+        json!(propolis::transport::project_path(&p.project).unwrap())
+    );
     let root = first["root"].as_str().unwrap();
     assert_ne!(p.run(&["open", "A separate project"])["root"], root);
     let mut agent = Command::new(EXE);
     agent
+        .env("PROPOLIS_NO_UI", "1")
         .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
         .args(
             first["agentArgs"]
@@ -113,14 +361,14 @@ fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
         .args(["--agent", "planner"]);
     let replies = lines(
         &mut agent,
-        r#"{"op":"write","area":"Parity","role":"handoff","content":"Find an even factor."}"#,
+        r#"{"op":"write","area":"Parity","content":"Find an even factor."}"#,
     );
     assert_eq!(replies[0]["root"], root);
     assert_eq!(replies[0]["agent"], "planner");
     p.run(&["stop"]);
     let second = p.run(&["open", "Odd squares"]);
     assert_eq!(second["root"], root);
-    assert_eq!(second["areas"][0]["handoff"], replies[0]["id"]);
+    assert_eq!(second["areas"][0]["records"], 1);
     let read = p.run(&["request", "--root", root, r#"{"op":"read","id":"@1"}"#]);
     assert_eq!(read["content"], "Find an even factor.");
     assert_eq!(
@@ -130,7 +378,192 @@ fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
 }
 
 #[test]
-fn getting_started_walkthrough_gives_a_new_agent_a_handoff() {
+fn finalize_checks_the_selected_objective_and_revision_before_queueing() {
+    let p = Project::new();
+    let opened = p.request(json!({"op":"open","objective":"Identity","formal":"True"}));
+    let root = opened["root"].as_str().unwrap();
+    p.request(json!({"op":"write","formal":"1 = 1"}));
+    p.request(json!({"op":"write","proves":"@1","lean":"rfl"}));
+    p.request(json!({"op":"write","proves":root,"requires":["@1"],"lean":"intro h\ntrivial"}));
+    p.request(json!({"op":"write","refutes":root,"requires":["@1"],"lean":"intro h"}));
+    p.request(json!({"op":"write","proves":root,"lean":"trivial"}));
+    p.request(json!({"op":"write","id":"@5","revision":1,"title":"Final proof"}));
+    for id in ["@1", "@2", "@3", "@4"] {
+        p.reject(&["finalize", id]);
+    }
+    p.reject(&["finalize", "@5", "--revision", "1"]);
+    p.reject(&["--memory", "finalize", "@5"]);
+    p.request(json!({"op":"write","lean":"def answer := 1"}));
+    p.request(json!({"op":"write","proves":root,"uses":["@6"],"lean":"trivial"}));
+    p.request(json!({"op":"write","id":"@6","revision":1,"lean":"def answer := 2"}));
+    p.reject(&["finalize", "@7"]);
+    let other = p.run(&["open", "Another investigation"]);
+    p.reject(&["finalize", "@5"]);
+    p.reject(&["finalize", "@5", "--root", other["root"].as_str().unwrap()]);
+    assert_eq!(
+        p.request(json!({"op":"jobs","root":root}))["jobs"],
+        json!([])
+    );
+    assert!(!p.project.join("dist").exists());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean toolchain"]
+fn finalize_a_refutation_of_a_question_first_opened_in_prose() {
+    let p = Project::new();
+    let opening = p.request(json!({"op":"open","objective":"Is every natural number zero?"}));
+    let root = &opening["root"];
+    p.request(json!({"op":"write","id":root,"revision":1,"formal":"∀ n : Nat, n = 0"}));
+    let proof = p.request(json!({
+        "op":"check","refutes":{"id":root,"revision":2},"name":"not_all_zero",
+        "lean":"intro h\nexact Nat.one_ne_zero (h 1)","waitMs":120000
+    }));
+    assert_eq!(proof["status"], "refuted", "{proof}");
+    let pending = p.request(json!({}));
+    assert_eq!(pending["status"], "open");
+    assert!(pending["solutions"].is_null());
+    assert_eq!(pending["finishRequest"], proof["finishRequest"]);
+    let done = p.request(pending["finishRequest"].clone());
+    assert_eq!(done["status"], "finalized");
+    assert_eq!(done["verdict"], "refuted");
+    assert_eq!(done["verification"]["direction"], "refutes");
+    assert_eq!(
+        done["verification"]["objectiveStatus"],
+        "firstFormalization"
+    );
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(done["receipt"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(receipt["status"], "refuted");
+    assert!(
+        fs::read_to_string(done["file"].as_str().unwrap())
+            .unwrap()
+            .contains("not_all_zero")
+    );
+    let resolved = p.request(json!({}));
+    assert_eq!(resolved["status"], "refuted");
+    assert_eq!(resolved["solutions"][0]["status"], "refuted");
+    assert!(resolved.get("finishRequest").is_none());
+    let frame = p.request(json!({"op":"snapshot"}));
+    let goal = frame["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == *root)
+        .unwrap();
+    assert_eq!(goal["status"], "refuted");
+    assert_eq!(goal["proofs"], json!(["@1"]));
+    p.run(&["stop"]);
+    let reopened = p.request(json!({}));
+    assert_eq!(reopened["status"], "open");
+    assert_eq!(reopened["finishRequest"], pending["finishRequest"]);
+    assert!(reopened["solutions"].is_null());
+}
+
+#[test]
+#[ignore = "requires the pinned Lean toolchain"]
+fn finalize_certifies_the_exact_file_with_transitive_lean_inputs() {
+    use sha2::{Digest, Sha256};
+
+    let p = Project::new();
+    let opened = p.request(json!({
+        "op":"open","objective":"Adding zero","formal":"∀ n : Nat, n + 0 = n"
+    }));
+    let root = opened["root"].as_str().unwrap();
+    p.request(json!({"op":"write","lean":"import Std\ndef step (n : Nat) := n + 0"}));
+    p.request(json!({"op":"write","formal":"∀ n : Nat, step n = n","uses":["@1"]}));
+    p.request(json!({"op":"write","name":"step_eq","proves":"@2","lean":"intro n\nrfl"}));
+    p.request(
+        json!({"op":"write","lean":"theorem unused_step : step 0 = 0 := by rfl","uses":["@1"]}),
+    );
+    p.request(json!({
+        "op":"write","name":"adding_zero","proves":root,"uses":["@3","@4"],
+        "lean":"intro n\nexact step_eq n"
+    }));
+    p.run(&["open", "Another investigation"]);
+    p.run(&["stop"]);
+    let before = propolis::lean::fingerprint(&p.project).unwrap();
+    let done = p.run(&["finalize", "@5", "--root", root, "--revision", "1"]);
+    assert_eq!(done["status"], "finalized");
+    assert_eq!(done["verdict"], "replayed");
+    let resolved = p.request(json!({"root":root}));
+    assert_eq!(resolved["status"], "replayed");
+    assert_eq!(resolved["solutions"][0]["id"], "@5");
+    assert_eq!(done["verification"]["freshReplay"], true);
+    assert_eq!(done["verification"]["target"], root);
+    assert_eq!(propolis::lean::fingerprint(&p.project).unwrap(), before);
+
+    let source = fs::read_to_string(done["file"].as_str().unwrap()).unwrap();
+    assert!(source.contains("import Std"));
+    assert!(source.contains("def step"));
+    assert!(source.contains("theorem step_eq"));
+    assert!(source.contains("theorem unused_step"));
+    assert!(source.contains("theorem adding_zero"));
+    assert_eq!(
+        done["verification"]["sourceHash"],
+        hex::encode(Sha256::digest(source.as_bytes()))
+    );
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(done["receipt"].as_str().unwrap()).unwrap()).unwrap();
+    let mut export = p.request(json!({"op":"export","root":root,"id":"@5","revision":1}));
+    assert_eq!(
+        export.as_object_mut().unwrap().remove("source").unwrap(),
+        source
+    );
+    assert_eq!(receipt, export);
+    assert_eq!(receipt["inputs"][0]["id"], "@1");
+    assert_eq!(receipt["inputs"][1]["id"], "@3");
+    assert_eq!(receipt["inputs"][2]["id"], "@4");
+
+    // The exported file includes all supplied helpers. The map follows only
+    // the theorem's references, including the definition in step_eq's type.
+    let trace = &receipt["proofTrace"];
+    assert_eq!(trace["complete"], true, "{trace}");
+    assert_eq!(
+        trace["subject"],
+        json!({"id":"@5","root":root,"revision":1,"version":1})
+    );
+    assert_eq!(trace["target"]["id"], root);
+    assert_eq!(trace["target"]["rel"], "proves");
+    let read = p.request(json!({"op":"read","root":root,"id":"@5","detail":true}));
+    assert_eq!(read["check"]["proofTrace"], *trace);
+    let brief = p.request(json!({"op":"read","root":root,"id":"@5"}));
+    assert!(brief["check"].get("proofTrace").is_none());
+    assert_eq!(
+        trace["inputs"],
+        json!([receipt["inputs"][0], receipt["inputs"][1]])
+    );
+    assert_eq!(trace["edges"], json!([["@5", "@3"], ["@3", "@1"]]));
+    let proof = || {
+        let frame = p.request(json!({"op":"snapshot","root":root}));
+        frame["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "@5")
+            .unwrap()
+            .clone()
+    };
+    p.request(json!({"op":"write","root":root,"id":"@1","revision":1,"title":"New label"}));
+    let checked = proof();
+    assert_eq!(checked["certified"], true);
+    assert_eq!(checked["proofTrace"]["edges"], trace["edges"]);
+    assert_eq!(checked["proofTrace"]["complete"], true);
+    assert_eq!(checked["proofTrace"]["inputs"][0]["revision"], 1);
+    p.run(&["stop"]);
+    let historical = proof();
+    assert_eq!(historical["previouslyChecked"], true);
+    assert_ne!(historical["certified"], true);
+    assert_eq!(historical["proofTrace"]["historical"], true);
+    assert_eq!(historical["proofTrace"]["edges"], trace["edges"]);
+    p.request(json!({"op":"write","root":root,"id":"@1","revision":2,"lean":"def step (n : Nat) := n + 1"}));
+    let stale = proof();
+    assert_eq!(stale["stale"], true);
+    assert_ne!(stale["certified"], true);
+    assert!(stale.get("proofTrace").is_none());
+}
+
+#[test]
+fn getting_started_walkthrough_recovers_the_research_area() {
     let p = Project::new();
     let walkthrough = include_str!("../docs/getting-started.md")
         .split_once("```jsonl")
@@ -150,8 +583,9 @@ fn getting_started_walkthrough_gives_a_new_agent_a_handoff() {
     }
     let resume = replies.last().unwrap();
     assert_eq!(resume["areas"][0]["area"], "Parity");
-    assert_eq!(resume["areas"][0]["handoff"], resume["handoffs"][0]["id"]);
-    assert_eq!(resume["handoffs"][0]["agent"], "planner");
+    assert_eq!(resume["areas"][0]["records"], 2);
+    assert_eq!(replies[1]["agent"], "planner");
+    assert_eq!(replies[2]["links"][0]["id"], replies[1]["id"]);
     assert!(!p.project.join(".propolis").exists());
 }
 
@@ -242,6 +676,7 @@ fn generated_mcp_configuration_negotiates_and_drains_calls_after_bad_input() {
     let config = p.run(&["config", "--memory", "--agent", "analyst"]);
     let server = &config["mcpServers"]["propolis-workspace"];
     let mut command = Command::new(server["command"].as_str().unwrap());
+    command.env("PROPOLIS_NO_UI", "1");
     for item in server["args"].as_array().unwrap() {
         command.arg(item.as_str().unwrap());
     }
@@ -264,6 +699,12 @@ fn generated_mcp_configuration_negotiates_and_drains_calls_after_bad_input() {
     assert_eq!(by_id(Value::Null)["error"]["code"], -32700);
     assert_eq!(by_id(json!(1))["error"]["code"], -32002);
     assert_eq!(by_id(json!(2))["result"]["protocolVersion"], "2025-06-18");
+    assert!(
+        by_id(json!(2))["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(propolis::WRITING_HINT)
+    );
     let tool = &by_id(json!(3))["result"]["tools"][0];
     assert_eq!(tool["name"], "propolis_run");
     assert_eq!(tool["inputSchema"]["type"], "object");
@@ -279,6 +720,45 @@ fn generated_mcp_configuration_negotiates_and_drains_calls_after_bad_input() {
     );
     assert!(!p.project.join(".propolis").exists());
     assert!(!p.sessions.exists());
+}
+
+#[test]
+fn concurrent_mcp_edits_have_one_durable_winner_and_return_every_conflict() {
+    let p = Project::new();
+    let root = p.run(&["open", "Concurrent edits"])["root"].clone();
+    p.request(json!({"op":"write","root":root,"content":"Base case"}));
+    let mut input = vec![json!({"jsonrpc":"2.0","id":0,"method":"initialize"})];
+    for id in 1..=8 {
+        input.push(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":"propolis_run","arguments":{
+            "op":"write","root":root,"id":"@1","revision":1,
+            "agent":format!("agent-{id}"),"content":format!("Case {id}")
+        }}}));
+    }
+    let stream = input
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let replies = lines(p.cli().arg("mcp"), stream);
+    assert_eq!(replies.len(), input.len());
+    let mut winner = None;
+    for id in 1..=8 {
+        let reply = replies.iter().find(|v| v["id"] == id).unwrap();
+        let row = &reply["result"]["structuredContent"];
+        if reply["result"]["isError"] == true {
+            assert!(row["error"].as_str().unwrap().contains("revision"), "{row}");
+        } else {
+            assert_eq!(row["revision"], 2);
+            assert!(winner.replace(id).is_none());
+        }
+    }
+    let winner = winner.unwrap();
+    p.run(&["stop"]);
+    let saved = p.request(json!({"op":"read","root":root,"id":"@1"}));
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["agent"], format!("agent-{winner}"));
+    assert_eq!(saved["content"], format!("Case {winner}"));
 }
 
 #[test]
@@ -300,28 +780,12 @@ fn concurrent_shell_clients_share_a_single_daemon_and_stop_is_idempotent() {
             json!([])
         );
     }
-    let registry: Vec<_> = fs::read_dir(&p.sessions)
-        .unwrap()
-        .map(|r| r.unwrap().path())
-        .collect();
-    assert_eq!(registry.len(), 1);
-    let endpoint: Value = serde_json::from_slice(&fs::read(&registry[0]).unwrap()).unwrap();
-    let port = endpoint["port"].as_u64().unwrap() as u16;
-    let mut bad = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-    bad.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    bad.write_all(&[0; 16]).unwrap();
-    let mut reply = [0; 16];
-    match bad.read(&mut reply) {
-        Ok(n) => assert_eq!(n, 0),
-        Err(e) => assert!(matches!(
-            e.kind(),
-            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-        )),
-    }
+    let instance = p.instance();
     assert_eq!(p.run(&["list"])["investigations"], json!([]));
     assert_eq!(p.run(&["doctor"])["serviceRunning"], true);
+    assert_eq!(p.instance(), instance);
     assert_eq!(p.run(&["stop"])["status"], "stopped");
-    assert_eq!(fs::read_dir(&p.sessions).unwrap().count(), 0);
+    p.assert_no_channels();
     assert_eq!(p.run(&["stop"])["status"], "stopped");
 }
 
@@ -338,11 +802,64 @@ fn foreground_service_detects_conflicts_and_can_be_restarted_after_a_crash() {
         "listening"
     );
     assert!(!p.cli().arg("serve").output().unwrap().status.success());
-    assert_eq!(p.run(&["list"])["investigations"], json!([]));
+    let root = p.run(&["open", "Recover me"])["root"].clone();
+    let before = p.instance();
+    let mut client = p.waiting_run(&root);
     server.kill().unwrap();
     server.wait().unwrap();
-    assert_eq!(p.run(&["list"])["investigations"], json!([]));
+    fs::remove_file(p.project.join("ready")).unwrap();
+    let start = Instant::now();
+    while client.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = client.kill();
+            let _ = client.wait();
+            panic!("client kept waiting after the service died");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let failed = client.wait_with_output().unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    let reply: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(reply["status"], "error");
+    assert_eq!(p.run(&["list"])["investigations"][0]["id"], root);
+    assert_ne!(p.instance(), before);
+    let jobs = p.request(json!({"op":"jobs","root":root}));
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1, "{jobs}");
+    assert_eq!(jobs["jobs"][0]["status"], "interrupted");
     assert_eq!(p.run(&["stop"])["status"], "stopped");
+    p.assert_no_channels();
+}
+
+#[test]
+fn a_different_registry_cannot_take_over_a_running_project() {
+    let p = Project::new();
+    let root = p.run(&["open", "One writer"])["root"].clone();
+    let instance = p.instance();
+    let mut other = Project::new();
+    other.project.clone_from(&p.project);
+    let attempt = other
+        .cli()
+        .args(["request", r#"{"op":"write","content":"unintended"}"#])
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+    let reply: Value = serde_json::from_slice(&attempt.stdout).unwrap();
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("private session directory"),
+        "{reply}"
+    );
+    other.reject(&["stop"]);
+    assert_eq!(p.instance(), instance);
+    let first = p.request(json!({"op":"write","root":root,"content":"first"}));
+    assert_eq!(first["id"], "@1");
+
+    assert_eq!(p.run(&["stop"])["status"], "stopped");
+    let read = other.request(json!({"op":"read","root":root,"id":"@1"}));
+    assert_eq!(read["content"], "first");
+    assert_ne!(other.instance(), instance);
 }
 
 #[test]
@@ -365,6 +882,12 @@ fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
     assert_eq!(responses[1]["agent"], "alice");
     assert_eq!(responses[1]["root"], root);
     assert_eq!(responses[2]["objective"], "Bounds");
+    let switch = lines(
+        p.cli().args(["agent", "--root", root]),
+        concat!(r#"{"op":"open","objective":"Bounds"}"#, "\n{}"),
+    );
+    assert_eq!(switch[0]["root"], second["root"]);
+    assert_eq!(switch[1]["root"], root);
     assert_eq!(
         p.run(&["status"])["investigations"]
             .as_array()
@@ -379,6 +902,7 @@ fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
         .unwrap();
     let mut command = Command::new(EXE);
     command
+        .env("PROPOLIS_NO_UI", "1")
         .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
         .args(args.iter().map(|a| a.as_str().unwrap()));
     let reply = lines(
@@ -392,6 +916,49 @@ fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
     assert_eq!(
         reply[1]["result"]["structuredContent"]["content"],
         "Try mod 8."
+    );
+}
+
+#[test]
+fn agents_in_separate_directories_share_results_while_a_program_is_running() {
+    let p = Project::new();
+    let root = p.run(&["open", "Concurrent experiments"])["root"].clone();
+    let instance = p.instance();
+    let mut slow = p.waiting_run(&root);
+    let quick = p.spawn_agent(
+        "short-run",
+        json!({"op":"run","root":root,"python":"print(6 * 7)"}),
+    );
+    let result = success_json(&quick.wait_with_output().unwrap());
+    assert_eq!(result["result"]["output"].as_str().unwrap().trim(), "42");
+    let clients: Vec<_> = (0..8)
+        .map(|i| {
+            let writer = p.spawn_agent(
+                &format!("writer-{i}"),
+                json!({"op":"write","root":root,"content":format!("note {i}")}),
+            );
+            let reader = p.spawn_agent(
+                &format!("reader-{i}"),
+                json!({"op":"read","root":root,"id":result["id"]}),
+            );
+            (writer, reader)
+        })
+        .collect();
+    for (i, (writer, reader)) in clients.into_iter().enumerate() {
+        let note = success_json(&writer.wait_with_output().unwrap());
+        let read = success_json(&reader.wait_with_output().unwrap());
+        assert_eq!(read["result"], result["result"]);
+        assert_eq!(note["agent"], format!("writer-{i}"));
+        let shared = p.request(json!({"op":"read","root":root,"id":note["id"]}));
+        assert_eq!(shared["content"], format!("note {i}"));
+    }
+    assert_eq!(p.instance(), instance);
+    assert!(slow.try_wait().unwrap().is_none());
+    fs::remove_file(p.project.join("ready")).unwrap();
+    let finished = success_json(&slow.wait_with_output().unwrap());
+    assert_eq!(
+        finished["result"]["output"].as_str().unwrap().trim(),
+        "done"
     );
 }
 
@@ -433,7 +1000,7 @@ fn independent_agents_share_records_and_can_resume_after_restart() {
         &json!({"op":"read","id":"@1","root":id}).to_string(),
     ]);
     assert_eq!(read["kind"], "document");
-    assert_eq!(read["role"], "observation");
+    assert!(read.get("role").is_none());
     assert!(read["content"].as_str().unwrap().starts_with("square "));
     assert_eq!(p.run(&["list"])["investigations"][0]["id"], id);
 }
@@ -442,15 +1009,26 @@ fn independent_agents_share_records_and_can_resume_after_restart() {
 fn doctor_reports_the_service_even_when_a_catalog_record_is_unreadable() {
     let p = Project::new();
     let q = json!({"op":"write","objective":"Large question","content":"x".repeat(10000)});
-    p.run(&["request", &q.to_string()]);
-    let objects = p.project.join(".propolis/objects");
-    let blob = fs::read_dir(objects)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::write(blob, b"corrupt test fixture").unwrap();
+    let root = p.run(&["request", &q.to_string()])["root"].clone();
+    let db = rusqlite::Connection::open(p.project.join(".propolis/workspace.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE attachments SET bytes=?1",
+        [b"corrupt test fixture".as_slice()],
+    )
+    .unwrap();
+    assert_eq!(p.run(&["list"])["investigations"][0]["id"], root);
+    let read = json!({"op":"read","root":root,"id":root});
+    assert!(
+        !p.cli()
+            .args(["request", &read.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // A broken summary itself still makes the catalog unreadable.
+    db.execute("UPDATE heads SET preview='{}' WHERE id=root", [])
+        .unwrap();
     assert!(!p.cli().arg("list").output().unwrap().status.success());
     assert_eq!(p.run(&["doctor"])["serviceRunning"], true);
 }
@@ -479,4 +1057,163 @@ fn cancelling_mcp_long_poll_allows_request_id_reuse_and_keeps_service_available(
         id
     );
     assert_eq!(p.run(&["list"])["investigations"][0]["id"], id);
+}
+
+#[test]
+fn stale_port_marker_does_not_block_a_new_generation() {
+    let p = Project::new();
+    let root = p.run(&["open", "Existing"])["root"].clone();
+    let path = p.marker_path();
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(p.run(&["stop"])["status"], "stopped");
+    old.as_object_mut().unwrap().remove("instance");
+    old["api"] = json!(4);
+    old["port"] = json!(1);
+    fs::write(&path, old.to_string()).unwrap();
+    assert_eq!(p.run(&["open", "Existing"])["root"], root);
+    assert!(!p.instance().is_nil());
+}
+
+#[test]
+fn a_live_older_service_is_neither_replaced_nor_sent_an_edit() {
+    let p = Project::new();
+    let root = p.run(&["open", "Existing"])["root"].clone();
+    let path = p.marker_path();
+    let original = fs::read(&path).unwrap();
+    let mut marker: Value = serde_json::from_slice(&original).unwrap();
+    marker.as_object_mut().unwrap().remove("api");
+    fs::write(&path, marker.to_string()).unwrap();
+    let attempt = p
+        .cli()
+        .args(["request", r#"{"op":"write","content":"unintended"}"#])
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+    assert!(
+        serde_json::from_slice::<Value>(&attempt.stdout).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("different workspace API"),
+        "{attempt:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), marker.to_string());
+    fs::write(&path, original).unwrap();
+    assert_eq!(p.run(&["open", "Existing"])["root"], root);
+    assert_eq!(
+        p.run(&["request", r#"{"op":"write","content":"first"}"#])["id"],
+        "@1"
+    );
+}
+
+#[test]
+fn damaged_history_does_not_hide_live_owners_or_block_new_projects() {
+    let p = Project::new();
+    let root = p.run(&["open", "First"])["root"].clone();
+    fs::write(p.history_path(), "not json").unwrap();
+    assert_eq!(
+        p.run(&["sessions"])["sessions"][0]["investigations"][0]["id"],
+        root
+    );
+    let mut other = Project::new();
+    other.sessions.clone_from(&p.sessions);
+    other.run(&["open", "Independent"]);
+    assert_eq!(
+        p.run(&["sessions"])["sessions"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(p.run(&["open", "First"])["root"], root);
+    other.run(&["stop"]);
+    p.run(&["stop"]);
+    assert_eq!(
+        p.run(&["sessions", "--recent"])["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    p.assert_no_channels();
+}
+
+#[test]
+fn an_attachment_is_discoverable_by_the_attaching_installation() {
+    let mut p = Project::new();
+    let root = p.run(&["open", "Shared"])["root"].clone();
+    let owner = p.instance();
+    p.exe = p
+        ._temp
+        .path()
+        .join(format!("propolis{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(EXE, &p.exe).unwrap();
+    assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
+    assert_eq!(p.run(&["open", "Shared"])["root"], root);
+    assert_eq!(p.instance(), owner);
+    assert_eq!(
+        p.run(&["sessions"])["sessions"][0]["investigations"][0]["id"],
+        root
+    );
+    p.run(&["stop"]);
+    assert_eq!(
+        p.run(&["sessions", "--recent"])["sessions"][0]["status"],
+        "saved"
+    );
+}
+
+#[test]
+fn automatic_starts_fail_during_activation_but_can_start_in_parallel() {
+    let p = Project::new();
+    p.run(&["open", "First"]);
+    p.run(&["stop"]);
+    let gate = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(p.history_path().with_extension("lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&gate).unwrap();
+    p.reject(&["open", "Interrupted"]);
+    fs2::FileExt::unlock(&gate).unwrap();
+    fs2::FileExt::try_lock_shared(&gate).unwrap();
+    assert_eq!(
+        p.run(&["list"])["investigations"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn killed_event_subscriber_releases_the_wait_and_return_directory() {
+    let p = Project::new();
+    let root = p.run(&["open", "Abandoned wait"])["root"].clone();
+    let inbox = p.sessions.join(p.instance().to_string());
+    let mut client = p.spawn_agent(
+        "poller",
+        json!({
+            "op":"events", "root": root, "since":9999, "waitMs":60000
+        }),
+    );
+    let start = Instant::now();
+    let directory = loop {
+        if let Some(path) = fs::read_dir(&inbox)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.join("claimed").is_file())
+        {
+            break path;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "poll never claimed"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let start = Instant::now();
+    while directory.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "abandoned wait kept its lease"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(p.run(&["list"])["investigations"][0]["id"], root);
 }

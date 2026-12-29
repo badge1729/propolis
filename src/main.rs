@@ -1,3 +1,6 @@
+// Explorer must never allocate a console for a desktop launch. CLI calls
+// use inherited pipes or attach to the caller's existing console below.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use propolis::{
@@ -56,6 +59,9 @@ enum Command {
         /// Pin a particular release instead of using the latest.
         #[arg(long)]
         version: Option<String>,
+        /// Restore the previous local executable without downloading anything.
+        #[arg(long, conflicts_with = "version")]
+        rollback: bool,
     },
     /// Show example requests and workspace conventions.
     Guide,
@@ -80,7 +86,26 @@ enum Command {
         #[arg(default_value = "-")]
         json: String,
     },
-    /// List investigations.
+    /// Certify a Lean proof or refutation of the original conjecture and save its source and receipt.
+    Finalize {
+        /// Saved proof ID, for example '@3'.
+        id: String,
+        /// Require this revision to still be current.
+        #[arg(long)]
+        revision: Option<i64>,
+        /// Lean execution time limit in milliseconds.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[command(flatten)]
+        session: Session,
+    },
+    /// Show active projects for this installation without starting services.
+    Sessions {
+        /// Include recently opened projects with no running service.
+        #[arg(long)]
+        recent: bool,
+    },
+    /// List investigations in this project.
     List,
     /// Show an investigation's current research context.
     Status { root: Option<String> },
@@ -95,6 +120,16 @@ enum Command {
     Demo,
     /// Open the read-only Windows desktop.
     Ui {
+        /// Enable or disable opening the viewer on the first agent use per sign-in.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[arg(long, value_parser = ["on", "off"], conflicts_with_all = ["capture","library","root","automatic"])]
+        auto: Option<String>,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[arg(long, hide = true)]
+        automatic: bool,
+        /// Follow this investigation in the selected project.
+        #[arg(long)]
+        root: Option<uuid::Uuid>,
         /// Include projects under this trusted research directory.
         #[arg(long)]
         library: Option<PathBuf>,
@@ -218,6 +253,7 @@ fn doctor(project: &Path, check: bool) -> Result<()> {
         "toolchain":toolchain.trim(),
         "database":project.join(".propolis/workspace.sqlite3").is_file(),
         "environment":propolis::lean::fingerprint(&project)?,
+        "runtimes":propolis::experiment::runtimes(),
         "leanChecked":false
     });
     report["serviceRunning"] = json!(transport::service_running(&project)?);
@@ -249,10 +285,12 @@ fn run(cli: Cli) -> Result<()> {
             !matches!(
                 cli.command,
                 Command::Serve { .. }
+                    | Command::Sessions { .. }
                     | Command::Stop
                     | Command::Init { .. }
                     | Command::Ui { .. }
                     | Command::Open { .. }
+                    | Command::Finalize { .. }
                     | Command::Setup { .. }
                     | Command::Update { .. }
             ),
@@ -265,12 +303,28 @@ fn run(cli: Cli) -> Result<()> {
         None if matches!(cli.command, Command::Init { .. }) => env::current_dir()?,
         None => default_project()?,
     };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let research = matches!(
+        cli.command,
+        Command::Open { .. }
+            | Command::Agent(_)
+            | Command::Mcp(_)
+            | Command::Request { .. }
+            | Command::Finalize { .. }
+    );
     let client = || -> Result<Client> {
         let client = Client::new(&project, cli.memory, cli.agent.clone())?;
         if cli.memory {
             Ok(client)
         } else {
-            Ok(client.with_autostart(env::current_exe()?))
+            let client = client.with_autostart(env::current_exe()?);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let client = if research {
+                client.on_investigation(desktop::agent_opened)
+            } else {
+                client
+            };
+            Ok(client)
         }
     };
     match cli.command {
@@ -287,28 +341,56 @@ fn run(cli: Cli) -> Result<()> {
                 ensure!(!title.trim().is_empty(), "Give the investigation a title");
                 request = json!({"op":"open","objective":title});
             }
-            let path = json_path(&std::path::absolute(&project)?)?;
+            json_path(&project)?;
             fs::create_dir_all(&project)?;
+            let path = json_path(&transport::project_path(&project)?)?;
             let mut context = client()?.call(request)?;
             context["project"] = path;
             if let Some(root) = context["root"].as_str() {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let ui = json!(["ui", "--project", context["project"], "--root", root]);
                 context["agentArgs"] =
                     json!(["agent", "--project", context["project"], "--root", root]);
-                context["hint"] = json!(
-                    "Send JSON lines with a distinct --agent NAME. Read the relevant area's contextRequest first. Use propolis guide for examples."
-                );
+                context["writingHint"] = json!(propolis::WRITING_HINT);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                {
+                    context["uiArgs"] = ui;
+                    context["executable"] = json_path(&env::current_exe()?)?;
+                }
             }
             print_json(&context)
         }
         Command::Setup { tool } => print_json(&setup::install(tool, &project)?),
-        Command::Update { version } => print_json(&setup::update(version)?),
+        Command::Update { version, rollback } => print_json(&setup::update(version, rollback)?),
+        Command::Sessions { recent } => print_json(&transport::sessions(recent)?),
         Command::Guide => print_json(&propolis::guide()),
         Command::Doctor { check } => doctor(&project, check),
         Command::Schema => print_json(&propolis::schema()),
         Command::Config(session) => config(&project, cli.agent, cli.memory, session),
-        Command::Ui { capture, library } => {
-            desktop::watch(&project, library.as_deref(), capture.as_deref())
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::Ui {
+            auto: Some(value), ..
+        } => {
+            desktop::set_auto(value == "on")?;
+            print_json(&json!({"auto":value}))
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::Ui {
+            automatic: true,
+            root,
+            ..
+        } => desktop::open_automatic(&project, root),
+        Command::Ui {
+            capture,
+            library,
+            root,
+            ..
+        } => desktop::watch_selected(
+            &project,
+            library.as_deref(),
+            capture.as_deref(),
+            (explicit, root),
+        ),
         Command::Serve { auto } => transport::serve(&project, auto),
         Command::Stop => print_json(&transport::stop(&project)?),
         Command::Demo => print_json(&in_memory_demo(&project)?),
@@ -321,6 +403,21 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Request { json, session } => {
             print_json(&client()?.with_root(session.root).call(decode(json)?)?)
+        }
+        Command::Finalize {
+            id,
+            revision,
+            timeout_ms,
+            session,
+        } => {
+            let mut request = json!({"op":"finalize","id":id});
+            if let Some(revision) = revision {
+                request["revision"] = json!(revision);
+            }
+            if let Some(timeout) = timeout_ms {
+                request["timeoutMs"] = json!(timeout);
+            }
+            print_json(&client()?.with_root(session.root).call(request)?)
         }
         Command::List => print_json(&client()?.call(json!({"op":"list"}))?),
         Command::Status { root } => {
@@ -351,18 +448,54 @@ fn private_stdio() {
     }
 }
 
+// Explorer passes a dropped directory as one absolute argument. Keep normal
+// subcommands unambiguous even in a directory containing a "list" folder.
+#[cfg(windows)]
+fn windows_cli(args: &[std::ffi::OsString], interactive: bool) -> Cli {
+    match args {
+        [_] if interactive => Cli::parse_from(["propolis", "ui"]),
+        [exe, path] if Path::new(path).is_absolute() && Path::new(path).is_dir() => {
+            Cli::parse_from([exe.clone(), "ui".into(), "--project".into(), path.clone()])
+        }
+        _ => Cli::parse_from(args),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_opens_the_picker_or_the_dropped_project_without_starting_it() {
+    let exe = std::ffi::OsString::from("propolis.exe");
+    let dir = tempfile::tempdir().unwrap();
+    let ui = windows_cli(std::slice::from_ref(&exe), true);
+    assert!(matches!(ui.command, Command::Ui { .. }));
+    assert!(ui.project.is_none());
+    let ui = windows_cli(&[exe, dir.path().into()], true);
+    assert!(matches!(ui.command, Command::Ui { .. }));
+    assert_eq!(ui.project.as_deref(), Some(dir.path()));
+    assert!(!dir.path().join(".propolis").exists());
+}
+
 fn main() -> ExitCode {
-    #[cfg(windows)]
-    private_stdio();
-    // A Windows double click opens the viewer. Redirected shells keep CLI help.
     #[cfg(windows)]
     let cli = {
         use std::io::IsTerminal;
-        if env::args_os().len() == 1 && io::stdin().is_terminal() && io::stdout().is_terminal() {
-            Cli::parse_from(["propolis", "ui"])
-        } else {
-            Cli::parse()
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        let args = env::args_os().collect::<Vec<_>>();
+        // SAFETY: This only queries our own standard output handle.
+        let detached = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_null();
+        if detached && args.len() > 1 {
+            // SAFETY: Attach only to the parent, never create a new console.
+            unsafe {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
         }
+        private_stdio();
+        windows_cli(
+            &args,
+            detached || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        )
     };
     #[cfg(not(windows))]
     let cli = Cli::parse();
@@ -370,11 +503,13 @@ fn main() -> ExitCode {
     let shell = matches!(
         cli.command,
         Command::Request { .. }
+            | Command::Finalize { .. }
             | Command::Init { .. }
             | Command::Open { .. }
             | Command::Setup { .. }
             | Command::Update { .. }
             | Command::List
+            | Command::Sessions { .. }
             | Command::Status { .. }
             | Command::Stop
             | Command::Doctor { .. }

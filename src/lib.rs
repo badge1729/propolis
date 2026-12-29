@@ -2,7 +2,7 @@
 //!
 //! Open a [`Workspace`] and send JSON requests to [`Workspace::handle`].
 //! [`guide`] gives a worked example. [`schema`] describes the MCP entry
-//! point. Request `{"op":"schema","for":"edit"}` for a single operation.
+//! point. Request `{"op":"schema","for":"write"}` for a single operation.
 //!
 //! ```
 //! use propolis::Workspace;
@@ -11,9 +11,10 @@
 //! # fn main() -> anyhow::Result<()> {
 //! let project = tempfile::tempdir()?;
 //! let workspace = Workspace::open(project.path(), true)?;
+//! workspace.handle(json!({"op":"open","objective":"Induction"}))?;
 //! let note = workspace.handle(json!({
 //!     "op":"write", "agent":"lead", "area":"Induction",
-//!     "role":"approach", "title":"Reduce to the next case", "content":"Try induction."
+//!     "title":"Reduce to the next case", "content":"Try induction."
 //! }))?;
 //! let saved = workspace.handle(json!({"op":"read", "root":note["root"], "id":note["id"]}))?;
 //! assert_eq!(saved["content"], "Try induction.");
@@ -30,6 +31,7 @@
 //! Use trusted projects. Memory mode discards database state, but programs
 //! and Lean still execute with the local account's privileges.
 #![recursion_limit = "256"]
+mod compat;
 pub mod desktop;
 pub mod experiment;
 pub mod lean;
@@ -43,9 +45,12 @@ pub mod transport;
 mod views;
 mod workspace;
 
-pub use model::{Link, Record};
+pub use model::{Kind, Link, Record};
 pub use protocol::{demo, guide, schema};
 pub use workspace::Workspace;
+
+/// Optional presentation guidance for agents starting an investigation.
+pub const WRITING_HINT: &str = "Give documents descriptive titles. Use Markdown headings, lists, tables or fenced code where helpful. Write inline LaTeX as `$x$` and displayed equations as `$$x$$`. Reuse existing work areas when they fit. For a subarea, use a spaced slash as in `Graph theory / Packing`. Revise an existing document as the same idea develops.";
 
 /// Content addresses and execution receipts use the same lowercase SHA-256 encoding.
 fn digest(bytes: impl AsRef<[u8]>) -> String {

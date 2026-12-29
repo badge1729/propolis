@@ -1,10 +1,11 @@
 //! Schema upgrades and crash recovery share a transaction. A failed upgrade
 //! keeps both the previous schema version and the previous job states.
 use super::Store;
+use crate::Kind;
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
 
-pub(super) const SCHEMA_VERSION: i64 = 2;
+pub(super) const SCHEMA_VERSION: i64 = 5;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS records(
@@ -36,13 +37,21 @@ CREATE TABLE head_inputs(
   PRIMARY KEY(root,subject,input,verdict),
   FOREIGN KEY(root,subject) REFERENCES heads(root,id)
 ) WITHOUT ROWID;
-CREATE INDEX proofs_by_goal ON head_inputs(root,input) WHERE verdict=1;
 CREATE TABLE sealed(
   root TEXT NOT NULL, version INTEGER NOT NULL,
   PRIMARY KEY(root,version)
 ) WITHOUT ROWID;";
 
+const VERSION_THREE: &str = "
+ALTER TABLE heads ADD COLUMN area TEXT NOT NULL DEFAULT '';
+ALTER TABLE heads ADD COLUMN preview TEXT;";
+
 const INDEXES: &str = "
+DROP INDEX IF EXISTS proofs_by_goal;
+CREATE INDEX IF NOT EXISTS dependents ON head_inputs(root,input,verdict);
+CREATE INDEX IF NOT EXISTS heads_by_area ON heads(root,area,id);
+CREATE INDEX IF NOT EXISTS lean_runs ON jobs(json_extract(metadata,'$.epoch'),root)
+    WHERE lane='lean' AND json_extract(metadata,'$.scratch') IS NOT 1;
 CREATE INDEX IF NOT EXISTS root_heads ON heads(root,id,revision) WHERE id=root;
 CREATE INDEX IF NOT EXISTS numbered_heads ON heads(root, length(ltrim(id,'@0')), ltrim(id,'@0'))
     WHERE substr(id,1,2) GLOB '@[0-9]';
@@ -50,11 +59,11 @@ CREATE INDEX IF NOT EXISTS activity ON events(root,seq);
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(lane,status);
 CREATE INDEX IF NOT EXISTS jobs_subject ON jobs(root,subject,version);
 CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(root) WHERE status IN ('queued','starting','running');
-CREATE INDEX IF NOT EXISTS certificates ON jobs(
+DROP INDEX IF EXISTS certificates;
+CREATE INDEX IF NOT EXISTS certify_attempts ON jobs(
     root,subject,version,json_extract(metadata,'$.epoch'),json_extract(metadata,'$.environment')
-) WHERE lane='lean' AND status='finished'
-    AND json_extract(metadata,'$.mode')='certify'
-    AND json_extract(metadata,'$.outcome')='checked';";
+) WHERE lane='lean' AND json_extract(metadata,'$.scratch') IS NOT 1
+    AND json_extract(metadata,'$.mode')='certify';";
 
 impl Store {
     pub(super) fn initialize(&self) -> Result<()> {
@@ -74,6 +83,19 @@ impl Store {
         if version < 2 {
             tx.execute_batch(VERSION_TWO)?;
             self.migrate_heads()?;
+        }
+        if version < 3 {
+            tx.execute_batch(VERSION_THREE)?;
+            self.index_previews()?;
+        }
+        if version < 4 {
+            // Old seals still lock the statement. Only an explicit pin after
+            // reviewing the imported definitions may bind their missing hash.
+            tx.execute_batch("ALTER TABLE sealed ADD COLUMN objective_hash TEXT")?;
+        }
+        if version < 5 {
+            self.index_catalog()?;
+            self.revalidate_material_versions()?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         // Never replace a missing table in an existing workspace with an
@@ -99,6 +121,53 @@ impl Store {
         Ok(())
     }
 
+    /// Older writers could change a title-only claim or the body of a
+    /// whitespace-formal statement without changing its material version.
+    /// Split ambiguous heads with an ordinary append. No historical pin is
+    /// rewritten or silently redirected, and the normal graph propagates
+    /// staleness until consumers explicitly review and refresh their inputs.
+    fn revalidate_material_versions(&self) -> Result<()> {
+        // Collect keys before advancing heads. Use previews to leave unrelated
+        // blobs alone. A preview ending in an ellipsis may clip whitespace.
+        let mut candidates = Vec::new();
+        let mut select = self.db.prepare(
+            "SELECT r.root,r.id,r.revision,r.version,coalesce(h.preview,r.data)
+             FROM heads h JOIN records r USING(root,id,revision)
+             WHERE r.revision>r.version",
+        )?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let r = self.decode_record(row)?;
+            if r.formal.is_empty() && (r.is_goal() || r.title_is_claim() || r.content.trim() == "…")
+            {
+                candidates.push((r.root, r.id, r.revision));
+            }
+        }
+        drop(rows);
+        for (root, id, revision) in candidates {
+            let mut head = self.record(&root, &id, revision)?;
+            if !head.is_goal() && !head.title_is_claim() {
+                continue;
+            }
+            for prior in head.version..head.revision {
+                let old = self.record(&root, &id, prior)?;
+                if head.same_inputs(&old) {
+                    continue;
+                }
+                ensure!(
+                    head.kind != Kind::Problem || !self.sealed(&head)?,
+                    "Cannot change the identity of sealed objective {root}"
+                );
+                head.revision = head.next_revision()?;
+                head.version = head.revision;
+                head.legacy_result = None;
+                self.append(&head, "revalidate")?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn migrate_heads(&self) -> Result<()> {
         // Stream even large heads one at a time. A broken object must stop
         // the migration instead of dropping all links to that record.
@@ -111,7 +180,7 @@ impl Store {
         while let Some(row) = rows.next()? {
             let r = self.decode_record(row)?;
             self.index_inputs(&r)?;
-            if r.kind == "problem" && !r.formal.trim().is_empty() {
+            if r.kind == Kind::Problem && !r.formal.trim().is_empty() {
                 objectives.insert(r.root, r.version);
             }
         }
@@ -138,12 +207,15 @@ impl Store {
                 continue;
             };
             let r = self.decode_record(row)?;
-            if r.kind == "proof"
+            if r.kind == Kind::Proof
                 && r.refs("requires").next().is_none()
                 && r.target()
                     .is_some_and(|l| l.id == root && l.version == version)
             {
-                self.seal(root, version)?;
+                self.db.execute(
+                    "INSERT OR IGNORE INTO sealed(root,version) VALUES(?1,?2)",
+                    rusqlite::params![root, version],
+                )?;
                 objectives.remove(root);
             }
         }

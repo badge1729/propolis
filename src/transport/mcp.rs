@@ -1,19 +1,18 @@
 //! Newline-delimited JSON-RPC over stdio. Call cancellation abandons the
 //! caller's wait. Only an explicit workspace cancel can stop a durable job.
 use super::{Client, RequestLine, request_lines};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{self, Write},
-    net::{Shutdown, TcpStream},
     sync::{Arc, Condvar, Mutex},
     thread,
 };
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_CALLS: usize = 64;
-const INSTRUCTIONS: &str = "Share one root per conjecture. Use a distinct agent name and reuse the area's handoff. Programs and Lean run with local privileges.";
+const NORMAL_CALLS: usize = 64;
+const INSTRUCTIONS: &str = "Open a conjecture by title. Focus context by id before adding work. Share its root with collaborators. Programs and Lean run with local privileges.";
 
 fn reply(mut payload: Value, id: &Value) -> io::Result<()> {
     payload["id"] = id.clone();
@@ -27,18 +26,16 @@ fn error(id: &Value, code: i32, message: &str) -> io::Result<()> {
     reply(json!({"error":{"code":code,"message":message}}), id)
 }
 
-struct Ticket {
-    number: u64,
-    // Each persistent call has a private connection. Closing it releases
-    // the waiting MCP worker without cancelling a shared computation.
-    connection: Option<TcpStream>,
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    Running(u64),
+    Replying,
 }
 
 #[derive(Default)]
 struct State {
-    requests: HashMap<Value, Ticket>,
+    requests: HashMap<Value, Phase>,
     active: usize,
-    writing: usize,
     disconnected: bool,
 }
 
@@ -50,22 +47,15 @@ struct Pending {
 
 impl Pending {
     fn cancel(&self, id: &Value) {
-        let task = self.state.lock().unwrap().requests.remove(id);
-        if let Some(stream) = task.and_then(|t| t.connection) {
-            let _ = stream.shutdown(Shutdown::Both);
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.requests.get(id), Some(Phase::Running(_))) {
+            state.requests.remove(id);
+            self.changed.notify_all();
         }
-        self.changed.notify_all();
     }
 
-    fn attach(&self, id: &Value, number: u64, stream: &TcpStream) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let task = state
-            .requests
-            .get_mut(id)
-            .filter(|task| task.number == number)
-            .context("MCP call cancelled before dispatch")?;
-        task.connection = Some(stream.try_clone()?);
-        Ok(())
+    fn cancelled(&self, id: &Value, number: u64) -> bool {
+        self.state.lock().unwrap().requests.get(id) != Some(&Phase::Running(number))
     }
 
     fn finish(&self, id: &Value, number: u64, answer: Value) {
@@ -82,19 +72,18 @@ impl Pending {
     fn finish_with(&self, id: &Value, number: u64, send: impl FnOnce() -> io::Result<()>) {
         let mut state = self.state.lock().unwrap();
         // The same ID can refer to a newer call after cancellation.
-        if state.requests.get(id).is_some_and(|t| t.number == number) {
-            state.requests.remove(id);
+        if state.requests.get(id) == Some(&Phase::Running(number)) {
             if !state.disconnected {
-                // A full stdout pipe must not prevent the input reader from
-                // cancelling other requests. Keep the writer in the EOF drain
-                // until the entire response has been flushed.
-                state.writing += 1;
+                // Keep the ID reserved through the flush. A late cancellation
+                // cannot retract bytes already being written or free the ID
+                // for another edit. Other requests remain cancellable.
+                state.requests.insert(id.clone(), Phase::Replying);
                 drop(state);
                 let failed = send().is_err();
                 state = self.state.lock().unwrap();
-                state.writing -= 1;
                 state.disconnected |= failed;
             }
+            state.requests.remove(id);
         }
         state.active -= 1;
         self.changed.notify_all();
@@ -108,18 +97,12 @@ impl Pending {
         args: Value,
     ) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        if state.active >= MAX_CALLS {
+        if !super::has_capacity(state.active, NORMAL_CALLS, &args) {
             drop(state);
             error(&id, -32000, "Too many active calls")?;
             return Ok(());
         }
-        state.requests.insert(
-            id.clone(),
-            Ticket {
-                number: ticket,
-                connection: None,
-            },
-        );
+        state.requests.insert(id.clone(), Phase::Running(ticket));
         state.active += 1;
         drop(state);
 
@@ -129,7 +112,7 @@ impl Pending {
             .name("propolis-mcp".into())
             .spawn(move || {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    client.call_observed(args, |stream| pending.attach(&request_id, ticket, stream))
+                    client.call_observed(args, || pending.cancelled(&request_id, ticket))
                 }));
                 let answer = match run {
                     Ok(Ok(answer)) => answer,
@@ -203,7 +186,7 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
                     json!({"result":{
                         "protocolVersion":version, "capabilities":{"tools":{}},
                         "serverInfo":{"name":"propolis-workspace","version":env!("CARGO_PKG_VERSION")},
-                        "instructions":INSTRUCTIONS
+                        "instructions":format!("{INSTRUCTIONS} {} {}", crate::protocol::COMPLETION, crate::WRITING_HINT)
                     }}),
                     &id,
                 )?;
@@ -212,7 +195,7 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
             "tools/list" => reply(
                 json!({"result":{"tools":[{
                     "name":"propolis_run",
-                    "description":"Resume mathematical work with {}, read and edit linked records, run trusted experiments, or check Lean proofs. Use guide for examples and schema for options.",
+                    "description":"Resume with {}, work on linked mathematics, run experiments and check Lean. Resolution requires certifying the complete root or its negation. Use finalize on the saved proof. Ask for guide or schema for details.",
                     "inputSchema":crate::schema()
                 }]}}),
                 &id,
@@ -239,7 +222,7 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
     // Drain outstanding requests on stdin EOF without blocking on cancelled
     // requests. They may still be running in the persistent service.
     let mut state = pending.state.lock().unwrap();
-    while !state.disconnected && (!state.requests.is_empty() || state.writing != 0) {
+    while !state.disconnected && !state.requests.is_empty() {
         state = pending.changed.wait(state).unwrap();
     }
     Ok(())
@@ -248,11 +231,6 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::Read,
-        net::{Ipv4Addr, TcpListener},
-        time::Duration,
-    };
 
     #[test]
     fn flushing_an_answer_allows_cancellation_and_keeps_the_writer_counted() {
@@ -260,13 +238,7 @@ mod tests {
         let mut state = pending.state.lock().unwrap();
         for number in 1..=2 {
             state.active += 1;
-            state.requests.insert(
-                json!(number),
-                Ticket {
-                    number,
-                    connection: None,
-                },
-            );
+            state.requests.insert(json!(number), Phase::Running(number));
         }
         drop(state);
         pending.finish_with(&json!(1), 1, || {
@@ -274,49 +246,39 @@ mod tests {
                 .state
                 .try_lock()
                 .expect("stdout held the request lock");
-            assert_eq!(state.writing, 1);
             assert_eq!(state.active, 2);
             drop(state);
+            pending.cancel(&json!(1));
             pending.cancel(&json!(2));
+            let state = pending.state.lock().unwrap();
+            assert_eq!(state.requests.get(&json!(1)), Some(&Phase::Replying));
+            assert!(!state.requests.contains_key(&json!(2)));
             Ok(())
         });
         pending.finish_with(&json!(2), 2, || panic!("cancelled response was sent"));
         let state = pending.state.lock().unwrap();
         assert_eq!(state.active, 0);
-        assert_eq!(state.writing, 0);
         assert!(state.requests.is_empty());
     }
 
     #[test]
-    fn cancellation_closes_the_wait_but_keeps_a_reused_id() -> Result<()> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let client = TcpStream::connect(listener.local_addr()?)?;
-        let (mut server, _) = listener.accept()?;
-        server.set_read_timeout(Some(Duration::from_secs(2)))?;
+    fn cancellation_abandons_the_wait_but_keeps_a_reused_id() {
         let pending = Pending::default();
         let id = json!("reusable");
         let reserve = |number| {
             let mut state = pending.state.lock().unwrap();
             state.active += 1;
-            state.requests.insert(
-                id.clone(),
-                Ticket {
-                    number,
-                    connection: None,
-                },
-            );
+            state.requests.insert(id.clone(), Phase::Running(number));
         };
         reserve(1);
-        pending.attach(&id, 1, &client)?;
+        assert!(!pending.cancelled(&id, 1));
         pending.cancel(&id);
-        assert_eq!(server.read(&mut [0; 1])?, 0);
-
+        assert!(pending.cancelled(&id, 1));
         reserve(2);
-        assert!(pending.attach(&id, 1, &client).is_err());
+        assert!(pending.cancelled(&id, 1));
         pending.finish(&id, 1, json!({}));
         let state = pending.state.lock().unwrap();
-        assert_eq!(state.requests[&id].number, 2);
+        assert_eq!(state.requests[&id], Phase::Running(2));
         assert_eq!(state.active, 1);
-        Ok(())
     }
 }

@@ -1,6 +1,6 @@
 # Contributing to Propolis
 
-For a bug report, share the smallest example you can reproduce in a disposable project. Keep private research, credentials, endpoint files and databases out of issues and pull requests. Report vulnerabilities through [Security](SECURITY.md).
+For a bug report, share the smallest example you can reproduce in a disposable project. Keep private research, credentials, session files and databases out of issues and pull requests. Report vulnerabilities through [Security](SECURITY.md).
 
 ## Build from source
 
@@ -22,13 +22,15 @@ For the default suite, install rustfmt, Clippy, Python 3 and Node.js 24. Run the
 ./scripts/check.ps1
 ```
 
-The script checks formatting, Clippy, rustdoc, release-mode Rust tests, JavaScript syntax and renderer tests. [CI](.github/workflows/ci.yml) also tests the standalone executable and installer on Linux and Windows. Linux adds three live Lean tests, the handoff example and a desktop asset comparison.
+The script checks formatting, Clippy, rustdoc, release-mode Rust tests, JavaScript syntax and renderer tests. [CI](.github/workflows/ci.yml) also tests the standalone executable and installer on Linux and Windows. Linux adds live Lean checks, the [evaluation fixtures](eval/README.md), the research example and a desktop asset comparison.
 
 Use disposable projects for tests. Lean and experiments run with your local privileges, even in memory mode.
 
+For storage or installer changes, run `node scripts/test-migration.mjs PATH_TO_0.3.0 PATH_TO_CANDIDATE` with actual release executables. It checks migration, refusal to reopen an upgraded database with the old release, and recovery from the untouched backup.
+
 ### Live Lean checks
 
-For changes to Lean, jobs, inputs or proof status, use Elan to install the [pinned toolchain](lean-toolchain). The full suite includes the [handoff example](examples/handoff.rs), which resumes an investigation after a restart, certifies a proof and exports it.
+For changes to Lean, jobs, inputs or proof status, use Elan to install the [pinned toolchain](lean-toolchain). The full suite includes the [research example](examples/research.rs), which resumes an investigation after a restart, certifies a proof and exports it.
 
 ```powershell
 elan toolchain install (Get-Content lean-toolchain)
@@ -42,7 +44,7 @@ If you change the [controls or their dependencies](tools/desktop/), rebuild and 
 ```sh
 npm --prefix tools/desktop ci --ignore-scripts
 npm --prefix tools/desktop run build
-git diff -- src/ui/controls.js src/ui/third-party.txt
+git diff -- src/ui/controls.js src/ui/typeset.js src/ui/third-party.txt
 ```
 
 ### Installers and releases
@@ -54,7 +56,7 @@ node scripts/test-release.mjs target/release/propolis
 node scripts/test-install.mjs target/release/propolis
 ```
 
-A manual run of the [release workflow](.github/workflows/release.yml) checks the builds without publishing. To publish, the workflow requires a push to a `release/vX.Y.Z` branch. The commit must be on `main` and the version must match `Cargo.toml`.
+A manual run of the [release workflow](.github/workflows/release.yml) checks the builds without publishing. To publish, the workflow requires a push to a `release/vX.Y.Z` branch. The commit must be on `main` and the version must match `Cargo.toml`. If present, `docs/releases/vX.Y.Z.md` supplies the release notes.
 
 ## Open a pull request
 

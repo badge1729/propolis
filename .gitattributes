@@ -4,6 +4,7 @@
 *.png binary
 *.zip binary
 src/ui/controls.js linguist-generated=true
+src/ui/typeset.js linguist-generated=true
 src/ui/third-party.txt linguist-generated=true
 src/desktop/webview2/** linguist-vendored=true
 # Preserve the vendor's license text, including its original trailing space.
