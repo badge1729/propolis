@@ -4,7 +4,7 @@ One executable runs the CLI, local service and optional MCP server. Start explor
 
 ## Install and open a project
 
-This guide covers Propolis v0.4.0. Use an installer below, [download a single executable](https://github.com/badge1729/propolis/releases/latest), or [build from source](../CONTRIBUTING.md#build-from-source). If you already have a copy, run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
+This guide covers Propolis v0.4.1. Use an installer below, [download a single executable](https://github.com/badge1729/propolis/releases/latest), or [build from source](../CONTRIBUTING.md#build-from-source). If you already have a copy, run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
 
 ### Published releases
 
@@ -16,7 +16,7 @@ The [installers](../scripts/) select your platform, download the latest publishe
 installer=$(mktemp)
 curl -fsSL https://github.com/badge1729/propolis/releases/latest/download/install.sh -o "$installer" &&
 p=$(sh "$installer") &&
-"$p" open "Odd squares modulo eight" --project ./research/odd-squares
+"$p" --version
 ```
 
 **Windows** · x64 PowerShell
@@ -25,7 +25,7 @@ p=$(sh "$installer") &&
 $installer = Join-Path ([IO.Path]::GetTempPath()) ("propolis-" + [guid]::NewGuid() + ".ps1")
 Invoke-WebRequest -UseBasicParsing https://github.com/badge1729/propolis/releases/latest/download/install.ps1 -OutFile $installer
 $p = & $installer
-& $p open "Odd squares modulo eight" --project .\research\odd-squares
+& $p --version
 ```
 
 Use the path printed by the installer wherever this guide says `propolis`. The default is `~/.local/bin/propolis` on Linux and macOS or `& "$HOME\.local\bin\propolis.exe"` in PowerShell.
@@ -34,17 +34,15 @@ The v0.4 installer reuses an identical executable and refuses to overwrite a dif
 
 ## Try a conjecture
 
-Choose a project directory outside the source checkout. `open` creates the directory if needed and resumes an existing investigation by exact title. Then start a stream of JSON requests.
+Choose a directory outside the source checkout. One command creates the directory, opens or resumes the investigation and starts a JSON Lines stream.
 
 ```sh
-propolis open "Odd squares modulo eight" --project ./research/odd-squares
-propolis agent --project ./research/odd-squares --agent planner
+propolis agent "Odd squares modulo eight" --project ./research/odd-squares --agent planner
 ```
 
-Send one line at a time and check each reply. The first request reopens the same investigation. The example assumes no prior records and a single investigation. In an existing project, use the returned IDs and skip findings already recorded.
+Read the first reply before sending anything. It contains the context and `agentArgs` for collaborators. The stream stays bound to the returned `root`, even in a project with several investigations. Send one line at a time and check each reply. The example assumes no prior records. In an existing project, use the returned IDs and skip findings already recorded.
 
 ```jsonl
-{"op":"open","objective":"Odd squares modulo eight"}
 {"op":"write","area":"Parity","title":"Factor the difference of squares","content":"For any integer k, (2k+1)² − 1 = 4k(k+1)."}
 {"op":"write","area":"Parity","title":"One factor is even","content":"The integers k and k+1 are consecutive, so one is even. Thus 8 divides 4k(k+1), and every odd square is 1 modulo 8.","uses":[{"id":"@1","revision":1}]}
 {}
@@ -54,15 +52,16 @@ The last line refreshes the context. In **Parity**, `@2` relies on the exact rev
 
 ## Resolve it in Lean
 
-[Prepare Lean](operations.md#verify-a-result) in the same project. Every odd integer has the form $2k+1$ for an integer $k$, so the statement below covers the entire question. Send these requests in the same stream. Replace `ROOT` with the returned UUID. Use the revision returned by the first write when targeting the root, then the proof ID and revision returned by the second write.
+[Prepare Lean](operations.md#verify-a-result) in the same project. Every odd integer has the form $2k+1$ for an integer $k$, so the statement below covers the entire question. Send these requests in the same stream. Replace `ROOT` with the returned UUID. Use the revision returned by the first write when targeting the root, then add the written proof's document ID as `paper` to the Lean proof's `finishRequest`.
 
 ```jsonl
 {"op":"write","id":"ROOT","revision":1,"formal":"∀ k : Int, (2*k+1)^2 % 8 = 1"}
 {"op":"write","name":"odd_square","proves":{"id":"ROOT","revision":2},"lean":"intro k\nhave h : k*(k+1) % 2 = 0 := by\n  rw [Int.mul_emod]\n  rcases show k % 2 = 0 ∨ (k+1) % 2 = 0 by omega with hk | hk <;> simp [hk]\nrw [show (2*k+1)^2 = 4*(k*(k+1))+1 by grind]\nomega"}
-{"op":"finalize","id":"@3","revision":1}
+{"op":"write","title":"Odd squares modulo eight","content":"Every odd integer has square congruent to $1$ modulo $8$.\n\n**Proof.** Write the integer as $2k+1$. Factoring gives $(2k+1)^2-1=4k(k+1)$. One of the consecutive integers $k$ and $k+1$ is even, so the difference is divisible by $8$."}
+{"op":"finalize","id":"@3","revision":1,"paper":"@4"}
 ```
 
-[`finalize`](operations.md#finalize-a-proof) certifies the proof and returns paths to `Proof.lean` and its receipt, `Proof.json`. For a false conjecture, target the same root with `refutes` and prove its negation in Lean.
+Return `pdf` and `directory` from the [publication package](operations.md#publish-a-paper). Omit `paper` for a Lean-only export. For a false conjecture, target the same root with `refutes` and prove its negation in Lean.
 
 ## Resume as a second agent
 
@@ -80,7 +79,7 @@ To amend a document, send `write` with its ID, current revision and changed fiel
 
 ## Connect an agent
 
-- **JSON Lines** · Run `propolis agent --project DIR --root UUID --agent NAME` and keep the process open. Send one request per line, starting with `{}`.
+- **JSON Lines** · Start with a title as shown above. For an existing root, run `propolis agent --project DIR --root UUID --agent NAME` and keep the process open. Send one request per line, starting with `{}`.
 - **One request** · Pipe a JSON object to `propolis request --project DIR --root UUID -`.
 - **MCP** · Run `propolis config --project DIR --root UUID --agent reviewer` to print the configuration. The `propolis_run` tool takes the same JSON objects. Explicit request fields override client defaults.
 - **Optional skills** · Run `propolis setup codex` or `propolis setup claude` to install the [agent skill](../skills/propolis/SKILL.md) for the current user. Start a new session to discover it.

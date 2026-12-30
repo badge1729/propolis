@@ -1,9 +1,12 @@
-use crate::{store::Store, transport};
+use crate::{
+    store::Store,
+    transport::{self, catalog::Inventory},
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeSet, HashSet},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc::{Sender, channel},
@@ -235,30 +238,25 @@ impl Catalog {
         }
     }
 
-    fn scan(project: &Path, library: Option<&Path>) -> Self {
+    fn scan(project: &Path, library: Option<&Path>, inventory: &mut Inventory) -> Self {
         let recent = transport::recent_projects().unwrap_or_default();
-        Self::collect(project, library, recent, |path| {
-            transport::service_running(path).unwrap_or(false)
-        })
+        Self::collect(project, library, recent, |p| inventory.inspect(p, true))
     }
 
     fn collect(
         project: &Path,
         library: Option<&Path>,
         recent: Vec<PathBuf>,
-        active: impl Fn(&Path) -> bool,
+        mut inspect: impl FnMut(&Path) -> Option<transport::catalog::Session>,
     ) -> Self {
-        let mut paths = BTreeMap::new();
-        for path in recent.into_iter().chain([project.to_owned()]) {
-            paths.entry(path).or_insert_with_key(|p| active(p));
-        }
+        let mut paths: BTreeSet<_> = recent.into_iter().chain([project.to_owned()]).collect();
         if let Some(base) = library {
-            discover(base, &mut paths, active);
+            discover(base, &mut paths);
         }
         let mut names = HashSet::new();
         let mut duplicates = HashSet::new();
         let mut seen = HashSet::from([transport::project_key(project)]);
-        paths.retain(|path, _| {
+        paths.retain(|path| {
             if path != project && !seen.insert(transport::project_key(path)) {
                 return false;
             }
@@ -276,17 +274,19 @@ impl Catalog {
         // Read activity timestamps from the committed event stream. Polling
         // every service would reset its idle timer just to populate the picker.
         let mut catalog = Self::default();
-        for (path, active) in paths {
+        for path in paths {
             let local = path == project;
             let mut label = project_name(&path);
             if duplicates.contains(&label) {
                 let key = transport::project_key(&path);
                 label = format!("{label} · {}", &key[..6]);
             }
-            match Store::observed_roots(&path) {
-                Ok(rows) => catalog.add(&path, active, &label, &rows),
-                Err(_) if local => catalog.local_error = true,
-                Err(_) => {}
+            if let Some(row) = inspect(&path) {
+                if let Some(rows) = row.investigations {
+                    catalog.add(&path, row.status == "running", &label, &rows);
+                } else if local {
+                    catalog.local_error = true;
+                }
             }
         }
         for group in [&mut catalog.sessions, &mut catalog.saved] {
@@ -341,7 +341,7 @@ impl Catalog {
 
 // Search only an explicitly trusted library and project groups beneath it.
 // Never descend into project builds or follow links.
-fn discover(base: &Path, paths: &mut BTreeMap<PathBuf, bool>, active: impl Fn(&Path) -> bool) {
+fn discover(base: &Path, paths: &mut BTreeSet<PathBuf>) {
     let mut entries = walkdir::WalkDir::new(base)
         .max_depth(2)
         .follow_links(false)
@@ -358,9 +358,7 @@ fn discover(base: &Path, paths: &mut BTreeMap<PathBuf, bool>, active: impl Fn(&P
             if entry.depth() < 2 {
                 entries.skip_current_dir();
             }
-            paths
-                .entry(path.to_path_buf())
-                .or_insert_with(|| active(path));
+            paths.insert(path.to_owned());
         }
     }
 }
@@ -372,7 +370,7 @@ enum Message {
     Closed,
     Lookup(Lookup),
     Reply(u64, Option<Value>),
-    Catalog(Catalog),
+    Catalog(Catalog, Inventory),
     Frame(u64, Result<Option<Value>>),
 }
 
@@ -445,6 +443,8 @@ pub(super) fn monitor(
     let mut recheck = Instant::now();
     let mut cursor: Option<Cursor> = None;
     let mut catalog: Option<Catalog> = None;
+    let mut inventory = Inventory::default();
+    let mut refresh_saved = Instant::now();
     let mut target: Option<Target> = None;
     // A catalog rescan can choose a new investigation before its first
     // frame arrives. Until then all clicks still belong to the old frame.
@@ -482,9 +482,16 @@ pub(super) fn monitor(
             scanning = true;
             let (path, channel) = (project.clone(), send.clone());
             let base = library.clone();
+            // Only saved picker labels can be reused. Always recheck leases,
+            // live investigations, selected frames and explicit refreshes.
+            if need_sessions || catalog.is_none() || now >= refresh_saved {
+                inventory = Inventory::default();
+                refresh_saved = now + Duration::from_secs(30);
+            }
+            let mut index = std::mem::take(&mut inventory);
             thread::spawn(move || {
-                let catalog = Catalog::scan(&path, base.as_deref());
-                let _ = channel.send(Message::Catalog(catalog));
+                let catalog = Catalog::scan(&path, base.as_deref(), &mut index);
+                let _ = channel.send(Message::Catalog(catalog, index));
             });
         }
         if !paused && !fetching && now >= next_frame && catalog.is_some() {
@@ -570,7 +577,8 @@ pub(super) fn monitor(
                 writeln!(output, "{reply}")?;
                 output.flush()?;
             }
-            Message::Catalog(next) => {
+            Message::Catalog(next, index) => {
+                inventory = index;
                 scanning = false;
                 next_scan = Instant::now() + Duration::from_secs(4);
                 if !paused {
@@ -716,7 +724,9 @@ mod tests {
             ..Default::default()
         };
         writers[1].append(&note, "write")?;
-        let catalog = Catalog::collect(&local, Some(&library), vec![latest.clone()], |_| false);
+        let catalog = Catalog::collect(&local, Some(&library), vec![latest.clone()], |p| {
+            Inventory::default().inspect(p, true)
+        });
         assert_eq!(catalog.saved.len(), 2);
         let target = catalog.select(&local, (false, None), "", None).unwrap();
         assert_eq!(target.project, latest);
@@ -791,7 +801,7 @@ mod tests {
         let server = start()?;
         let opened = transport::request(&project, json!({"op":"open","objective":"Conjecture"}))?;
         let launcher = dir.path().join("unrelated");
-        let target = Catalog::scan(&launcher, None)
+        let target = Catalog::scan(&launcher, None, &mut Inventory::default())
             .select(&launcher, (false, None), "", None)
             .unwrap();
         assert_eq!(target.project, project);
@@ -908,7 +918,13 @@ mod tests {
             )?;
         }
         let recent = vec![a.clone(), b.clone()];
-        let picker = Catalog::collect(&a, None, recent.clone(), |path| path == a);
+        let picker = Catalog::collect(&a, None, recent.clone(), |path| {
+            let mut row = Inventory::default().inspect(path, true)?;
+            if path == a {
+                row.status = "running";
+            }
+            Some(row)
+        });
         assert_eq!(picker.sessions.len(), 1);
         assert_eq!(picker.saved.len(), 1);
         let live = &picker.sessions[0];
@@ -917,7 +933,7 @@ mod tests {
         assert_ne!(live.target.selector, watched.target.selector);
         assert!(json!(live).get("target").is_none());
         assert!(!json!(live).to_string().contains("group-one"));
-        let stopped = Catalog::collect(&a, None, recent, |_| false);
+        let stopped = Catalog::collect(&a, None, recent, |p| Inventory::default().inspect(p, true));
         assert!(
             stopped
                 .saved

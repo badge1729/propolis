@@ -179,40 +179,83 @@ pub fn live_projects() -> Result<Vec<PathBuf>> {
     Ok(projects)
 }
 
-/// Read-only inventory. Do not launch a service or wake an idle one.
-pub fn sessions(include_recent: bool) -> Result<Value> {
-    let mut rows = Vec::new();
-    for project in recent_projects()? {
-        let active = owner(&project);
+/// The CLI and desktop resolve the same lease and read the same committed
+/// summaries. Neither a scan nor a saved-project lookup wakes a service.
+#[derive(serde::Serialize)]
+pub(crate) struct Session {
+    project: PathBuf,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automatic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub investigations: Option<Vec<Value>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Inventory {
+    saved: std::collections::HashMap<PathBuf, Vec<Value>>,
+}
+
+impl Inventory {
+    pub fn inspect(&mut self, project: &Path, include_recent: bool) -> Option<Session> {
+        let active = owner(project);
         if !include_recent && matches!(active, Ok(None)) {
-            continue;
+            return None;
         }
-        let mut row = json!({"project":project});
+        let mut row = Session {
+            project: project.to_owned(),
+            status: "saved",
+            version: None,
+            automatic: None,
+            error: None,
+            investigations: None,
+        };
         match active {
             Ok(Some((e, _))) => {
-                row["status"] = json!(if e.api == WORKSPACE_API {
+                row.status = if e.api == WORKSPACE_API {
                     "running"
                 } else {
                     "incompatible"
-                });
-                row["version"] = json!(e.version);
-                row["automatic"] = json!(e.auto);
+                };
+                row.version = e.version;
+                row.automatic = Some(e.auto);
             }
-            Ok(None) => row["status"] = json!("saved"),
+            Ok(None) => {
+                if let Some(saved) = self.saved.get(project) {
+                    row.investigations = Some(saved.clone());
+                    return Some(row);
+                }
+            }
             Err(e) => {
-                row["status"] = json!("unavailable");
-                row["error"] = json!(e.to_string());
+                row.status = "unavailable";
+                row.error = Some(e.to_string());
             }
         }
-        match Store::observed_roots(&project) {
+        self.saved.remove(project);
+        match Store::observed_roots(project) {
             Ok(mut roots) => {
                 roots.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
-                row["investigations"] = json!(roots);
+                if row.status == "saved" {
+                    self.saved.insert(project.to_owned(), roots.clone());
+                }
+                row.investigations = Some(roots);
             }
-            Err(e) => row["error"] = json!(e.to_string()),
+            Err(e) => row.error = Some(e.to_string()),
         }
-        rows.push(row);
+        Some(row)
     }
+}
+
+pub fn sessions(include_recent: bool) -> Result<Value> {
+    let mut index = Inventory::default();
+    let rows: Vec<_> = recent_projects()?
+        .iter()
+        .filter_map(|p| index.inspect(p, include_recent))
+        .collect();
     Ok(json!({"executable":env::current_exe()?,"sessions":rows}))
 }
 

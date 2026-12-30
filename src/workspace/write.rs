@@ -14,14 +14,19 @@ use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 impl Workspace {
-    pub(super) fn open_objective(&self, agent: &str, draft: &Draft) -> Result<String> {
+    pub(super) fn open_objective(
+        &self,
+        agent: &str,
+        draft: &Draft,
+        distinct: bool,
+    ) -> Result<String> {
         let title = draft.title.as_deref().context("Provide objective")?;
         // Catalog lookup and the first write share the project's single writer
         // lock. Two agents arriving together must agree on one investigation.
         let state = self.shared.lock();
         ensure!(!state.stopping, "Workspace closing");
         let db = &state.db;
-        if let Some(existing) = db.by_title(title)? {
+        if let Some(existing) = db.by_title(title, distinct)? {
             ensure!(
                 draft.formal.as_ref().is_none_or(|v| v == &existing.formal)
                     && draft
@@ -67,6 +72,13 @@ impl Workspace {
         );
         let root = select_root(&roots, change.root.as_deref())?;
         let tx = db.transaction()?;
+        let manuscript = match &change.subject {
+            Subject::FinalProof {
+                paper: Some(request),
+                ..
+            } => Some(request.load(db, &root, &shared.project)?),
+            _ => None,
+        };
         let (graph, subject, action) = change.prepare(db, &root)?;
         if let Some(action) = action
             && !change.scratch
@@ -131,7 +143,7 @@ impl Workspace {
             }
             None => (draft, activity),
             Some(job) if matches!(change.subject, Subject::FinalProof { .. }) => {
-                return self.finalize(&subject, &job, cancelled);
+                return self.finalize(&subject, &job, manuscript, cancelled);
             }
             Some(job) if change.scratch => {
                 let timeout = if change.wait { change.wait_ms } else { Some(0) };
@@ -155,6 +167,7 @@ impl Workspace {
             && let Some(check) = row["check"].as_object_mut()
         {
             check.remove("source");
+            check.remove("challenge");
             check.remove("localSource");
         }
         reading::record_reply(row, &q, &activity)
@@ -234,7 +247,7 @@ impl Mutation {
                 let r = graph.change(db, &self.agent, None, new, &self.draft)?;
                 return Ok((graph, r, Some("write")));
             }
-            Subject::FinalProof { id, revision } => {
+            Subject::FinalProof { id, revision, .. } => {
                 ensure!(
                     db.persistent(),
                     "Finalization requires a persistent project"
@@ -360,6 +373,9 @@ impl Mutation {
                     "Only proofs can be certified"
                 );
                 let mut spec = graph.plan(db, subject, self.timeout_ms, *mode)?;
+                if matches!(&self.subject,Subject::FinalProof{paper:Some(p),..} if p.palomar()) {
+                    spec["palomar"] = json!(true);
+                }
                 if let Some(prior) = compare_to {
                     spec["compareTo"] = json!(prior);
                 }

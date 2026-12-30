@@ -27,11 +27,11 @@ fn options(op: Op) -> Value {
     let (required, optional): (&[&str], &str) = match op {
         Op::Open => (
             &[],
-            "objective content formal modules area kind budget since",
+            "objective content formal modules area kind budget since distinct",
         ),
         Op::Context => (
             &[],
-            "id revision area kind budget since offset limit review",
+            "id revision area kind budget since offset limit review pageGuard",
         ),
         Op::Search | Op::Library => (
             &[],
@@ -51,7 +51,10 @@ fn options(op: Op) -> Value {
             "id revision wait waitMs timeoutMs outputLimit against scratch",
         ),
         Op::Export => (&["id", "revision"], ""),
-        Op::Finalize => (&["id"], "revision timeoutMs"),
+        Op::Finalize => (
+            &["id"],
+            "revision timeoutMs paper paperRevision format metadata",
+        ),
         Op::Restore => (
             &["id", "revision", "fromRevision"],
             "check wait waitMs timeoutMs",
@@ -91,8 +94,19 @@ fn reference() -> Value {
 
 fn property(op: Op, key: &str) -> Value {
     match key {
+        "distinct" => {
+            json!({"type":"boolean","description":"Allow creation despite a similar title. Exact titles still resume."})
+        }
+        "paper" => {
+            json!({"type":"string","description":"Saved Markdown manuscript ID in this investigation. Use $...$ and $$...$$ math. Adds a PDF, TeX and buildable Lean project."})
+        }
+        "paperRevision" => json!({"type":"integer","minimum":1}),
+        "format" => {
+            json!({"enum":["paper","palomar"],"description":"Requires paper. Default paper. Palomar needs metadata and a supported toolchain."})
+        }
+        "metadata" => crate::publication::metadata_schema(),
         "id" if op == Op::Finalize => {
-            json!({"type":"string","description":"Saved, unconditional Lean proof or refutation of the full original root. Certifies the selected revision and writes Proof.lean and Proof.json under dist/propolis."})
+            json!({"type":"string","description":"Saved, unconditional Lean proof or refutation of the full original root. Include paper for the standard publication package. Omit paper for Lean and receipt only."})
         }
         "id" => {
             json!({"type":"string","description":"Use an ID returned by context or search. Follow eventsRequest to wait for new records."})
@@ -192,6 +206,9 @@ fn property(op: Op, key: &str) -> Value {
             json!({"type":"integer","minimum":1,"maximum":if op==Op::Run{crate::experiment::MAX_TIME}else{crate::lean::MAX_TIME}})
         }
         "depth" => json!({"type":"integer","minimum":1,"maximum":8}),
+        "offset" if op == Op::Context => {
+            json!({"type":"integer","minimum":0,"description":"With id, page downstream records breadth first, starting at zero. Follow pageRequest."})
+        }
         "offset" | "waitMs" | "since" => json!({"type":"integer","minimum":0}),
         "check" | "pin" | "wait" | "detail" | "projectFiles" | "mathlib" | "review" | "scratch" => {
             json!({"type":"boolean"})

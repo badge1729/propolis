@@ -30,6 +30,7 @@ struct State {
 struct Shared {
     project: PathBuf,
     epoch: String,
+    observations: crate::lean::Observations,
     inner: Mutex<State>,
     ready: Condvar,
 }
@@ -91,6 +92,7 @@ impl Workspace {
         let db = Store::open(&project, memory)?;
         let shared = Arc::new(Shared {
             project,
+            observations: Default::default(),
             epoch: Uuid::new_v4().to_string(),
             ready: Condvar::new(),
             inner: Mutex::new(State {
@@ -159,9 +161,10 @@ impl Workspace {
             Command::Open {
                 agent,
                 seed,
+                distinct,
                 mut resume,
             } => {
-                let root = self.open_objective(&agent, &seed)?;
+                let root = self.open_objective(&agent, &seed, distinct)?;
                 if resume.op == Op::Read {
                     resume.id = Some(root.clone());
                 }

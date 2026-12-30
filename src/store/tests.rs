@@ -337,7 +337,10 @@ fn area_view_follows_input_closure_and_proofs_across_areas() -> Result<()> {
         db.view_rows(
             "root",
             &serde_json::from_value(json!({"op":"context","area":"A"}))?,
-            Some(("epoch", "env")),
+            Some(crate::model::Live {
+                epoch: "epoch",
+                environment: &|| "env",
+            }),
         )
     };
     let rows = view()?;
@@ -816,7 +819,19 @@ fn a_valid_result_from_another_job_cannot_be_reused_as_a_proof() -> Result<()> {
         assert!(db.certificate(&proof, "epoch", "env").is_err());
         let graph = Graph::new(db.focused("root", "@1")?);
         assert!(graph.stale.is_empty());
-        assert!(graph.view(&db, Some(("epoch", "env")), None, None).is_err());
+        assert!(
+            graph
+                .view(
+                    &db,
+                    Some(crate::model::Live {
+                        epoch: "epoch",
+                        environment: &|| "env"
+                    }),
+                    None,
+                    None
+                )
+                .is_err()
+        );
         // Existing databases predate output checksums. Keep their results
         // readable, still rejecting a contradictory outcome.
         db.db.execute(
@@ -869,5 +884,39 @@ fn malformed_event_returns_an_error_instead_of_panicking() -> Result<()> {
     db.append(&record("note", "@1", &[]), "created")?;
     db.db.execute("UPDATE events SET data='42'", [])?;
     assert!(db.events("root", Some(0), 10).is_err());
+    Ok(())
+}
+
+#[test]
+fn dependency_pages_load_only_the_affected_branch_and_its_inputs() -> Result<()> {
+    let db = Store::open(Path::new("."), true)?;
+    for r in [
+        record("problem", "root", &[]),
+        record("note", "base", &[]),
+        record("note", "side", &[]),
+        record("note", "child", &[("uses", "base"), ("uses", "side")]),
+        record("note", "end", &[("uses", "child")]),
+        record("statement", "unrelated", &[]),
+    ] {
+        db.append(&r, "created")?;
+    }
+    let other = db.record("root", "unrelated", 1)?;
+    db.submit(&mut job("other", &other), &json!({}))?;
+    let q = serde_json::from_value(
+        json!({"op":"context","root":"root","id":"base","offset":0,"limit":1}),
+    )?;
+    let rows = db.view_rows(
+        "root",
+        &q,
+        Some(crate::model::Live {
+            epoch: "epoch",
+            environment: &|| panic!("unrelated verifier evidence reached page"),
+        }),
+    )?;
+    let ids: Vec<_> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["root", "base", "side", "child", "end"]);
+    let page = crate::views::query(&q, &rows, &[])?;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["dependents"][0]["id"], "child");
     Ok(())
 }

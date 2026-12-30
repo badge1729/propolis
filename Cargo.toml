@@ -1,7 +1,7 @@
 [package]
 name = "propolis"
 default-run = "propolis"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["lean", "mathematics", "proofs", "mcp"]
 categories = ["command-line-utilities", "science"]
 include = [
-    "src/**", "lean/Verify.lean", "/lean-toolchain", "eval/**", "examples/**", "tests/**", "docs/**",
+    "src/**", "templates/**", "lean/Verify.lean", "/lean-toolchain", "eval/**", "examples/**", "tests/**", "docs/**",
     "/README.md", "/AGENTS.md", "/ARCHITECTURE.md", "/CONTRIBUTING.md", "/SECURITY.md",
     "/LICENSE", "/Cargo.lock", "/build.rs", "scripts/check.ps1",
     "scripts/install.sh", "scripts/install.ps1", "scripts/test-*.mjs", "skills/propolis/SKILL.md",
@@ -24,6 +24,7 @@ jiff = { version = "1.1", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 fs2 = "0.4"
 hex = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -42,6 +43,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

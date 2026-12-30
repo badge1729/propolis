@@ -173,3 +173,200 @@ mod windows {
         }
     }
 }
+
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    io::Read,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+const POLL: Duration = Duration::from_millis(25);
+pub(crate) fn capture(mut cmd: Command, deadline: &Deadline) -> Result<String> {
+    const LIMIT: usize = 1024 * 1024;
+    let mut streams = [Vec::new(), Vec::new()];
+    let status = Group::run(cmd.stdin(Stdio::null()), deadline, |err, bytes| {
+        let dest = &mut streams[err as usize];
+        let n = LIMIT.saturating_sub(dest.len()).min(bytes.len());
+        if dest.len() <= LIMIT {
+            dest.extend_from_slice(&bytes[..n]);
+            if n < bytes.len() {
+                dest.extend_from_slice(b"\n[output truncated]");
+            }
+        }
+        Ok(())
+    })
+    .with_context(|| format!("Launching {}", cmd.get_program().to_string_lossy()))?;
+    let [stdout, stderr] = streams.map(|s| String::from_utf8_lossy(&s).into_owned());
+    ensure!(
+        status.success(),
+        "{} failed ({status}): {}{}",
+        cmd.get_program().to_string_lossy(),
+        stderr.trim(),
+        stdout.trim()
+    );
+    Ok(stdout)
+}
+
+pub(crate) fn unpack(
+    dir: &std::path::Path,
+    release: &str,
+    name: &str,
+    sha256: &str,
+    deadline: &Deadline,
+) -> Result<()> {
+    let mut download = Command::new("curl");
+    download
+        .current_dir(dir)
+        .args([
+            "-q",
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--max-filesize",
+            "33554432",
+            "-o",
+            name,
+        ])
+        .arg(format!("https://github.com/{release}/{name}"));
+    capture(download, deadline).context("Downloading release archive with curl")?;
+    ensure!(
+        crate::digest(std::fs::read(dir.join(name))?) == sha256,
+        "release archive checksum mismatch"
+    );
+    let mut extract = Command::new("tar");
+    extract.current_dir(dir).args(["-xf", name]);
+    capture(extract, deadline).context("Extracting release archive with tar")?;
+    Ok(())
+}
+
+pub(crate) enum Phase {
+    Program(u64),
+    Publication,
+    Setup,
+    Lean(&'static str),
+}
+pub(crate) struct Deadline<'a> {
+    pub cancel: &'a AtomicBool,
+    pub end: Instant,
+    pub phase: Phase,
+}
+
+impl Deadline<'_> {
+    pub fn check(&self) -> Result<()> {
+        let program = matches!(self.phase, Phase::Program(_) | Phase::Publication);
+        if self.cancel.load(Ordering::Acquire) {
+            bail!(if program {
+                "Cancelled"
+            } else {
+                "Lean check cancelled"
+            });
+        }
+        if Instant::now() >= self.end {
+            match self.phase {
+                Phase::Publication => bail!(
+                    "Publication build timed out. Check the dependency and typesetting tools."
+                ),
+                Phase::Program(ms) => bail!("Time limit exceeded ({ms} ms)"),
+                Phase::Setup => bail!(
+                    "Lean toolchain setup timed out. Check the selected toolchain and network access."
+                ),
+                Phase::Lean(name) => bail!(
+                    "Lean check timed out during {name}. Retry with a larger timeoutMs (finalize --timeout-ms)."
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn recv<T>(&self, rx: &Receiver<T>) -> Result<T> {
+        loop {
+            self.check()?;
+            let remaining = self.end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(POLL.min(remaining)) {
+                Ok(v) => {
+                    self.check()?;
+                    return Ok(v);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Lean worker disconnected"),
+            }
+        }
+    }
+
+    pub fn wait(&self, process: &mut Group) -> Result<ExitStatus> {
+        loop {
+            self.check()?;
+            if let Some(status) = process.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(POLL.min(self.end.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+// Bound producer memory as well as the bytes retained by the consumer.
+type Chunk = (bool, io::Result<Vec<u8>>);
+
+fn collect(
+    mut stream: impl Read + Send + 'static,
+    err: bool,
+    tx: SyncSender<Chunk>,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("process-output".into())
+        .spawn(move || {
+            let mut buf = [0; 8192];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send((err, Ok(buf[..n].to_vec()))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send((err, Err(e)));
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+impl Group {
+    /// Single-use processes share the same exit, cancellation and pipe lifecycle.
+    /// The caller decides whether excess output is fatal or merely truncated.
+    pub(crate) fn run(
+        command: &mut Command,
+        budget: &Deadline,
+        mut consume: impl FnMut(bool, &[u8]) -> Result<()>,
+    ) -> Result<ExitStatus> {
+        budget.check()?;
+        let (mut process, stdout, stderr) =
+            Group::piped(command).context("Starting child process")?;
+        let (tx, rx) = mpsc::sync_channel(8);
+        collect(stdout, false, tx.clone())?;
+        collect(stderr, true, tx)?;
+        let tick = Duration::from_millis(10);
+        // The parent can exit with buffered diagnostics pending, or close
+        // both pipes before exiting. Reap descendants before waiting for EOF.
+        loop {
+            budget.check()?;
+            process.try_wait()?;
+            let delay = tick.min(budget.end.saturating_duration_since(Instant::now()));
+            match rx.recv_timeout(delay) {
+                Ok((err, bytes)) => {
+                    consume(err, &bytes?)?;
+                }
+                Err(RecvTimeoutError::Disconnected) => return budget.wait(&mut process),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}

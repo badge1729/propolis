@@ -222,7 +222,8 @@ pub fn update(pin: Option<String>, rollback: bool) -> Result<Value> {
         "Rename the downloaded file to {name} or use the release installer before updating."
     );
     let path = serde_json::to_value(&current)?;
-    let unchanged = || json!({"status":"current","version":VERSION,"executable":path,"drained":[]});
+    let skills = || env::home_dir().map(|home| super::refresh(&home));
+    let unchanged = || json!({"status":"current","version":VERSION,"executable":path,"drained":[],"skills":skills()});
     let mut activation = Activation::lock(dir)?;
     ensure!(
         version(&current)? == VERSION,
@@ -281,7 +282,7 @@ pub fn update(pin: Option<String>, rollback: bool) -> Result<Value> {
     Ok(json!({
         "status":if rollback { "rolled-back" } else { "updated" },
         "executable":path,"version":next,"previousVersion":VERSION,"drained":guard.drained,
-        "hint":"Restart long-lived clients. Refresh any older installed skill with propolis setup codex or propolis setup claude."
+        "skills":skills(),"hint":"Restart long-lived clients and agent sessions to load the updated guide."
     }))
 }
 

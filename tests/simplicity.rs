@@ -30,6 +30,14 @@ fn a_sketch_is_progress_and_only_an_unconditional_root_draft_offers_to_finish() 
             request["op"] = json!("check");
             request["certify"] = json!(true);
         }
+        if !memory {
+            let guidance = draft["completion"].as_str().unwrap();
+            assert!(
+                guidance.contains("paper to finishRequest")
+                    && guidance.contains("pdf and directory")
+            );
+            assert_eq!(draft["completion"], w.handle(json!({}))?["completion"]);
+        }
         assert_eq!(draft["finishRequest"], request);
         assert_eq!(w.handle(json!({}))?["finishRequest"], request);
         let review = w.handle(json!({"op":"context","id":"@5","review":true}))?;

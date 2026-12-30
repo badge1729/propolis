@@ -11,8 +11,11 @@ pub fn schema() -> Value {
         "op":{"type":"string","default":"context","examples":PRIMARY}
     });
     for (op, fields) in [
-        (Op::Open, "objective"),
-        (Op::Context, "root agent area id budget detail review"),
+        (Op::Open, "objective distinct"),
+        (
+            Op::Context,
+            "root agent area id budget detail review offset limit pageGuard",
+        ),
         (Op::Schema, "for"),
         (Op::Search, "query mathlib"),
         (
@@ -28,7 +31,7 @@ pub fn schema() -> Value {
     }
     json!({
         "type":"object",
-        "description":format!("Send {{}} to resume or open by title. {} Use finalize on the saved proof ID. Ask for guide or schema for examples and fields.", super::COMPLETION),
+        "description":"Send {} to resume. Use guide for examples or schema for operation fields.",
         "properties":properties,
         "additionalProperties":true
     })
@@ -40,16 +43,15 @@ pub fn guide() -> Value {
         "operations":PRIMARY,"kinds":PRIMITIVES,
         "workflow":[
             crate::WORKSPACE_HINT,
-            "With --root, resume with {}. Otherwise open by exact title and use the returned root on subsequent requests.",
-            super::COMPLETION,
-            "Once the claim is clear, write formal on the root using its id and revision. Compare definitions, hypotheses and quantifiers with revision 1. A proof sketch, experiment or checked lemma is partial progress.",
-            "Follow team entries or send {\"op\":\"search\"} to browse saved work. Use readRequest for exact revisions. Follow pageRequest for more or restartRequest if results moved. Use eventsRequest and then nextRequest for the full change feed.",
-            "Focus context on a statement ID to see dependencies, attempts and evidence. For independent review, supply the candidate id, revision and review:true. Follow the returned redacted reads for more.",
-            "Use scratch:true for trial runs and checks. Programs and Lean run with your local privileges. If work is pending, follow next instead of resubmitting.",
+            "Run propolis agent \"Question\" --project DIR or resume with --root UUID and send {}. Keep the stream open. Use --distinct only for a different problem.",
+            "Use trusted projects. Lean and programs run with your privileges. Run propolis setup lean --project DIR if needed.",
+            "Find work with search or context. Follow readRequest, pageRequest and next. Use scratch:true for trial checks and runs.",
             crate::WRITING_HINT,
-            "Search with kind:proof for Lean names and signatures. Put a checked hit's pin in uses and call its name in Lean. Reserve related for background, requires for assumptions and inputs for program data.",
-            "Edit with write, id and revision. Each supplied link field replaces its group. Omit unchanged groups. After changing a helper body, check or finalize the consumer directly. Propolis refreshes compatible pins and checks the chain together. Review changed statements and definitions explicitly.",
-            "Save a named Lean proof with proves or refutes pointing to the root. Follow finishRequest to certify it and return the file and receipt. In memory, check with certify:true and export. An explicitly accepted revision of a different formal conjecture cannot resolve the original."
+            "Edit with write, id and revision. Send changed fields only. Each link field replaces its group. Use pins for dependencies, related for background, requires for assumptions and inputs for program data.",
+            "Match formal to the original definitions, assumptions and quantifiers. Keep variants separate. Search kind:proof for helpers, include their pins in uses and call them by name. After tactic edits, recheck the dependent proof directly.",
+            "Save a named Lean proof targeting the root with proves or refutes. Discharge all premises.",
+            super::COMPLETION,
+            "In memory, certify and export. For Palomar, confirm licensing and attribution, use a supported Lean version and report Comparator status."
         ],
         "examples":[
             {"op":"open","objective":"Consecutive sums","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
@@ -57,7 +59,8 @@ pub fn guide() -> Value {
             {"op":"write","title":"Consecutive sums through n = 11","area":"Arithmetic","content":"**Tested range** $0 ≤ n ≤ 11$\n\nEvery tested sum equals $2n+1$. Try reassociating for general $n$.","uses":["@1"]},
             {"op":"context","id":"ROOT"},
             {"op":"write","proves":"ROOT","name":"consecutive_sum","related":["@2"],"lean":"intro n\nrw [Nat.two_mul, Nat.add_assoc]"},
-            {"op":"finalize","id":"@3","revision":1}
+            {"op":"write","title":"Sum of consecutive natural numbers","content":"For every natural number $n$, the sum of $n$ and its successor is $2n+1$.\n\n**Proof.** Associativity gives $n+(n+1)=(n+n)+1$. Since $n+n=2n$, this proves the claim."},
+            {"op":"finalize","id":"@3","revision":1,"paper":"@4"}
         ],
         "placeholders":"This example starts in an empty project. Replace ROOT, local IDs and revisions with the values returned by Propolis."
     })
@@ -71,7 +74,7 @@ pub fn guide() -> Value {
 pub fn demo(w: &Workspace) -> Result<Value> {
     // The ordinary client wait can expire during a cold compiler start.
     // The in-memory demo needs a final result before dropping its workspace.
-    const WAIT_MS: u64 = crate::lean::DEFAULT_TIME + 30_000;
+    const WAIT_MS: u64 = 3 * crate::lean::DEFAULT_TIME + 30_000;
     let problem = w.handle(json!({
         "op":"open", "objective":"Odd squares modulo eight", "agent":"lead",
         "formal":"∀ k : Nat, (2*k+1)^2 % 8 = 1"

@@ -38,6 +38,10 @@ impl Project {
             .env("PROPOLIS_WORKSPACE_SESSION_DIR", &self.sessions)
             .arg("--project")
             .arg(&self.project);
+        if self.exe != std::path::Path::new(EXE) {
+            cmd.env("USERPROFILE", self._temp.path())
+                .env("HOME", self._temp.path());
+        }
         cmd
     }
     fn run(&self, args: &[&str]) -> Value {
@@ -332,6 +336,41 @@ fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
 }
 
 #[test]
+fn titled_agent_starts_once_and_refuses_ambiguous_work() {
+    let mut p = Project::new();
+    p.project.push("fresh");
+    let write = r#"{"op":"write","content":"Test the boundary."}"#;
+    let replies = lines(p.cli().args(["agent", "Case X", "--agent", "Ada"]), write);
+    assert_eq!(replies.len(), 2);
+    let root = replies[0]["root"].as_str().unwrap();
+    assert_eq!(replies[1]["root"], root);
+    assert_eq!(replies[1]["agent"], "Ada");
+    assert_eq!(replies[1]["id"], "@1");
+    for title in ["case x", "Case   X?", "CASE X？"] {
+        let conflict = p.cli().args(["agent", title]).output().unwrap();
+        assert!(!conflict.status.success());
+        let reply: Value = serde_json::from_slice(&conflict.stdout).unwrap();
+        assert!(reply["error"].as_str().unwrap().contains(root));
+    }
+    assert_eq!(p.run(&["list"])["total"], 1);
+    let other = p.run(&["open", "Case x", "--distinct"]);
+    assert_ne!(other["root"], root);
+    assert_eq!(
+        p.run(&["open", "Case x", "--distinct"])["root"],
+        other["root"]
+    );
+    assert_eq!(p.run(&["open", "--root", root])["root"], root);
+    p.run(&["stop"]);
+    let second = lines(
+        p.cli().args(["agent", "Case X"]),
+        r#"{"op":"read","id":"@1"}"#,
+    );
+    assert_eq!(second[0]["root"], root);
+    assert_eq!(second[1]["content"], "Test the boundary.");
+    assert_eq!(p.run(&["list"])["total"], 2);
+}
+
+#[test]
 fn open_bootstraps_a_project_and_returns_reusable_agent_arguments() {
     let mut p = Project::new();
     p.project = p.project.join("Fresh investigation");
@@ -575,10 +614,16 @@ fn getting_started_walkthrough_recovers_the_research_area() {
         .0
         .trim();
     let replies = lines(
-        p.cli().args(["agent", "--memory", "--agent", "planner"]),
+        p.cli().args([
+            "agent",
+            "Odd squares modulo eight",
+            "--memory",
+            "--agent",
+            "planner",
+        ]),
         walkthrough,
     );
-    assert_eq!(replies.len(), walkthrough.lines().count());
+    assert_eq!(replies.len(), 1 + walkthrough.lines().count());
     for reply in &replies {
         assert_ne!(reply["status"], "error", "{reply}");
     }
@@ -1186,7 +1231,7 @@ fn automatic_starts_fail_during_activation_but_can_start_in_parallel() {
 }
 
 #[test]
-fn killed_event_subscriber_releases_the_wait_and_return_directory() {
+fn killed_event_subscriber_leaves_no_request_files() {
     let p = Project::new();
     let root = p.run(&["open", "Abandoned wait"])["root"].clone();
     let inbox = p.sessions.join(p.instance().to_string());
@@ -1196,31 +1241,28 @@ fn killed_event_subscriber_releases_the_wait_and_return_directory() {
             "op":"events", "root": root, "since":9999, "waitMs":60000
         }),
     );
-    let start = Instant::now();
-    let directory = loop {
-        if let Some(path) = fs::read_dir(&inbox)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| path.join("claimed").is_file())
-        {
-            break path;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "poll never claimed"
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
+    thread::sleep(Duration::from_millis(250));
+    assert!(client.try_wait().unwrap().is_none());
     client.kill().unwrap();
     client.wait().unwrap();
-    let start = Instant::now();
-    while directory.exists() {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "abandoned wait kept its lease"
-        );
-        thread::sleep(Duration::from_millis(20));
+    for entry in fs::read_dir(inbox).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(name == "owner" || name == "clients");
     }
     assert_eq!(p.run(&["list"])["investigations"][0]["id"], root);
+}
+
+#[test]
+fn agent_stream_preserves_frames_larger_than_the_pipe_buffer() {
+    let p = Project::new();
+    let content = "\u{e9}".repeat(100_000);
+    let write = json!({"op":"write","content":content});
+    let read = json!({"op":"read","id":"@1","budget":131072});
+    let replies = lines(
+        p.cli().args(["agent", "Large text"]),
+        format!("{write}\n{read}\n"),
+    );
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[1]["id"], "@1", "{}", replies[1]["error"]);
+    assert!(replies[2]["content"] == content, "{}", replies[2]["error"]);
 }

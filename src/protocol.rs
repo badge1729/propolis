@@ -62,7 +62,7 @@ const PRIMARY: &[Op] = &[
     Op::Check,
     Op::Finalize,
 ];
-pub(crate) const COMPLETION: &str = "Formalize the full original question on the root. Continue until Lean certifies an unconditional proof or refutation. If blocked, report the remaining gap.";
+pub(crate) const COMPLETION: &str = "Formalize the original question on the root. Obtain an unconditional Lean proof or refutation. Save a rigorous Markdown proof. In persistent projects, add its ID as paper to finishRequest and return pdf and directory. Use Palomar only on request. Report any remaining gap.";
 
 const ADVANCED: &[Op] = &[
     Op::Guide,

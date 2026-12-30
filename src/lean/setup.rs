@@ -10,7 +10,6 @@ use std::{
         self,
         consts::{ARCH, EXE_SUFFIX, OS},
     },
-    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::AtomicBool,
@@ -48,30 +47,13 @@ fn install_elan(deadline: &Deadline) -> Result<()> {
     let (name, sha256) = archive()?;
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
-    let mut download = Command::new("curl");
-    download
-        .current_dir(dir)
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--max-filesize",
-            "8388608",
-            "-o",
-            name,
-        ])
-        .arg(format!(
-            "https://github.com/leanprover/elan/releases/download/v4.5.0/{name}"
-        ));
-    capture(download, deadline).context("Downloading Elan with curl")?;
-    ensure!(
-        crate::digest(fs::read(dir.join(name))?) == sha256,
-        "Elan checksum mismatch"
-    );
-    let mut extract = Command::new("tar");
-    extract.current_dir(dir).args(["-xf", name]);
-    capture(extract, deadline).context("Extracting Elan with tar")?;
+    crate::process::unpack(
+        dir,
+        "leanprover/elan/releases/download/v4.5.0",
+        name,
+        sha256,
+        deadline,
+    )?;
     let mut installer = Command::new(dir.join(format!("elan-init{EXE_SUFFIX}")));
     installer
         .current_dir(dir)
@@ -126,6 +108,7 @@ pub fn setup(project: &Path) -> Result<Value> {
     ensure!(project.is_dir(), "Choose an existing project directory");
     let pin = toolchain(project)?;
     let deadline = Deadline {
+        phase: crate::process::Phase::Setup,
         cancel: &AtomicBool::new(false),
         end: Instant::now() + Duration::from_secs(3600),
     };
@@ -148,6 +131,7 @@ pub fn setup(project: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn proxies_and_direct_compilers_follow_search_order() -> Result<()> {

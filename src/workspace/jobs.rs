@@ -361,6 +361,7 @@ pub(super) fn render_job(mut job: Value, q: &Query) -> Result<Value> {
         && let Some(o) = result.as_object_mut()
     {
         o.remove("source");
+        o.remove("challenge");
         o.remove("localSource");
     }
     row[if lean { "check" } else { "result" }] = result;

@@ -168,6 +168,52 @@ fn only_explicit_counterexamples_are_flagged_and_warnings_remain_visible() -> Re
 }
 
 #[test]
+fn downstream_pages_cover_the_graph_and_guard_only_affected_rows() -> Result<()> {
+    let mut rows = vec![
+        json!({"id":"r","kind":"problem","revision":1,"status":"open"}),
+        json!({"id":"a","kind":"note","revision":1,"links":[{"id":"b","rel":"uses"}]}),
+    ];
+    for n in 0..1000 {
+        rows.push(
+            json!({"id":format!("@{n}"),"revision":1,"kind":"note","status":"stale",
+        "links":[{"id":"a","revision":1,"rel":"uses"}]}),
+        );
+    }
+    rows.push(json!({"id":"b","kind":"note","revision":1,"links":[{"id":"@1","rel":"uses"},{"id":"@2","rel":"uses"}]}));
+    let fetch = |q: &Value, rows: &[Value]| query(Path::new("."), q, rows, &[]);
+    let first = fetch(
+        &json!({"op":"context","root":"r","id":"a","budget":1024}),
+        &rows,
+    )?;
+    assert_eq!(first["impact"]["direct"], 1000);
+    assert_eq!(first["impact"]["downstream"], 1001);
+    let mut page = first.clone();
+    let mut ids = HashSet::new();
+    loop {
+        assert!(page.to_string().chars().count() <= 1024);
+        for entry in array(&page, "dependents") {
+            assert!(ids.insert(entry["id"].clone()));
+            assert_eq!(entry["readRequest"]["revision"], 1);
+        }
+        if page["pageRequest"].is_null() {
+            break;
+        }
+        assert_eq!(page["pageRequest"]["offset"], ids.len());
+        page = fetch(&page["pageRequest"], &rows)?;
+    }
+    assert_eq!(ids.len(), 1001);
+    assert!(ids.contains(&json!("b")));
+    let next = &first["pageRequest"];
+    rows.push(json!({"id":"unrelated","revision":1,"kind":"note"}));
+    assert_eq!(fetch(next, &rows)?["total"], 1001);
+    rows[2]["revision"] = json!(2);
+    let changed = fetch(next, &rows)?;
+    assert_eq!(changed["status"], "changed");
+    assert_eq!(fetch(&changed["restartRequest"], &rows)?["offset"], 0);
+    Ok(())
+}
+
+#[test]
 fn dependency_impact_counts_each_consumer_once_and_excludes_frozen_inputs() -> Result<()> {
     let rows = [
         json!({"id":"r","kind":"problem","links":[{"id":"@1","rel":"uses","pinned":true}]}),

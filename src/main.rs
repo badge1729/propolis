@@ -46,12 +46,24 @@ struct Session {
     root: Option<uuid::Uuid>,
 }
 
+#[derive(clap::Args)]
+struct Start {
+    /// Start or resume by title. An exact match always resumes.
+    #[arg(conflicts_with = "root")]
+    objective: Option<String>,
+    /// Create a separate investigation despite a similar title.
+    #[arg(long, requires = "objective")]
+    distinct: bool,
+    #[command(flatten)]
+    session: Session,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create a project directory and add a Lean pin if missing.
     Init { dir: Option<PathBuf> },
     /// Start or resume an investigation by exact title. With no title, show current work.
-    Open { objective: Option<String> },
+    Open(Start),
     /// Set up an optional tool for the current user.
     Setup { tool: setup::Tool },
     /// Replace this installation with a checksum-verified GitHub release.
@@ -73,8 +85,8 @@ enum Command {
     },
     /// Print the JSON request schema used by MCP.
     Schema,
-    /// Read one JSON request per line on stdin, returning replies in order.
-    Agent(Session),
+    /// Read JSON Lines. With a title, first emit context and bind the stream to that investigation.
+    Agent(Start),
     /// Start an MCP stdio server exposing propolis_run.
     Mcp(Session),
     /// Print an MCP client configuration for this project and agent.
@@ -93,6 +105,16 @@ enum Command {
         /// Require this revision to still be current.
         #[arg(long)]
         revision: Option<i64>,
+        /// Saved Markdown manuscript ID. Include a PDF, editable TeX and a Lean project.
+        #[arg(long)]
+        paper: Option<String>,
+        #[arg(long, requires = "paper")]
+        paper_revision: Option<i64>,
+        #[arg(long,requires="paper",value_parser=["paper","palomar"])]
+        format: Option<String>,
+        /// JSON publication metadata file, read locally by this client.
+        #[arg(long, requires = "paper")]
+        metadata: Option<PathBuf>,
         /// Lean execution time limit in milliseconds.
         #[arg(long)]
         timeout_ms: Option<u64>,
@@ -289,7 +311,7 @@ fn run(cli: Cli) -> Result<()> {
                     | Command::Stop
                     | Command::Init { .. }
                     | Command::Ui { .. }
-                    | Command::Open { .. }
+                    | Command::Open(_)
                     | Command::Finalize { .. }
                     | Command::Setup { .. }
                     | Command::Update { .. }
@@ -306,7 +328,7 @@ fn run(cli: Cli) -> Result<()> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     let research = matches!(
         cli.command,
-        Command::Open { .. }
+        Command::Open(_)
             | Command::Agent(_)
             | Command::Mcp(_)
             | Command::Request { .. }
@@ -327,7 +349,11 @@ fn run(cli: Cli) -> Result<()> {
             Ok(client)
         }
     };
+    let stream = matches!(cli.command, Command::Agent(_));
     match cli.command {
+        Command::Agent(start) if start.objective.is_none() => {
+            json_lines(&client()?.with_root(start.session.root))
+        }
         Command::Init { dir } => {
             ensure!(
                 dir.is_none() || !explicit,
@@ -335,18 +361,28 @@ fn run(cli: Cli) -> Result<()> {
             );
             init(dir.as_deref().unwrap_or(&project))
         }
-        Command::Open { objective } => {
-            let mut request = json!({});
-            if let Some(title) = objective {
+        Command::Open(start) | Command::Agent(start) => {
+            let request = if let Some(title) = start.objective {
                 ensure!(!title.trim().is_empty(), "Give the investigation a title");
-                request = json!({"op":"open","objective":title});
-            }
+                let mut request = json!({"op":"open","objective":title});
+                if start.distinct {
+                    request["distinct"] = json!(true);
+                }
+                request
+            } else {
+                json!({})
+            };
             json_path(&project)?;
-            fs::create_dir_all(&project)?;
+            if !cli.memory {
+                fs::create_dir_all(&project)?;
+            }
             let path = json_path(&transport::project_path(&project)?)?;
-            let mut context = client()?.call(request)?;
+            let client = client()?.with_root(start.session.root);
+            let mut context = client.call(request)?;
             context["project"] = path;
-            if let Some(root) = context["root"].as_str() {
+            if let Some(root) = context["root"].as_str()
+                && !cli.memory
+            {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 let ui = json!(["ui", "--project", context["project"], "--root", root]);
                 context["agentArgs"] =
@@ -359,7 +395,12 @@ fn run(cli: Cli) -> Result<()> {
                     context["executable"] = json_path(&env::current_exe()?)?;
                 }
             }
-            print_json(&context)
+            print_json(&context)?;
+            if stream {
+                let root = serde_json::from_value(context["root"].clone())?;
+                return json_lines(&client.with_root(Some(root)));
+            }
+            Ok(())
         }
         Command::Setup { tool } => print_json(&setup::install(tool, &project)?),
         Command::Update { version, rollback } => print_json(&setup::update(version, rollback)?),
@@ -395,7 +436,6 @@ fn run(cli: Cli) -> Result<()> {
         Command::Serve { auto } => transport::serve(&project, auto),
         Command::Stop => print_json(&transport::stop(&project)?),
         Command::Demo => print_json(&in_memory_demo(&project)?),
-        Command::Agent(session) => json_lines(&client()?.with_root(session.root)),
         Command::Mcp(session) => {
             let client = Arc::new(client()?.with_root(session.root));
             let result = transport::mcp_stdio(client.clone());
@@ -408,10 +448,29 @@ fn run(cli: Cli) -> Result<()> {
         Command::Finalize {
             id,
             revision,
+            paper,
+            paper_revision,
+            format,
+            metadata,
             timeout_ms,
             session,
         } => {
             let mut request = json!({"op":"finalize","id":id});
+            if let Some(id) = paper {
+                request["paper"] = json!(id);
+            }
+            if let Some(rev) = paper_revision {
+                request["paperRevision"] = json!(rev);
+            }
+            if let Some(fmt) = format {
+                request["format"] = json!(fmt);
+            }
+            if let Some(path) = metadata {
+                let data = std::fs::read_to_string(&path)
+                    .with_context(|| format!("Reading {}", path.display()))?;
+                request["metadata"] = serde_json::from_str(data.trim_start_matches('\u{feff}'))
+                    .context("Expected publication metadata JSON")?;
+            }
             if let Some(revision) = revision {
                 request["revision"] = json!(revision);
             }
@@ -503,10 +562,13 @@ fn main() -> ExitCode {
     let startup = matches!(cli.command, Command::Serve { auto: true });
     let shell = matches!(
         cli.command,
-        Command::Request { .. }
+        Command::Agent(Start {
+            objective: Some(_),
+            ..
+        }) | Command::Request { .. }
             | Command::Finalize { .. }
             | Command::Init { .. }
-            | Command::Open { .. }
+            | Command::Open(_)
             | Command::Setup { .. }
             | Command::Update { .. }
             | Command::List

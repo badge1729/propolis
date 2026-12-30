@@ -32,6 +32,29 @@ pub fn install(tool: Tool, project: &Path) -> Result<Value> {
     skill(&home.join(folder).join("skills/propolis"))
 }
 
+// The installed skill delegates version-specific instructions to the active
+// executable's guide. Migrate only existing official copies on update.
+pub(super) fn refresh(home: &Path) -> Value {
+    let mut report = json!({});
+    for (client, folder) in [("codex", ".agents"), ("claude", ".claude")] {
+        let dir = home.join(folder).join("skills/propolis");
+        let path = dir.join("SKILL.md");
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => report[client] = json!({"error":e.to_string()}),
+            Ok(meta) if !meta.is_file() => report[client] = json!("skipped"),
+            Ok(_) => {
+                report[client] = match skill(&dir) {
+                    Ok(v) if v["installed"] == true => json!("refreshed"),
+                    Ok(_) => json!("current"),
+                    Err(e) => json!({"skipped":e.to_string()}),
+                }
+            }
+        }
+    }
+    report
+}
+
 fn skill(dir: &Path) -> Result<Value> {
     let text = include_str!("../skills/propolis/SKILL.md").replace("\r\n", "\n");
     let path = dir.join("SKILL.md");
@@ -68,6 +91,9 @@ fn skill(dir: &Path) -> Result<Value> {
                         | "bf3a77f691e20d64a0c54593652f2f91c0c4576835569c62b9872e31dcfc3069"
                         | "3eaada8a3c230770ab7873adaa534977fe223495bfe6337c70e7a3bf26f8070f"
                         | "afee2ba16a08458294e39ecc4fc188df8acffcbdf9f7e3257630360cf3cfb966"
+                        | "007523fab3bbd27c4f7e2874b990207bd6f2d48ab7b9edadc0f8c678b8d0e69b"
+                        | "9e9e52477c6a18756e457dd3362f32ccedf2faefbc81d693fcbe99313a0846d6"
+                        | "5b9b7398b59f89a477bcc5f08894b19e1492d8c6c214710069876c0289b4ceec"
                 ),
                 "{} already contains a different skill. Review it before replacing it.",
                 path.display()
@@ -87,6 +113,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refresh_only_updates_existing_unmodified_skills() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let codex = home.join(".agents/skills/propolis");
+        let claude = home.join(".claude/skills/propolis");
+        fs::create_dir_all(&codex)?;
+        fs::write(
+            codex.join("SKILL.md"),
+            include_str!("../tests/fixtures/skill-v0.4.0.md"),
+        )?;
+        assert_eq!(refresh(home), json!({"codex":"refreshed"}));
+        assert!(!claude.exists());
+        fs::create_dir_all(&claude)?;
+        fs::write(claude.join("SKILL.md"), "personal")?;
+        let result = refresh(home);
+        assert_eq!(result["codex"], "current");
+        assert!(result["claude"]["skipped"].is_string());
+        assert_eq!(fs::read_to_string(claude.join("SKILL.md"))?, "personal");
+        Ok(())
+    }
+
+    #[test]
     fn repeated_setup_keeps_existing_skills() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("skills/propolis");
@@ -94,8 +142,7 @@ mod tests {
         assert_eq!(skill(&dir)?["installed"], false);
         let path = dir.join("SKILL.md");
         let current = fs::read_to_string(&path)?;
-        let previous = current.replace(&format!("{}\n\n", propolis::WORKSPACE_HINT), "");
-        assert_ne!(previous, current);
+        let previous = include_str!("../tests/fixtures/skill-v0.4.0.md").replace("\r\n", "\n");
         #[cfg(unix)]
         {
             let linked = tmp.path().join("managed");

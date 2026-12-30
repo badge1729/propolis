@@ -1,5 +1,6 @@
 //! One projection of a saved revision and the evidence that may speak for it.
 use super::{Graph, Kind, Record, Verdict};
+use crate::lean::ProofIdentity;
 use crate::store::{Job, Phase, Store};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -21,6 +22,12 @@ enum Objective {
     Different,
     NeedsReview,
     Accepted,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Live<'a> {
+    pub epoch: &'a str,
+    pub environment: &'a dyn Fn() -> &'a str,
 }
 
 impl Graph {
@@ -45,7 +52,7 @@ impl Graph {
     pub(crate) fn snapshot_rows(
         &self,
         db: &Store,
-        session: Option<(&str, &str)>,
+        session: Option<Live<'_>>,
         previews: &HashSet<String>,
     ) -> Result<Vec<Value>> {
         self.project(
@@ -100,7 +107,12 @@ impl Graph {
             })
             .map(|r| (r, Load::Verdict));
         let selected = std::iter::once((subject, Load::Record(receipt)));
-        self.project(db, session, selected.chain(proofs))?
+        let resolve = || session.map_or("", |(_, env)| env);
+        let live = session.map(|(epoch, _)| Live {
+            epoch,
+            environment: &resolve,
+        });
+        self.project(db, live, selected.chain(proofs))?
             .pop()
             .context("Missing record")
     }
@@ -108,7 +120,7 @@ impl Graph {
     pub(crate) fn view(
         &self,
         db: &Store,
-        session: Option<(&str, &str)>,
+        session: Option<Live<'_>>,
         previews: Option<&HashSet<String>>,
         focus: Option<&str>,
     ) -> Result<Vec<Value>> {
@@ -133,7 +145,7 @@ impl Graph {
     fn project<'a>(
         &self,
         db: &Store,
-        session: Option<(&str, &str)>,
+        session: Option<Live<'_>>,
         selected: impl IntoIterator<Item = (&'a Record, Load)>,
     ) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
@@ -199,7 +211,10 @@ impl Graph {
                     _ => db.latest(r)?,
                 };
                 if let Some(job) = job {
-                    r.apply_job(db, session, &load, &mut v, job)?;
+                    let current = session
+                        .filter(|s| r.is_lean() && job["epoch"] == s.epoch)
+                        .map(|s| (s.epoch, (s.environment)()));
+                    r.apply_job(db, current, &load, &mut v, job)?;
                 }
             }
             if r.kind == Kind::Proof && v["check"]["status"] == "checked" {
@@ -300,6 +315,8 @@ impl Record {
                 if !db.persistent() {
                     request["op"] = json!("check");
                     request["certify"] = json!(true);
+                } else {
+                    row["completion"] = json!(crate::protocol::COMPLETION);
                 }
                 row["finishRequest"] = request;
             }
@@ -437,18 +454,6 @@ impl Record {
         v["check"] = result;
         Ok(())
     }
-}
-
-/// Only these fields identify the checked theorem across independent runs.
-/// Diagnostic output, timing and job identity may legitimately differ.
-#[derive(serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct ProofIdentity<'a> {
-    source_hash: &'a str,
-    target_hash: &'a str,
-    theorem: &'a str,
-    environment: &'a str,
-    objective_hash: Option<&'a str>,
 }
 
 impl<'a> ProofIdentity<'a> {

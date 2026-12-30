@@ -1,6 +1,7 @@
-//! A private filesystem channel connects isolated clients to one project owner.
-//! Clients publish by rename. Only the process holding this generation's lease
-//! may claim a call, and a claimed request is never automatically replayed.
+//! A private per-generation local stream connects clients to one project owner.
+//! Never retry a request once dispatch begins.
+mod channel;
+use channel::exchange;
 pub(crate) mod catalog;
 mod input;
 #[cfg(windows)]
@@ -8,7 +9,6 @@ mod isolated;
 #[cfg(windows)]
 mod lifetime;
 mod mcp;
-mod notify;
 mod server;
 use crate::Workspace;
 use anyhow::{Context, Result, bail, ensure};
@@ -175,9 +175,8 @@ fn marker(dir: &Path, project: &Path) -> PathBuf {
     dir.join(format!("{}.propolis", project_key(project)))
 }
 
-// A v7 owner appends shortcut links instead of replacing their group.
-// A write must have identical semantics on both sides of the connection.
-const WORKSPACE_API: u8 = 8;
+// v9 uses framed streams. Never send a request to a filesystem-only owner.
+const WORKSPACE_API: u8 = 9;
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
@@ -371,99 +370,6 @@ fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) ->
         }
         thread::sleep(RETRY);
     }
-}
-
-/// The caller owns a leased return address within this generation. The
-/// claim and withdrawal race on the same rename source. On exit the last
-/// caller can also remove an empty inbox left by an orderly shutdown.
-struct Call(PathBuf);
-
-impl Drop for Call {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.with_extension("pending"));
-        server::reclaim(&self.0);
-        let inbox = self.0.parent().unwrap();
-        if !inbox.join("owner").exists() {
-            let _ = fs::remove_dir(inbox);
-        }
-    }
-}
-
-fn exchange(
-    inbox: &Path,
-    packet: Value,
-    timeout: Option<Duration>,
-    cancelled: impl Fn() -> bool,
-) -> Result<Value> {
-    #[cfg(windows)]
-    let _lease = if packet["observe"] == true {
-        None
-    } else {
-        lifetime::enter(inbox)?
-    };
-    let bytes = serde_json::to_vec(&packet)?;
-    ensure!(
-        bytes.len() <= MAX_REQUEST,
-        "Message exceeds {MAX_REQUEST} bytes"
-    );
-    let call = Call(
-        tempfile::Builder::new()
-            .prefix("call-")
-            .rand_bytes(24)
-            .tempdir_in(inbox)?
-            .keep(),
-    );
-    // Reverse drop order releases the lease before the call reclaims its files.
-    let waiter = fs::File::create_new(call.0.join("waiter"))?;
-    fs2::FileExt::try_lock_exclusive(&waiter)?;
-    let pending = call.0.with_extension("pending");
-    let reply = call.0.join("response");
-    let claimed = call.0.join("claimed");
-    let owner = inbox.join("owner");
-    let started = Instant::now();
-    let mut probe = started;
-    let mut wait = notify::watch(&call.0, 20);
-    ensure!(!cancelled(), "Call cancelled before dispatch");
-    publish(&pending, &bytes).context("Cannot publish to project service")?;
-    loop {
-        if reply.try_exists()? {
-            break;
-        }
-        ensure!(!cancelled(), "Call cancelled");
-        if let Some(limit) = timeout {
-            ensure!(
-                started.elapsed() < limit,
-                "Timed out waiting for project service"
-            );
-        }
-        if probe.elapsed() >= Duration::from_millis(250) {
-            probe = Instant::now();
-            // The server retains its claim until the response has been
-            // published. A failed publish must not strand a client forever.
-            let unclaimed = pending.try_exists()?;
-            if !locked(&owner)? || (!unclaimed && !claimed.try_exists()?) {
-                ensure!(
-                    reply.try_exists()?,
-                    "Project service disconnected or could not reply. Check the recorded state before retrying an edit"
-                );
-                break;
-            }
-            if unclaimed && started.elapsed() >= STARTUP && fs::remove_file(&pending).is_ok() {
-                bail!("Project service did not accept the request within 30 seconds");
-            }
-        }
-        wait(if started.elapsed() < Duration::from_millis(100) {
-            Duration::from_millis(3)
-        } else {
-            Duration::from_millis(20)
-        });
-    }
-    let mut response = read_json(&reply, MAX_REPLY)?;
-    if let Some(error) = response["error"].as_str() {
-        bail!("{error}");
-    }
-    ensure!(response.get("answer").is_some(), "Invalid service response");
-    Ok(response["answer"].take())
 }
 
 pub fn request_live(project: &Path, q: Value) -> Result<Value> {
