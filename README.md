@@ -14,34 +14,31 @@
   <a href="ARCHITECTURE.md">Architecture</a>
 </p>
 
-Propolis provides a persistent record of a mathematical investigation. Agents working in parallel or across sessions share a local project containing the problem statement, research notes, computational experiments and [Lean 4](https://lean-lang.org/) proofs.
+## Getting started
 
-Each result records the revisions of its dependencies. When an agent changes a lemma, Propolis identifies which arguments depend on the previous version. The original argument and its inputs remain available for review.
+Ask your agent **“Solve [problem] in Propolis.”** The first time, include the agent guide so it can find and install Propolis.
+
+```text
+Solve [problem] in Propolis.
+Follow https://github.com/badge1729/propolis/blob/main/AGENTS.md
+```
+
+With shell and internet access, the agent can handle installation, reuse an existing project and set up Lean when needed.
+
+## The workspace
+
+Agents working on the same problem share notes, experiments and proofs across sessions. Each result records which versions of earlier work it uses. When a lemma changes, Propolis flags the arguments that need review.
+
+On Windows x64, the [desktop viewer](src/desktop/README.md) opens automatically when an agent starts work. Press **Ctrl+O** to switch projects.
 
 [![The Windows viewer displaying a problem statement, research notes grouped by topic and results affected by revisions.](docs/images/investigation.png)](docs/images/investigation.png)
 
-## Usage
-
-[Install the standalone executable](docs/getting-started.md#published-releases) for Linux, macOS or Windows. The following command creates an investigation or resumes one with the same title in the specified directory.
-
-```sh
-propolis open "Problem statement" --project ./research
-```
-
-Give each [agent](AGENTS.md) the same project directory and the `root` identifier returned by `open`. Agents connect over [JSON Lines or Model Context Protocol (MCP)](docs/getting-started.md#connect-an-agent). The host application manages model selection and delegation.
-
-Run `propolis sessions --recent` to list recent projects. On Windows x64, `propolis ui` opens the [desktop viewer](src/desktop/README.md).
-
 ## Proof verification
 
-Agents can run experiments in [trusted projects](SECURITY.md) before [configuring Lean](docs/operations.md#verify-a-result). Propolis marks an investigation resolved only after Lean verifies a proof of the full formal statement or its negation. The researcher remains responsible for checking that the formal statement captures the original problem.
+Propolis marks a problem resolved when [Lean 4](https://lean-lang.org/) verifies a complete proof or refutation of the formal statement. The researcher still needs to check that the statement captures the original problem.
 
-[`propolis finalize`](docs/operations.md#finalize-a-proof) assembles the proof and its local dependencies, checks the resulting module in a fresh Lean process and exports `Proof.lean` and a verification receipt, `Proof.json`.
-
-The proof map shows the local definitions and lemmas Lean used. Arrows point from each dependency to the result that uses it. In the example below, 18 local dependencies contribute to the final theorem, highlighted in amber.
+The proof map shows how the definitions and lemmas Lean used lead to the final theorem. Agents can [export the proof](docs/operations.md#finalize-a-proof) as a Lean file with a verification receipt.
 
 [![Proof map with the final theorem selected and its direct dependencies highlighted in amber.](docs/images/proof-map.png)](docs/images/proof-map.png)
 
-## Documentation
-
-[Worked example](docs/getting-started.md#try-a-conjecture) · [Upgrading](docs/operations.md#back-up-and-upgrade) · [Evaluation](eval/README.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Manual installation](docs/getting-started.md#published-releases) · [Agent integration](docs/getting-started.md#connect-an-agent) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
