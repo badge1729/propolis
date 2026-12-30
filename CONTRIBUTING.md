@@ -58,6 +58,10 @@ node scripts/test-install.mjs target/release/propolis
 
 A manual run of the [release workflow](.github/workflows/release.yml) checks the builds without publishing. To publish, the workflow requires a push to a `release/vX.Y.Z` branch. The commit must be on `main` and the version must match `Cargo.toml`. If present, `docs/releases/vX.Y.Z.md` supplies the release notes.
 
+## Commit messages
+
+Use a short, imperative subject with a conventional prefix such as `feat:`, `fix:`, `docs:` or `test:`. Add a scope when it clarifies the change, for example `fix(viewer): preserve the selected proof on refresh`. Put rationale and migration details in the commit body.
+
 ## Open a pull request
 
 Explain the problem, the behavior that changed and how you verified it. See [Architecture](ARCHITECTURE.md) for where each part belongs.
