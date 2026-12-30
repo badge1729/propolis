@@ -39,6 +39,7 @@ mod model;
 mod plan;
 mod process;
 mod protocol;
+mod publication;
 mod reading;
 mod store;
 pub mod transport;
@@ -50,10 +51,10 @@ pub use protocol::{demo, guide, schema};
 pub use workspace::Workspace;
 
 /// Shared instruction for agents entering an investigation.
-pub const WORKSPACE_HINT: &str = "Use Propolis for the entire investigation, from initial exploration through Lean verification. Work in the same investigation as your collaborators. Choose your own methods, tools and organization. Save work worth revisiting or sharing. Scratch work needs no write-up.";
+pub const WORKSPACE_HINT: &str = "Work entirely in Propolis. Share one project and root with collaborators. Choose your methods. Save useful results. Scratch notes are optional.";
 
 /// Optional presentation guidance for agents starting an investigation.
-pub const WRITING_HINT: &str = "Give documents descriptive titles. Use Markdown headings, lists, tables or fenced code where helpful. Write inline LaTeX as `$x$` and displayed equations as `$$x$$`. Reuse existing work areas when they fit. For a subarea, use a spaced slash as in `Graph theory / Packing`. Revise an existing document as the same idea develops.";
+pub const WRITING_HINT: &str = "Use descriptive titles, Markdown, `$x$` and `$$x$$`. Revise existing documents and reuse work areas. Nest with `Area / Subarea`.";
 
 /// Content addresses and execution receipts use the same lowercase SHA-256 encoding.
 fn digest(bytes: impl AsRef<[u8]>) -> String {

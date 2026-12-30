@@ -17,7 +17,7 @@ use super::{
 
 const PIN: &str = include_str!("../../lean-toolchain");
 
-pub(super) fn toolchain(project: &Path) -> Result<String> {
+pub(crate) fn toolchain(project: &Path) -> Result<String> {
     let name = project.join("lean-toolchain");
     let pin = if name.try_exists()? {
         fs::read_to_string(name)?
@@ -39,6 +39,35 @@ fn empty_manifest(content: &[u8]) -> bool {
     m["packages"].as_array().is_some_and(Vec::is_empty)
         && m["lakeDir"] == ".lake"
         && m["packagesDir"] == ".lake/packages"
+}
+
+/// Concurrent observers queue behind a running scan. Take the pending batch
+/// *before* reading files: no caller can join a scan that predates its query.
+/// Never reuse a completed hash for another request, even for unchanged mtimes.
+#[derive(Default)]
+pub(crate) struct Observations {
+    pending: std::sync::Mutex<std::sync::Arc<std::sync::OnceLock<String>>>,
+    scanning: std::sync::Mutex<()>,
+}
+
+impl Observations {
+    pub fn observe(&self, project: &Path) -> String {
+        self.batch(|| fingerprint(project).unwrap_or_default())
+    }
+    fn batch(&self, scan: impl FnOnce() -> String) -> String {
+        let batch = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        batch
+            .get_or_init(|| {
+                let _gate = self.scanning.lock().unwrap_or_else(|e| e.into_inner());
+                *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                scan()
+            })
+            .clone()
+    }
 }
 
 // Hash project sources even for edits with identical length and timestamps.
@@ -147,7 +176,7 @@ pub(super) fn fingerprint_with(
     Ok(hex::encode(digest.finalize()))
 }
 
-pub(super) struct Compiler {
+pub(crate) struct Compiler {
     pub toolchain: String,
     binary: PathBuf,
     pub(super) cwd: PathBuf,
@@ -211,6 +240,23 @@ impl Compiler {
         })
     }
 
+    pub(crate) fn build_command(&self, dir: &Path) -> Command {
+        let mut cmd = Command::new(
+            self.binary
+                .with_file_name(format!("lake{}", env::consts::EXE_SUFFIX)),
+        );
+        cmd.current_dir(dir).env("ELAN_TOOLCHAIN", &self.toolchain);
+        for key in [
+            "LEAN_PATH",
+            "LEAN_SRC_PATH",
+            "LEAN_SYSROOT",
+            "LAKE_CONFIG",
+            "LAKE_PKG_URL_MAP",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd
+    }
     pub fn invoke(&self) -> Command {
         // Let Lake install its complete environment for both verification
         // and replay. Never parse, truncate or log a dump of that environment.
@@ -227,4 +273,39 @@ impl Compiler {
             .arg("-j2");
         lean
     }
+}
+
+#[test]
+fn concurrent_observations_wait_for_a_fresh_scan() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let observations = Observations::default();
+    let scans = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let gate = observations.scanning.lock().unwrap();
+        let pending = observations.pending.lock().unwrap().clone();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    observations.batch(|| {
+                        scans.fetch_add(1, Ordering::SeqCst);
+                        "fresh".into()
+                    })
+                })
+            })
+            .collect();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&pending) < 6 {
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        drop(gate);
+        for t in threads {
+            assert_eq!(t.join().unwrap(), "fresh");
+        }
+    });
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    assert_eq!(observations.batch(|| "new".into()), "new");
 }

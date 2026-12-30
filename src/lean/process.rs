@@ -4,13 +4,10 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
-    process::{ChildStdin, Command, ExitStatus, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-    },
+    process::{ChildStdin, Stdio},
+    sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,47 +18,9 @@ use uuid::Uuid;
 use super::{WORKER, project::Compiler};
 use crate::process::Group;
 
-const POLL: Duration = Duration::from_millis(25);
 const MAX_RESPONSE: u64 = 32 << 20;
 
-pub(super) struct Deadline<'a> {
-    pub cancel: &'a AtomicBool,
-    pub end: Instant,
-}
-
-impl Deadline<'_> {
-    pub fn check(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Ordering::Acquire), "Lean check cancelled");
-        ensure!(Instant::now() < self.end, "Lean check timed out");
-        Ok(())
-    }
-
-    fn recv<T>(&self, rx: &Receiver<T>) -> Result<T> {
-        loop {
-            self.check()?;
-            let remaining = self.end.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(POLL.min(remaining)) {
-                Ok(v) => {
-                    self.check()?;
-                    return Ok(v);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Lean worker disconnected"),
-            }
-        }
-    }
-
-    fn wait(&self, process: &mut Group) -> Result<ExitStatus> {
-        loop {
-            self.check()?;
-            if let Some(status) = process.try_wait()? {
-                return Ok(status);
-            }
-            thread::sleep(POLL.min(self.end.saturating_duration_since(Instant::now())));
-        }
-    }
-}
-
+pub(super) use crate::process::{Deadline, capture};
 type Output = Receiver<io::Result<String>>;
 
 fn read_output(mut reader: impl Read) -> io::Result<String> {
@@ -92,24 +51,6 @@ fn last_diagnostics(output: &Output) -> String {
         Ok(Err(error)) => error.to_string(),
         Err(_) => String::new(),
     }
-}
-
-pub(super) fn capture(mut cmd: Command, deadline: &Deadline) -> Result<String> {
-    deadline.check()?;
-    let (mut child, stdout, stderr) = Group::piped(cmd.stdin(Stdio::null()))
-        .with_context(|| format!("Launching {}", cmd.get_program().to_string_lossy()))?;
-    let out = drain(stdout)?;
-    let err = drain(stderr)?;
-    let status = deadline.wait(&mut child)?;
-    let stdout = deadline.recv(&out)??;
-    let stderr = deadline.recv(&err)??;
-    ensure!(
-        status.success(),
-        "Lean command failed ({status}): {}{}",
-        stderr.trim(),
-        stdout.trim()
-    );
-    Ok(stdout)
 }
 
 fn read_frame(reader: &mut impl BufRead, limit: u64) -> Result<Vec<u8>> {
@@ -268,6 +209,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::{sync::atomic::AtomicBool, time::Instant};
 
     #[test]
     fn protocol_frames_stop_at_the_newline_or_first_excess_byte() -> Result<()> {
@@ -281,9 +224,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn finished_commands_do_not_wait_for_descendants_to_close_the_pipes() -> Result<()> {
-        let mut command = Command::new("/bin/sh");
+        let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "sleep 30 & printf done"]);
         let deadline = Deadline {
+            phase: crate::process::Phase::Lean("test"),
             cancel: &AtomicBool::new(false),
             end: Instant::now() + Duration::from_secs(5),
         };

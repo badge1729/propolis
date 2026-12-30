@@ -38,6 +38,18 @@ selected(id) AS (
     ON i.root=?1 AND i.subject=s.id
 )";
 
+// Page guards cover the transitive consumer set. Restrict the projection
+// to that set plus its inputs and competing proofs for exact status.
+const IMPACT: &str = "
+WITH RECURSIVE affected(id) AS (
+    SELECT ?3 UNION
+    SELECT i.subject FROM affected a CROSS JOIN head_inputs i ON i.root=?1 AND i.input=a.id
+), selected(id) AS (
+    SELECT ?1 UNION SELECT id FROM affected
+    UNION SELECT i.input FROM selected s CROSS JOIN head_inputs i
+        ON i.root=?1 AND i.subject=s.id
+)";
+
 impl Store {
     /// Small inline records need no duplicate representation. A preview of a
     /// large object always lives in SQLite, so overview reads avoid blob I/O.
@@ -108,7 +120,7 @@ impl Store {
         &self,
         root: &str,
         q: &Query,
-        session: Option<(&str, &str)>,
+        session: Option<crate::model::Live<'_>>,
     ) -> Result<Vec<Value>> {
         if self
             .db
@@ -142,7 +154,13 @@ impl Store {
         } else {
             None
         };
-        let (cte, source) = if area.is_some() {
+        let page = context
+            && !q.review
+            && q.id.is_some()
+            && (q.limit.is_some() || q.offset.is_some() || q.page_guard.is_some());
+        let (cte, source) = if page {
+            (IMPACT, "selected s CROSS JOIN heads h ON h.id=s.id")
+        } else if area.is_some() {
             (AREA, "selected s CROSS JOIN heads h ON h.id=s.id")
         } else {
             ("", "heads h")
@@ -212,7 +230,7 @@ impl Store {
         &self,
         root: &str,
         search: &mut Search<'_>,
-        session: Option<(&str, &str)>,
+        session: Option<crate::model::Live<'_>>,
     ) -> Result<()> {
         let rows = self.view_rows(root, search.q, session)?;
         let q = search.q;

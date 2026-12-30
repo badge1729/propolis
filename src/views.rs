@@ -190,25 +190,21 @@ impl<'a> Index<'a> {
             .len()
     }
 
-    fn impact(&self, row: Row<'_>) -> Value {
-        let mut seen = HashSet::from([row.id]);
-        let mut pending = vec![row.id];
-        let mut unresolved = 0;
-        while let Some(id) = pending.pop() {
-            for (consumer, _) in self.consumers(id) {
-                let next = consumer.id;
-                if seen.insert(next) {
-                    pending.push(next);
-                    if !matches!(
-                        consumer.status(),
-                        "replayed" | "refuted" | "checked" | "finished" | "saved"
-                    ) {
-                        unresolved += 1;
-                    }
+    /// Breadth first, with one incoming witness per consumer. Both counts
+    /// and pages use this order, even for diamonds and research cycles.
+    fn downstream(&self, focus: Row<'a>) -> Vec<(Row<'a>, &'a Value)> {
+        let mut seen = HashSet::from([focus.id]);
+        let mut rows = Vec::new();
+        let mut pending = VecDeque::from([focus.id]);
+        while let Some(id) = pending.pop_front() {
+            for (row, link) in self.consumers(id).rev() {
+                if seen.insert(row.id) {
+                    pending.push_back(row.id);
+                    rows.push((row, link));
                 }
             }
         }
-        json!({"direct":self.direct_count(row),"downstream":seen.len()-1,"unresolved":unresolved})
+        rows
     }
 
     // Explore in both directions. Speculative research cycles are legal.

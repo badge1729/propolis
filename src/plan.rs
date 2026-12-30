@@ -34,11 +34,20 @@ impl Record {
     }
 }
 
+#[derive(serde::Serialize)]
+struct SourcePin {
+    root: String,
+    id: String,
+    revision: i64,
+    version: i64,
+    content: String,
+}
+
 impl Graph {
     pub(crate) fn proposition(&self, r: &Record) -> Result<String> {
         r.proposition_with(|p| Ok(self.current_input(p)?.formal.as_str()))
     }
-    pub(crate) fn statement(&self, r: &Record) -> Result<Value> {
+    fn statement<'a>(&self, r: &'a Record) -> Result<lean::Theorem<'a>> {
         let target = self.proposition(r)?;
         let goal = self.current_input(r.target().context("Expected a proof")?)?;
         let mut modules = goal.modules.clone();
@@ -49,14 +58,19 @@ impl Graph {
                 }
             }
         }
-        Ok(json!({"target":target,"modules":modules,"draft":r.content,"name":r.lean_name()}))
+        Ok(lean::Theorem {
+            target,
+            modules,
+            draft: &r.content,
+            name: r.lean_name(),
+        })
     }
     fn donors(
         &self,
         db: &Store,
         r: &Record,
         visited: &mut HashMap<String, i64>,
-        out: &mut Vec<Value>,
+        out: &mut Vec<SourcePin>,
     ) -> Result<()> {
         // Visit each declaration after its ordered inputs. Keep the current
         // path separate from completed nodes so diamonds share a declaration
@@ -100,13 +114,16 @@ impl Graph {
             if !node.is_goal() {
                 let source = match node.kind {
                     Kind::Definition => node.content.clone(),
-                    Kind::Proof => lean::local_source(&self.statement(node)?)?,
+                    Kind::Proof => self.statement(node)?.source()?,
                     _ => anyhow::bail!("Non-Lean dependency {}", node.id),
                 };
-                out.push(
-                    json!({"root":node.root,"id":node.id,"revision":node.revision,
-                    "version":node.version,"content":source}),
-                );
+                out.push(SourcePin {
+                    root: node.root.clone(),
+                    id: node.id.clone(),
+                    revision: node.revision,
+                    version: node.version,
+                    content: source,
+                });
             }
             stack.pop();
         }
@@ -185,7 +202,7 @@ impl Graph {
     ) -> Result<Value> {
         ensure!(r.is_lean(), "Check a statement, proof or Lean document");
         let mut visited = HashMap::new();
-        let mut include = |record: &Record, sources: &mut Vec<Value>| {
+        let mut include = |record: &Record, sources: &mut Vec<SourcePin>| {
             self.donors(db, record, &mut visited, sources)
         };
         let mut defs = vec![];
@@ -202,7 +219,7 @@ impl Graph {
             for l in r.links.iter().filter(|l| l.is_claim()) {
                 include(self.current_input(l)?, &mut defs)?;
             }
-            let mut proof = self.statement(r)?;
+            let mut proof = serde_json::to_value(self.statement(r)?)?;
             if let Some(goal) = r.objective_target() {
                 proof["objective"] = json!(goal.rel);
             }
@@ -216,9 +233,11 @@ impl Graph {
             }
         }
         spec["mode"] = json!(mode);
-        spec["definitions"] = Value::Array(defs);
-        spec["helpers"] = Value::Array(helpers);
-        spec["timeoutMs"] = json!(timeout_ms.unwrap_or(lean::DEFAULT_TIME));
+        spec["definitions"] = serde_json::to_value(defs)?;
+        spec["helpers"] = serde_json::to_value(helpers)?;
+        if let Some(timeout) = timeout_ms {
+            spec["timeoutMs"] = json!(timeout);
+        }
         Ok(spec)
     }
 }
@@ -269,6 +288,9 @@ mod tests {
         last.links.push(pin(&nodes[1], "uses"));
         let graph = Graph::new(nodes);
         let plan = graph.plan(&db, &last, None, lean::Mode::Check)?;
+        assert!(plan.get("timeoutMs").is_none());
+        let timed = graph.plan(&db, &last, Some(50), lean::Mode::Check)?;
+        assert_eq!(timed["timeoutMs"], 50);
         let helpers = plan["helpers"].as_array().unwrap();
         assert_eq!(helpers.len(), 2048);
         for (index, helper) in helpers.iter().enumerate() {

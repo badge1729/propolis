@@ -12,7 +12,8 @@ use std::{
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const NORMAL_CALLS: usize = 64;
-const INSTRUCTIONS: &str = "Open a conjecture by title or resume with its root ID. Programs and Lean run with local privileges.";
+const INSTRUCTIONS: &str =
+    "Open by title or resume by root. Programs and Lean run with local privileges.";
 
 fn reply(mut payload: Value, id: &Value) -> io::Result<()> {
     payload["id"] = id.clone();
@@ -195,7 +196,7 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
             "tools/list" => reply(
                 json!({"result":{"tools":[{
                     "name":"propolis_run",
-                    "description":"Resume with {}, work on linked mathematics, run experiments and check Lean. Resolution requires certifying the complete root or its negation. Use finalize on the saved proof. Ask for guide or schema for details.",
+                    "description":"Investigate a question in Propolis, run experiments, verify Lean proofs and publish the result.",
                     "inputSchema":crate::schema()
                 }]}}),
                 &id,

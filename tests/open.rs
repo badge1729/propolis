@@ -17,7 +17,16 @@ fn open_reuses_saved_work_across_restarts_and_selects_exact_titles() -> Result<(
         "ada"
     );
     workspace.handle(json!({"op":"write","area":"Parity","content":"Try mod 8."}))?;
-    let other = workspace.handle(json!({"op":"open","objective":"odd squares"}))?;
+    let conflict = workspace
+        .handle(json!({"op":"open","objective":"odd squares"}))
+        .unwrap_err();
+    assert!(
+        conflict
+            .to_string()
+            .contains(first["root"].as_str().unwrap())
+    );
+    assert_eq!(workspace.handle(json!({"op":"list"}))?["total"], 1);
+    let other = workspace.handle(json!({"op":"open","objective":"odd squares","distinct":true}))?;
     assert_ne!(other["root"], first["root"]);
     drop(workspace);
 
@@ -49,6 +58,7 @@ fn reopening_cannot_silently_change_the_question() -> Result<()> {
     ] {
         let mut changed = seed.clone();
         changed[key] = proposed;
+        changed["distinct"] = json!(true);
         assert!(w.handle(changed).is_err());
     }
     assert_eq!(

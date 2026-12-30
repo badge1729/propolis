@@ -396,6 +396,12 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
             &json!(ids.len()),
             metadata_cap,
         );
+        add(
+            &mut out,
+            "dependentsRequest",
+            &json!({"op":"context","root":r["root"],"id":r["id"],"offset":0}),
+            metadata_cap,
+        );
     }
     if check.is_object() {
         let room = metadata_cap.saturating_sub(chars(&out) + "check".len() + 4);

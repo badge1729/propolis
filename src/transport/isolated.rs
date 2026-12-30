@@ -87,6 +87,79 @@ pub(super) fn registry(project: &Path, create: bool) -> Result<PathBuf> {
 fn private(path: &Path, create: bool) -> Result<()> {
     let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut size = 0;
+    with_owner_acl(|attributes, sid, acl| {
+        if create {
+            // SAFETY: The UTF-16 path is terminated. All descriptor data lives
+            // until the directory has been created with these permissions.
+            if unsafe { CreateDirectoryW(name.as_ptr(), attributes) } == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                    return Err(err.into());
+                }
+            }
+        }
+        ensure!(
+            ordinary_directory(path)?,
+            "Missing private session directory"
+        );
+        // Our descriptor contains one owner and one inheritable grant. Reject
+        // larger or differently configured directories instead of changing ACLs.
+        let mut data = [0usize; 128];
+        let actual = data.as_mut_ptr().cast();
+        let mut owner = ptr::null_mut();
+        let mut actual_acl = ptr::null_mut();
+        let (mut defaulted, mut present, mut control, mut rev) = (0, 0, 0, 0);
+        // SAFETY: GetFileSecurityW returns a valid self-relative descriptor.
+        // Its components and the template ACL stay alive through comparison.
+        unsafe {
+            checked(GetFileSecurityW(
+                name.as_ptr(),
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                actual,
+                size_of_val(&data) as u32,
+                &mut size,
+            ))?;
+            checked(GetSecurityDescriptorOwner(
+                actual,
+                &mut owner,
+                &mut defaulted,
+            ))?;
+            checked(GetSecurityDescriptorControl(actual, &mut control, &mut rev))?;
+            checked(GetSecurityDescriptorDacl(
+                actual,
+                &mut present,
+                &mut actual_acl,
+                &mut defaulted,
+            ))?;
+            ensure!(
+                !owner.is_null()
+                    && EqualSid(sid, owner) != 0
+                    && control & SE_DACL_PROTECTED != 0
+                    && present != 0
+                    && !actual_acl.is_null()
+                    && (*actual_acl).AceCount == 1,
+                "Session directory is not private"
+            );
+            let mut expected = ptr::null_mut();
+            let mut found = ptr::null_mut();
+            checked(GetAce(acl, 0, &mut expected))?;
+            checked(GetAce(actual_acl, 0, &mut found))?;
+            let len = (*expected.cast::<ACE_HEADER>()).AceSize as usize;
+            ensure!(
+                (*found.cast::<ACE_HEADER>()).AceSize as usize == len
+                    && std::slice::from_raw_parts(expected.cast::<u8>(), len)
+                        == std::slice::from_raw_parts(found.cast::<u8>(), len),
+                "Unexpected session directory permissions"
+            );
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn with_owner_acl<T>(
+    f: impl FnOnce(&SECURITY_ATTRIBUTES, PSID, *mut ACL) -> Result<T>,
+) -> Result<T> {
+    let mut size = 0;
     // TOKEN_USER plus its SID (at most 68 bytes). Buffers are pointer-aligned.
     let mut user = [0usize; 32];
     let mut storage = [0usize; 32];
@@ -117,83 +190,21 @@ fn private(path: &Path, create: bool) -> Result<()> {
         ))?;
         sid
     };
-    if create {
-        let mut descriptor = SECURITY_DESCRIPTOR {
-            Revision: 1,
-            Control: SE_DACL_PRESENT | SE_DACL_PROTECTED,
-            Owner: sid,
-            Dacl: acl,
-            ..Default::default()
-        };
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(),
-            bInheritHandle: 0,
-        };
-        // SAFETY: The UTF-16 path is terminated. All descriptor data lives
-        // until the directory has been created with these permissions.
-        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
-                return Err(err.into());
-            }
-        }
-    }
-    ensure!(
-        ordinary_directory(path)?,
-        "Missing private session directory"
-    );
-    // Our descriptor contains one owner and one inheritable grant. Reject
-    // larger or differently configured directories instead of changing ACLs.
-    let mut data = [0usize; 128];
-    let actual = data.as_mut_ptr().cast();
-    let mut owner = ptr::null_mut();
-    let mut actual_acl = ptr::null_mut();
-    let (mut defaulted, mut present, mut control, mut rev) = (0, 0, 0, 0);
-    // SAFETY: GetFileSecurityW returns a valid self-relative descriptor.
-    // Its components and the template ACL stay alive through comparison.
-    unsafe {
-        checked(GetFileSecurityW(
-            name.as_ptr(),
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            actual,
-            size_of_val(&data) as u32,
-            &mut size,
-        ))?;
-        checked(GetSecurityDescriptorOwner(
-            actual,
-            &mut owner,
-            &mut defaulted,
-        ))?;
-        checked(GetSecurityDescriptorControl(actual, &mut control, &mut rev))?;
-        checked(GetSecurityDescriptorDacl(
-            actual,
-            &mut present,
-            &mut actual_acl,
-            &mut defaulted,
-        ))?;
-        ensure!(
-            !owner.is_null()
-                && EqualSid(sid, owner) != 0
-                && control & SE_DACL_PROTECTED != 0
-                && present != 0
-                && !actual_acl.is_null()
-                && (*actual_acl).AceCount == 1,
-            "Session directory is not private"
-        );
-        let mut expected = ptr::null_mut();
-        let mut found = ptr::null_mut();
-        checked(GetAce(acl, 0, &mut expected))?;
-        checked(GetAce(actual_acl, 0, &mut found))?;
-        let len = (*expected.cast::<ACE_HEADER>()).AceSize as usize;
-        ensure!(
-            (*found.cast::<ACE_HEADER>()).AceSize as usize == len
-                && std::slice::from_raw_parts(expected.cast::<u8>(), len)
-                    == std::slice::from_raw_parts(found.cast::<u8>(), len),
-            "Unexpected session directory permissions"
-        );
-    }
-    Ok(())
+
+    let mut descriptor = SECURITY_DESCRIPTOR {
+        Revision: 1,
+        Control: SE_DACL_PRESENT | SE_DACL_PROTECTED,
+        Owner: sid,
+        Dacl: acl,
+        ..Default::default()
+    };
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+        bInheritHandle: 0,
+    };
+
+    f(&attributes, sid, acl)
 }
 
 #[cfg(test)]

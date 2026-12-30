@@ -10,7 +10,9 @@ mod tests;
 use crate::digest;
 use anyhow::{Context, Result, ensure};
 use process::{Deadline, Worker};
+pub(crate) use project::Observations;
 pub use project::fingerprint;
+pub(crate) use project::{Compiler, toolchain};
 use regex::Regex;
 use serde_json::{Value, json};
 pub use setup::setup;
@@ -96,6 +98,34 @@ fn indent(draft: &str) -> String {
 pub(crate) enum Mode {
     Check,
     Certify,
+}
+
+/// Only these fields identify the checked theorem across independent runs.
+/// Diagnostic output, timing and job identity may legitimately differ.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProofIdentity<'a> {
+    pub source_hash: &'a str,
+    pub target_hash: &'a str,
+    pub theorem: &'a str,
+    pub environment: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objective_hash: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Receipt<'a> {
+    #[serde(flatten)]
+    identity: ProofIdentity<'a>,
+    mode: Mode,
+    axioms: &'a [Value],
+    lean_version: &'a str,
+    toolchain: &'a str,
+    kernel_replay: bool,
+    fresh_replay: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import_check: Option<&'a Value>,
 }
 
 enum Subject {
@@ -186,15 +216,12 @@ impl Plan {
                 definitions = pieces.len()
             }
         }
-        let mut imports = String::new();
-        for module in array(request, "modules")? {
-            let module = module.as_str().context("Expected a Lean module name")?;
-            ensure!(identifier(module), "Invalid Lean module name {module:?}");
-            imports.push_str(&format!("import {module}\n"));
-        }
-        if target.is_some() && !imports.is_empty() {
-            imports.push('\n');
-        }
+        let imports = imports(
+            array(request, "modules")?
+                .iter()
+                .map(|m| m.as_str().context("Expected a Lean module name")),
+            target.is_some(),
+        )?;
         let mut payload = json!({});
         let (subject, local) = if statement_only {
             let target = target.context("Missing Lean target")?;
@@ -208,26 +235,31 @@ impl Plan {
             );
             (Subject::Statement, local)
         } else if let Some(target) = target {
-            ensure!(
-                !target.trim().is_empty(),
-                "A target must be a non-empty proposition"
-            );
             let name = text_field(request, "name")?.unwrap_or("PropolisGoal");
-            ensure!(identifier(name), "Invalid Lean theorem name {name:?}");
-            // An unbound name in a fixed target must never introduce an
-            // additional implicit hypothesis or type variable.
-            let signature = theorem_signature(name, target);
-            let head = format!("{imports}set_option autoImplicit false in\n{signature} := by\n");
+            let mut head = proof_head(&imports, name, target)?;
+            if request["palomar"] == true {
+                // Retain the original import visibility for the objective seal.
+                let mut original = pieces[..definitions].to_vec();
+                original.push(Value::String(format!("{head}  sorry\n")));
+                payload["original"] = Value::Array(original);
+                // Certify the actual module we will ship, including visibility.
+                let public = imports
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(|l| format!("public {l}\n"))
+                    .collect::<String>();
+                head = format!(
+                    "module\n{public}public section\n{}",
+                    proof_head("", name, target)?
+                );
+            }
             let mut challenge = pieces[..definitions].to_vec();
             challenge.push(Value::String(format!("{head}  sorry\n")));
             payload["challenge"] = Value::Array(challenge);
             payload["target"] = json!(target);
             payload["theorem"] = json!(name);
             let draft = text_field(request, "draft")?.unwrap_or_default();
-            (
-                Subject::Proof(name.to_owned()),
-                format!("{head}{}\n", indent(draft)),
-            )
+            (Subject::Proof(name.to_owned()), proof_source(&head, draft))
         } else {
             let source = source.context("Missing Lean source or target")?;
             ensure!(!source.trim().is_empty(), "Empty Lean source");
@@ -402,9 +434,50 @@ impl Plan {
     }
 }
 
-/// Render a single declaration for reuse. This does not attest to its validity.
-pub(crate) fn local_source(request: &Value) -> Result<String> {
-    Ok(Plan::new(request, false)?.local)
+/// Shared by top-level submissions and pinned helpers. Only a top-level
+/// submission needs to construct an independent reference challenge.
+#[derive(serde::Serialize)]
+pub(crate) struct Theorem<'a> {
+    pub target: String,
+    pub modules: Vec<String>,
+    pub draft: &'a str,
+    pub name: String,
+}
+
+impl Theorem<'_> {
+    pub fn source(&self) -> Result<String> {
+        let imports = imports(self.modules.iter().map(|s| Ok(s.as_str())), true)?;
+        let head = proof_head(&imports, &self.name, &self.target)?;
+        Ok(proof_source(&head, self.draft))
+    }
+}
+fn imports<'a>(modules: impl Iterator<Item = Result<&'a str>>, separate: bool) -> Result<String> {
+    let mut imports = String::new();
+    for module in modules {
+        let module = module?;
+        ensure!(identifier(module), "Invalid Lean module name {module:?}");
+        imports.push_str(&format!("import {module}\n"));
+    }
+    if separate && !imports.is_empty() {
+        imports.push('\n');
+    }
+    Ok(imports)
+}
+
+fn proof_head(imports: &str, name: &str, target: &str) -> Result<String> {
+    ensure!(
+        !target.trim().is_empty(),
+        "A target must be a non-empty proposition"
+    );
+    ensure!(identifier(name), "Invalid Lean theorem name {name:?}");
+    let signature = theorem_signature(name, target);
+    Ok(format!(
+        "{imports}set_option autoImplicit false in\n{signature} := by\n"
+    ))
+}
+
+fn proof_source(head: &str, draft: &str) -> String {
+    format!("{head}{}\n", indent(draft))
 }
 
 /// Compare displayed diagnostics only. A goal disappearing from the output
@@ -486,10 +559,17 @@ impl Lean {
             (1..=MAX_TIME).contains(&timeout),
             "Lean timeout must be between 1 ms and 24 hours"
         );
-        let deadline = Deadline {
+        // Explicit limits cover the entire job. Otherwise a cold verifier and
+        // the independent replay each have their own bounded clock.
+        let fixed = request
+            .get("timeoutMs")
+            .map(|_| started + Duration::from_millis(timeout));
+        let phase = |name| Deadline {
             cancel,
-            end: started + Duration::from_millis(timeout),
+            phase: crate::process::Phase::Lean(name),
+            end: fixed.unwrap_or_else(|| Instant::now() + Duration::from_millis(timeout)),
         };
+        let mut deadline = phase("startup");
         deadline.check()?;
         let mode = match text_field(request, "mode")? {
             None | Some("check" | "interactive" | "development") => Mode::Check,
@@ -498,8 +578,8 @@ impl Lean {
         };
         let certify = mode == Mode::Certify;
         let mut plan = Plan::new(request, certify)?;
-        let identify = || project::fingerprint_with(project, || deadline.check());
-        let key = identify()?;
+        let identify = |clock: &Deadline| project::fingerprint_with(project, || clock.check());
+        let key = identify(&deadline)?;
         // This scan guards both the queued inputs and reuse of a warm process.
         ensure!(
             queued_environment.is_none_or(|expected| expected == key),
@@ -516,6 +596,7 @@ impl Lean {
         };
         deadline.check()?;
         ready()?;
+        deadline = phase("elaboration");
         let mut result = worker.submit(plan.payload.take(), &deadline)?;
         let expected = plan.annotate(&mut result)?;
         project::check_version(
@@ -550,6 +631,8 @@ impl Lean {
                 "Unapproved axiom in Lean input"
             );
             if certify {
+                deadline.check()?;
+                deadline = phase("fresh replay");
                 worker.replay(source, &deadline)?;
             }
             if let Subject::Proof(name) = plan.subject {
@@ -563,24 +646,42 @@ impl Lean {
                         .any(|e| e["name"] == name && e["kind"] == "theorem")),
                     "Target theorem is missing from the draft"
                 );
-                result["verification"] = json!({
-                    "mode":mode,"theorem":name,"sourceHash":digest(source),
-                    "targetHash":digest(expected),"axioms":used,"environment":key,
-                    "leanVersion":result["leanVersion"],"toolchain":worker.compiler.toolchain,
-                    "kernelReplay":true,"freshReplay":certify
-                });
-                if plan.audit == Audit::Objective {
-                    result["verification"]["objectiveHash"] = result["objectiveHash"].clone();
-                }
-                if let Some(evidence) = result.as_object_mut().and_then(|r| r.remove("importCheck"))
-                {
-                    result["verification"]["importCheck"] = evidence;
+                let receipt = Receipt {
+                    identity: ProofIdentity {
+                        source_hash: &digest(source),
+                        target_hash: &digest(expected),
+                        theorem: &name,
+                        environment: &key,
+                        objective_hash: if plan.audit == Audit::Objective {
+                            result["objectiveHash"].as_str()
+                        } else {
+                            None
+                        },
+                    },
+                    mode,
+                    axioms: used,
+                    lean_version: result["leanVersion"]
+                        .as_str()
+                        .context("Missing Lean version")?,
+                    toolchain: &worker.compiler.toolchain,
+                    kernel_replay: true,
+                    fresh_replay: certify,
+                    import_check: result.get("importCheck"),
+                };
+                let verification = serde_json::to_value(receipt)?;
+                result
+                    .as_object_mut()
+                    .context("Missing verifier response")?
+                    .remove("importCheck");
+                result["verification"] = verification;
+                if certify && request["palomar"] == true {
+                    result["challenge"] = json!(expected);
                 }
             }
         }
         deadline.check()?;
         ensure!(
-            identify()? == key,
+            identify(&deadline)? == key,
             "Lean project changed during elaboration. Recheck the current revision."
         );
         result["mode"] = json!(mode);

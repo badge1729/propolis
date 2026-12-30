@@ -14,6 +14,7 @@ pub(crate) enum Command {
     Open {
         agent: String,
         seed: Box<Draft>,
+        distinct: bool,
         resume: Query,
     },
     Query(Query),
@@ -100,7 +101,11 @@ pub(crate) enum Subject {
     Edit(Revision),
     Restore(Revision, i64),
     Saved(Revision),
-    FinalProof { id: String, revision: Option<i64> },
+    FinalProof {
+        id: String,
+        revision: Option<i64>,
+        paper: Option<Box<crate::publication::Request>>,
+    },
     Retest(Revision, i64),
 }
 
@@ -185,20 +190,27 @@ impl Query {
                     return Ok(Command::Open {
                         agent: query.agent.clone().unwrap_or_else(|| "main".into()),
                         seed: Box::new(seed),
+                        distinct: wire["distinct"] == true,
                         resume: query,
                     });
                 }
                 ensure!(
-                    ["content", "formal", "modules"]
+                    ["content", "formal", "modules", "distinct"]
                         .iter()
                         .all(|k| wire.get(k).is_none()),
                     "Provide objective to initialize an investigation"
                 );
             }
-            Op::Context => ensure!(
-                query.revision.is_none() || query.id.is_some(),
-                "Supply an id with the revision to focus context"
-            ),
+            Op::Context => {
+                ensure!(
+                    query.revision.is_none() || query.id.is_some(),
+                    "Supply an id with the revision to focus context"
+                );
+                ensure!(
+                    query.page_guard.is_none() || query.id.is_some() && !query.review,
+                    "Use pageGuard with a focused dependency page"
+                );
+            }
             Op::Read if query.job.is_some() => ensure!(
                 query.revision.is_some()
                     && (matches!(query.field.as_deref(), Some("output" | "stderr" | "source"))

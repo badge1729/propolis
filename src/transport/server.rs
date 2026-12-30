@@ -1,8 +1,8 @@
-//! Only accept work from this owner's inbox inside the private registry.
-//! Each service generation has its own inbox and an OS-backed lease.
+//! One admission loop serializes update barriers and request admission.
+use super::channel::{self, Frame, Listener, Stream};
 use super::{
-    Endpoint, MAX_REPLY, MAX_REQUEST, WORKSPACE_API, catalog, locked, lockfile, marker,
-    project_path, publish, read_json, registry,
+    Endpoint, MAX_REPLY, MAX_REQUEST, WORKSPACE_API, catalog, lockfile, marker, project_path,
+    publish, registry,
 };
 use crate::Workspace;
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -23,7 +23,7 @@ use uuid::Uuid;
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const NORMAL_CLIENTS: usize = 124;
 
-fn answer(path: &Path, result: Result<Value>) -> Result<()> {
+fn answer(stream: &Stream, result: Result<Value>) -> Result<()> {
     let mut payload = json!({});
     match result {
         Ok(value) => payload["answer"] = value,
@@ -35,10 +35,7 @@ fn answer(path: &Path, result: Result<Value>) -> Result<()> {
             "Reply exceeds {MAX_REPLY} bytes. Read a smaller page and check history before retrying an edit."
         )}))?;
     }
-    let sent = publish(&path.join("response"), &bytes);
-    let _ = fs::remove_file(path.join("claimed"));
-    reclaim(path);
-    sent
+    channel::reply(stream, &bytes)
 }
 
 struct Active(Arc<AtomicUsize>);
@@ -68,85 +65,47 @@ fn activity(packet: &Value, requests: &Arc<AtomicUsize>, last: &mut Instant) -> 
     (op != "events").then(|| Active::enter(requests))
 }
 
-fn call_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|s| s.strip_prefix("call-"))
-        .is_some_and(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
-fn abandoned(path: &Path) -> bool {
-    matches!(locked(&path.join("waiter")), Ok(false))
-}
-
-fn stale(entry: &fs::DirEntry) -> bool {
-    call_name(&entry.file_name())
-        && entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= super::STARTUP)
-}
-
-// Never remove a response that its caller can still collect. Only touch
-// the fixed protocol files in this generation's own return directories.
-pub(super) fn reclaim(path: &Path) {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) && abandoned(path) {
-        for name in ["response", "claimed", "waiter"] {
-            let _ = fs::remove_file(path.join(name));
-        }
-        let _ = fs::remove_dir(path);
-    }
-}
-
-fn accept(entry: &fs::DirEntry) -> Option<(PathBuf, Value)> {
-    let pending = entry.path();
-    if pending.extension()? != "pending" || !call_name(pending.file_stem()?) {
-        return None;
-    }
-    let client = pending.with_extension("");
-    if !fs::symlink_metadata(&client).is_ok_and(|m| m.is_dir()) || abandoned(&client) {
-        let _ = fs::remove_file(pending);
-        reclaim(&client);
-        return None;
-    }
-    let claim = client.join("claimed");
-    if fs::rename(pending, &claim).is_err() {
-        // A cancelling caller can withdraw its pending request.
-        return None;
-    }
-    match read_json(&claim, MAX_REQUEST) {
-        Ok(packet) => Some((client, packet)),
-        Err(e) => {
-            let _ = answer(&client, Err(e));
-            None
-        }
-    }
+struct Incoming {
+    stream: Stream,
+    frame: Frame,
+    since: Instant,
 }
 
 fn listen(
-    inbox: &Path,
+    mut listener: Listener,
     workspace: &Arc<Workspace>,
     active: &Arc<AtomicUsize>,
     auto: bool,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<Stream>> {
     let mut last = Instant::now();
-    let mut sweep = last;
-    let mut wait = super::notify::watch(inbox, 150);
     let requests = Arc::new(AtomicUsize::new(0));
+    let mut pending = Vec::new();
     loop {
-        let clean = sweep.elapsed() >= Duration::from_secs(60);
-        if clean {
-            sweep = Instant::now();
-        }
-        for entry in fs::read_dir(inbox)? {
-            let entry = entry?;
-            if clean && stale(&entry) {
-                reclaim(&entry.path());
-            }
-            let Some((client, mut packet)) = accept(&entry) else {
-                continue;
+        while pending.len() < NORMAL_CLIENTS + 4 {
+            let Some(stream) = listener.accept()? else {
+                break;
             };
+            pending.push(Incoming {
+                stream,
+                frame: Frame::default(),
+                since: Instant::now(),
+            });
+        }
+        let mut i = 0;
+        while i < pending.len() {
+            let item = &mut pending[i];
+            let mut packet = match item.frame.receive(&item.stream, MAX_REQUEST) {
+                Ok(Some(packet)) => packet,
+                Ok(None) if item.since.elapsed() < super::STARTUP => {
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    pending.swap_remove(i);
+                    continue;
+                }
+            };
+            let client = pending.swap_remove(i).stream;
             if packet["stop"] == true {
                 return Ok(Some(client));
             }
@@ -178,6 +137,7 @@ fn listen(
             }
             let guard = Active::enter(active);
             let request = activity(&packet, &requests, &mut last);
+            let client = Arc::new(client);
             let target = client.clone();
             let workspace = Arc::downgrade(workspace);
             let worker = thread::Builder::new()
@@ -189,7 +149,7 @@ fn listen(
                         workspace
                             .upgrade()
                             .context("Service stopping")?
-                            .handle_observed(q, || abandoned(&target))
+                            .handle_observed(q, || channel::closed(&target))
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("Workspace call failed")));
                     let _ = answer(&target, result);
@@ -205,32 +165,21 @@ fn listen(
         {
             return Ok(None);
         }
-        let delay = match last.elapsed().as_secs() {
-            0 => 3,
-            1..60 => 30,
-            _ => 150,
+        let delay = if !pending.is_empty() || last.elapsed() < Duration::from_secs(1) {
+            1
+        } else {
+            15
         };
-        wait(Duration::from_millis(delay));
+        thread::sleep(Duration::from_millis(delay));
     }
 }
 
-// Remove only the inbox for this generation. Callers own their replies and
-// can still collect them after stop. Unclaimed calls are never recovered.
 fn discard(inbox: &Path) {
-    if fs::symlink_metadata(inbox).is_ok_and(|m| m.is_dir())
-        && let Ok(files) = fs::read_dir(inbox)
-    {
-        for file in files.flatten() {
-            let path = file.path();
-            if call_name(&file.file_name()) {
-                reclaim(&path);
-            } else if file.file_name() == "owner"
-                || file.file_name() == "clients"
-                || (path.extension().is_some_and(|x| x == "pending")
-                    && path.file_stem().is_some_and(call_name))
-            {
-                let _ = fs::remove_file(path);
-            }
+    if fs::symlink_metadata(inbox).is_ok_and(|m| m.is_dir()) {
+        #[cfg(unix)]
+        channel::cleanup(inbox);
+        for name in ["clients", "owner"] {
+            let _ = fs::remove_file(inbox.join(name));
         }
         let _ = fs::remove_dir(inbox);
     }
@@ -269,6 +218,7 @@ pub fn serve(project: &Path, auto: bool) -> Result<()> {
     if auto && super::lifetime::session_bound() {
         fs::File::create_new(inbox.join("clients"))?;
     }
+    let listener = Listener::bind(&inbox)?;
     publish(&path, &serde_json::to_vec(&endpoint)?)?;
     // Reopen local startup admission, retaining the installation lease until
     // this service has released its project. Never publish a drain reply first.
@@ -287,7 +237,7 @@ pub fn serve(project: &Path, auto: bool) -> Result<()> {
             )?;
             out.flush()?;
         }
-        listen(&inbox, &workspace, &active, auto)
+        listen(listener, &workspace, &active, auto)
     })();
     let _ = fs::remove_file(&path);
     workspace.shutdown();
@@ -296,14 +246,14 @@ pub fn serve(project: &Path, auto: bool) -> Result<()> {
         thread::sleep(Duration::from_millis(5));
     }
     drop(workspace);
+    drop(owner);
+    discard(&inbox);
     drop(registration);
     drop(lock);
     drop(image);
     if let Ok(Some(client)) = &result {
         let _ = answer(client, Ok(json!({"status":"stopped"})));
     }
-    drop(owner);
-    discard(&inbox);
     result.map(|_| ())
 }
 
@@ -330,23 +280,32 @@ mod tests {
     }
 
     #[test]
-    fn discarding_a_generation_preserves_only_claimable_replies() -> Result<()> {
+    fn closing_a_subscriber_cancels_a_wait_without_a_return_directory() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let inbox = dir.path().join("inbox");
+        let inbox = dir.path().join(Uuid::new_v4().to_string());
         fs::create_dir(&inbox)?;
-        let active = inbox.join(format!("call-{}", "a".repeat(24)));
-        let orphan = inbox.join(format!("call-{}", "b".repeat(24)));
-        for path in [&active, &orphan] {
-            fs::create_dir(path)?;
-            fs::write(path.join("waiter"), "")?;
-            fs::write(path.join("response"), "saved")?;
+        let mut listener = Listener::bind(&inbox)?;
+        let peer = channel::test_connect(&inbox)?;
+        let stream = listener.accept()?.unwrap();
+        assert!(!channel::closed(&stream));
+        let mut frame = Frame::default();
+        let mut writer = &peer;
+        writer.write_all(&[0, 0])?;
+        assert!(frame.receive(&stream, 4)?.is_none());
+        writer.write_all(&[0, 2, b'{'])?;
+        assert!(frame.receive(&stream, 4)?.is_none());
+        writer.write_all(b"}")?;
+        assert_eq!(frame.receive(&stream, 4)?, Some(json!({})));
+        writer.write_all(&u32::MAX.to_be_bytes())?;
+        assert!(Frame::default().receive(&stream, 4).is_err());
+        drop(peer);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !channel::closed(&stream) {
+            assert!(Instant::now() < until);
+            thread::yield_now();
         }
-        let waiter = fs::File::open(active.join("waiter"))?;
-        fs2::FileExt::try_lock_exclusive(&waiter)?;
-        discard(&inbox);
-        assert!(!orphan.exists());
-        assert_eq!(fs::read_to_string(active.join("response"))?, "saved");
-        drop(waiter);
+        drop(listener);
+        drop(stream);
         discard(&inbox);
         assert!(!inbox.exists());
         Ok(())

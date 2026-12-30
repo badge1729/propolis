@@ -8,7 +8,8 @@ Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. 
 
 | Command | Purpose |
 | --- | --- |
-| `propolis open "Title" --project DIR` | Create or resume by exact title |
+| `propolis agent "Title" --project DIR` | Open and emit context, then accept JSON Lines for the selected investigation |
+| `propolis open "Title" --project DIR` | Create or resume by exact title and exit. Use `open --root ROOT` to resume by ID |
 | `propolis sessions` | List running projects, versions and investigations for this installation |
 | `propolis sessions --recent` | Include saved projects without starting any services |
 | `propolis ui` | On Windows x64, follow active work or choose a workspace with Ctrl+O |
@@ -26,7 +27,9 @@ Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. 
 
 ## Share a project service
 
-The CLI starts one service per persistent project on demand. Automatic services exit after 30 idle minutes. Clients exchange temporary request and reply files with the service. The service opens no network port.
+The CLI starts one service per persistent project on demand. Automatic services exit after 30 idle minutes. Clients use a local named pipe on Windows or a Unix domain socket on Linux and macOS. The service opens no network port. If a connection drops during a write, inspect the saved revision before retrying.
+
+The v0.4.1 transport requires a matching service. Let active work finish and stop any running v0.4.0 service with its original executable before switching. Saved projects keep the same database format.
 
 Use the same trusted account. The [viewer](../src/desktop/README.md) and `sessions` list projects this installation started or joined, including projects served by another compatible installation. They keep 24 recent paths plus active projects. Each owner registers independently so a damaged recent list cannot block work. Browsing does not start a worker or keep an idle service alive.
 
@@ -44,7 +47,7 @@ For the [Rust library](../src/lib.rs), use `Workspace` to own the project or `tr
 
 ## Work on a conjecture
 
-In a new stream, send `{"op":"open","objective":"Title"}` to create or resume by title. Initial `content`, Lean `formal` and `modules` are optional. Share the returned `root`. In a project with multiple investigations, set `--root ROOT` on the client or include `root` on subsequent requests. With a root already selected, send `{}` to resume. An explicit `root` or `open` with an `objective` overrides `--root` for that request only.
+A title on `agent` produces one initial reply before the first request. On a stream started without a title, send `{"op":"open","objective":"Title"}` to create or resume by title. Initial `content`, Lean `formal` and `modules` are optional. Share the returned `root`. In a project with multiple investigations, set `--root ROOT` on the client or include `root` on subsequent requests. With a root already selected, send `{}` to resume. An explicit `root` or `open` with an `objective` overrides `--root` for that request only.
 
 `open` never overwrites existing work. Use the supplied Lean target when present. To formalize an existing prose question, read its root statement and use `write` with the returned ID and revision. For example, `{"op":"write","id":"ROOT","revision":1,"formal":"∀ k : Int, (2*k+1)^2 % 8 = 1"}` formalizes the [odd squares example](getting-started.md#resolve-it-in-lean). Study variants in separate statements.
 
@@ -89,6 +92,10 @@ For independent review, include the candidate's `revision` with `review:true`. F
 
 Follow the `pageRequest` from a search. If the ranking changes between pages, use the returned `restartRequest` to avoid skipping or duplicating results.
 
+## Choosing an investigation
+
+Exact matches resume. If only capitalization, spacing or a trailing question mark differs, Propolis reports existing candidates before creating anything. Compare the mathematics, especially case-sensitive symbols. Resume with `agent --root ROOT` or use `agent "Title" --distinct` to create a separate investigation. JSON callers can pass `distinct:true` with `open`. This never bypasses an exact match.
+
 ## Follow teammates
 
 Keep one `propolis agent` or MCP process open for a sequence of requests. Follow `proofsRequest` or send `{"op":"search","kind":"proof"}` to browse declarations with checked proofs first. Add `query` to find a theorem by name or type. Each signature comes from the target and ordered premises. For long types follow the detailed `readRequest`. A draft signature helps other agents coordinate. To reuse a checked theorem, include the returned `pin` in `uses` and call its `name` in Lean.
@@ -119,7 +126,7 @@ After changing a helper's tactics, check or finalize the **consumer**. For examp
 
 Use the returned revision for the next edit or export. A refresh records new revisions, preserves the authors and leaves unrelated branches alone. Intermediate proofs get no independent verdict from the combined check. Changed statements, premises, definitions, theorem names or dependency lists require explicit review, even when another agent already updated an intermediate helper. Historical records and exports stay fixed.
 
-An edit returns the IDs it newly marked stale in `invalidated`. If the list exceeds the reply budget, `invalidatedCount` reports its size. Use `context` with the edited ID to inspect downstream work. For a Lean error in a helper, `source` and `revision` identify the input to inspect. Follow `detailRequest` for the complete diagnostic.
+An edit returns the IDs it newly marked stale in `invalidated`. If the list exceeds the reply budget, `invalidatedCount` reports its size. Follow `dependentsRequest` to inspect the current dependency network. This includes work that was already stale. For any record, send `{"op":"context","id":"@1","offset":0}` to page through its dependents, direct ones first. Each record appears once with the input that led to it. Follow `pageRequest` until absent. If the network changes, `restartRequest` starts a consistent traversal. Increase `budget` for larger pages, up to 100 records per reply. For a Lean error in a helper, `source` and `revision` identify the input to inspect. Follow `detailRequest` for the complete diagnostic.
 
 An investigation stays open through exploration, written arguments and ordinary Lean checks. **Resolution requires a fresh Lean certificate for the full root statement or its negation.** The root reports `replayed` for a proof and `refuted` for a refutation. These statuses on a helper describe that helper alone.
 
@@ -159,7 +166,7 @@ propolis finalize '@1' --project DIR
 
 Add `--root UUID` when the project has multiple investigations. The command selects the current revision and waits for certification. Use `--revision 1` to require a particular revision. For a large proof, `--timeout-ms` sets the Lean execution limit.
 
-An agent connected to the investigation can follow the saved proof’s `finishRequest` or send the same request directly.
+For a [publication package](#publish-a-paper), add the manuscript ID as `paper` to the saved proof's `finishRequest`. For Lean alone, send it unchanged.
 
 ```jsonl
 {"op":"finalize","id":"@1","revision":1}
@@ -176,11 +183,53 @@ A failed check produces no new files. Repeating a successful request reuses iden
 
 Build dependencies before certification. The verifier rejects newer local sources and source hashes that disagree with available Lake build traces. In `verification.importCheck`, compare `projectModules` with `sourceTimesChecked` and `sourceHashesChecked` to see coverage. Without a matching build record, a preserved timestamp can hide changes. Rebuild from clean sources, including external dependencies, for reproducibility.
 
+## Publish a paper
+
+Save the written proof as an ordinary document in the same investigation. Use a single optional `# Title`, Markdown headings, paragraphs, lists, emphasis, inline code, HTTPS links and LaTeX math in `$...$` or `$$...$$`. If there is no title heading, the document title is used. Keep equations in math mode. Raw TeX documents, HTML and image embeds are unsupported.
+
+```sh
+propolis finalize '@3' --paper '@4' --project DIR
+propolis finalize '@3' --paper '@4' --format palomar --metadata metadata.json --project DIR
+```
+
+The first ID selects the proof, the second selects the manuscript. Add `--paper-revision N` to require a specific revision. JSON and MCP calls use the same fields, with metadata supplied inline.
+
+```json
+{"op":"finalize","id":"@3","paper":"@4","paperRevision":1,"metadata":{"authors":["Example Author"]}}
+```
+
+Return `pdf` and `directory` to the reader. The folder includes the PDF, editable Markdown and TeX, a standalone Lean project, reproduction instructions and a receipt with SHA-256 hashes. Only the Lean theorem is certified. Review the exposition and compare the formal statement with the intended question. Keep edits in the workspace and finalize again to regenerate the package.
+
+The paper build uses Tectonic on PATH or caches a checksum-verified Tectonic 0.17.0 on first use. The first run may need network access for fonts, TeX packages and Lean dependencies. A fresh Lake build must succeed within the ten-minute packaging budget. Use saved definitions for local results and a Lake manifest with pinned GitHub dependencies for external libraries. Only publish trusted projects. Lake can run dependency build code.
+
+### Palomar
+
+Use a [supported Lean release](https://github.com/PalomarRegistry/PalomarSubmission/blob/main/toolchains.json) before starting a Palomar project. The default 4.34.1 is too old. The tested pin is `leanprover/lean4:v4.36.0`. Match any Mathlib pin. Supply the following metadata with the actual human authors, maintainers and disclosures. This example is illustrative. Confirm MIT licensing with the rights holders before using it.
+
+```json
+{
+  "authors": ["Example Author"],
+  "maintainers": ["Example Author"],
+  "license": "MIT",
+  "description": "Every odd integer has square congruent to one modulo eight.",
+  "arxiv": ["math.NT"],
+  "automation": "Describe the models, their roles and the tools used.",
+  "review": "unchecked",
+  "sources": [
+    {"title": "The classical odd square congruence", "type": "folklore", "relationship": "formalizes"}
+  ]
+}
+```
+
+For a new proof of a known result, cite the result with `independently-proves`. Reserve `type: original-proof` with `relationship: other` for the first presentation of a result. Review defaults to `unchecked`. The exporter supports the ordinary substantive-development layout with MIT licensing.
+
+The root contains `Challenge.lean` (statement with a placeholder), `Solution.lean` (certified proof), `comparator.json`, `formalization.yaml`, and `LICENSE`. On Linux with Bubblewrap, a failed Comparator blocks publication. If `comparator` is `unavailable`, run `lake comparator` on Linux before submission. Check the [Palomar policy](https://github.com/PalomarRegistry/PalomarPolicy/blob/main/CONTRIBUTING.md) and review the public repository contents before sharing. Propolis does not upload anything or certify registry acceptance.
+
 ## Follow a job
 
 After 60 seconds without a Lean job the service releases its idle compiler. The next Lean request starts it again. Saved work and verification status remain available in the same service.
 
-Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself.
+Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself. By default Lean has up to 120 seconds each for startup, elaboration and fresh replay. An explicit `timeoutMs` sets a single ceiling across those stages, excluding queue time. On timeout inspect the reported stage. Retry with a larger `timeoutMs` or `finalize --timeout-ms` if needed. `finalize` waits for completion and takes no `waitMs`.
 
 - If the job is active, keep sending the returned `next` request until it finishes. Resubmitting the original request can duplicate work.
 - Immediate and deferred results use the same bounded format for saved work and scratch trials. Follow `pageRequest` for more output. Use `{"op":"job","root":"ROOT","job":"JOB","detail":true}` for the full request and result or `{"op":"cancel","root":"ROOT","job":"JOB"}` to cancel one job. A mismatched root is rejected. A finished job can still report proof errors.
@@ -197,6 +246,8 @@ For a pre-0.4 installation or an earlier preview, use the old executable to stop
 `propolis update` checks GitHub and installs a newer published release. An equal or newer local build stays in place. To choose a specific release from v0.4.0 onward, use `propolis update --version X.Y.Z`.
 
 The updater verifies the download and its version before contacting any services. It checks the projects in this installation's session directory, then retires idle automatic services. A busy project blocks the switch. Let its work finish and retry. For a foreground `serve`, stop it explicitly after the work finishes. Close older services that predate the project list with their original executable. The next project request starts the updated service. Restart long-lived agents or MCP clients to load the new executable.
+
+Starting with v0.4.1, `propolis update` also refreshes existing unmodified Codex and Claude skills. The skill uses the running executable’s `guide` for version-specific instructions. Review the `skills` field for skipped copies. Missing skills stay uninstalled. If upgrading with the v0.4.0 updater, run `propolis setup codex` or `propolis setup claude` once with the new binary to refresh a previously installed skill.
 
 `propolis update --rollback` restores the previous executable offline after checking the backup against its receipt. This leaves project data and schema versions untouched. A newer schema can require the newer executable.
 

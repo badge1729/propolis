@@ -1,6 +1,9 @@
 //! Explicit, trusted local experiments. Time, output and process lifetime are
 //! bounded here. A process group is not an isolation boundary for untrusted code.
-use crate::{digest, process::Group};
+use crate::{
+    digest,
+    process::{Deadline as Budget, Group, Phase},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -9,13 +12,11 @@ use std::{
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender},
-    },
-    thread,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::{sync::atomic::Ordering, thread};
 
 pub(crate) const DEFAULT_OUTPUT: u64 = 256 * 1024;
 pub(crate) const DEFAULT_TIME: u64 = 30_000;
@@ -80,25 +81,6 @@ fn executable(language: &str) -> Result<(PathBuf, &'static str)> {
     bail!("Cannot find {file} on PATH")
 }
 
-/// The deadline covers tool startup, compilation and execution together.
-struct Budget<'a> {
-    cancel: &'a AtomicBool,
-    deadline: Instant,
-    timeout_ms: u64,
-}
-
-impl Budget<'_> {
-    fn check(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Ordering::Acquire), "Cancelled");
-        ensure!(
-            Instant::now() < self.deadline,
-            "Time limit exceeded ({} ms)",
-            self.timeout_ms
-        );
-        Ok(())
-    }
-}
-
 fn executable_hash(mut file: impl Read, budget: &Budget) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 8192];
@@ -113,37 +95,6 @@ fn executable_hash(mut file: impl Read, budget: &Budget) -> Result<String> {
     }
 }
 
-// Bound producer memory as well as the bytes retained by the consumer.
-type Chunk = (bool, io::Result<Vec<u8>>);
-
-fn collect(
-    mut stream: impl Read + Send + 'static,
-    err: bool,
-    tx: SyncSender<Chunk>,
-) -> io::Result<()> {
-    thread::Builder::new()
-        .name("experiment-output".into())
-        .spawn(move || {
-            let mut buf = [0; 8192];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send((err, Ok(buf[..n].to_vec()))).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        let _ = tx.send((err, Err(e)));
-                        break;
-                    }
-                }
-            }
-        })?;
-    Ok(())
-}
-
 #[derive(Default)]
 struct Output {
     stdout: Vec<u8>,
@@ -153,46 +104,20 @@ struct Output {
 
 impl Output {
     fn execute(&mut self, command: &mut Command, budget: &Budget, limit: usize) -> Result<()> {
-        budget.check()?;
-        let (mut process, stdout, stderr) =
-            Group::piped(command).context("Starting experiment process")?;
-        let (tx, rx) = mpsc::sync_channel(8);
-        collect(stdout, false, tx.clone())?;
-        collect(stderr, true, tx)?;
-        let tick = Duration::from_millis(10);
-        let mut closed = false;
-        // Pipes may reach EOF before the parent exits, or still contain
-        // buffered diagnostics after it exits. Wait for both independently.
-        loop {
-            budget.check()?;
-            if let Some(exit) = process.try_wait()? {
-                self.exit_code = exit.code();
-                if closed {
-                    ensure!(exit.success(), "Process failed ({exit})");
-                    return Ok(());
-                }
-            }
-            let delay = tick.min(budget.deadline.saturating_duration_since(Instant::now()));
-            if closed {
-                thread::sleep(delay);
-                continue;
-            }
-            match rx.recv_timeout(delay) {
-                Ok((err, bytes)) => {
-                    let bytes = bytes?;
-                    let remaining = limit - self.stdout.len() - self.stderr.len();
-                    let dest = if err {
-                        &mut self.stderr
-                    } else {
-                        &mut self.stdout
-                    };
-                    dest.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-                    ensure!(bytes.len() <= remaining, "Output exceeded {limit} bytes");
-                }
-                Err(RecvTimeoutError::Disconnected) => closed = true,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        }
+        let exit = Group::run(command, budget, |err, bytes| {
+            let remaining = limit - self.stdout.len() - self.stderr.len();
+            let dest = if err {
+                &mut self.stderr
+            } else {
+                &mut self.stdout
+            };
+            dest.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+            ensure!(bytes.len() <= remaining, "Output exceeded {limit} bytes");
+            Ok(())
+        })?;
+        self.exit_code = exit.code();
+        ensure!(exit.success(), "Process failed ({exit})");
+        Ok(())
     }
 }
 
@@ -255,8 +180,8 @@ pub fn runtimes() -> Value {
             if language != "shell" {
                 let budget = Budget {
                     cancel: &AtomicBool::new(false),
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    timeout_ms: 5_000,
+                    end: Instant::now() + Duration::from_secs(5),
+                    phase: Phase::Program(5_000),
                 };
                 let banner = version(language, &tool, None, &mut Output::default(), &budget)?;
                 info["version"] = json!(banner);
@@ -289,8 +214,8 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
     let output_limit = limit(request, "outputLimit", DEFAULT_OUTPUT, MAX_OUTPUT)? as usize;
     let budget = Budget {
         cancel,
-        deadline: Instant::now() + Duration::from_millis(timeout_ms),
-        timeout_ms,
+        end: Instant::now() + Duration::from_millis(timeout_ms),
+        phase: Phase::Program(timeout_ms),
     };
     let no_inputs = json!([]);
     let inputs = request.get("inputs").unwrap_or(&no_inputs);
@@ -455,8 +380,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let budget = Budget {
             cancel: &cancel,
-            deadline: Instant::now() + Duration::from_secs(1),
-            timeout_ms: 1000,
+            end: Instant::now() + Duration::from_secs(1),
+            phase: Phase::Program(1000),
         };
         let bytes = vec![42; 16_385];
         assert_eq!(executable_hash(&bytes[..], &budget).unwrap(), digest(bytes));

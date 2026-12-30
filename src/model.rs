@@ -4,6 +4,7 @@ pub(crate) mod area;
 mod edit;
 pub(crate) use edit::{Draft, Pin};
 mod projection;
+pub(crate) use projection::Live;
 mod refresh;
 mod validation;
 use anyhow::{Context, Result, ensure};

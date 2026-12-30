@@ -362,13 +362,6 @@ fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool, cursor: 
 }
 
 fn overview(out: &mut Brief, db: &Index<'_>, q: &Query, focus: Row<'_>, events: &[Value]) {
-    if q.id.is_some() {
-        let dependents = db.consumers(focus.id).rev().map(|(r, link)| json!({
-            "id":r.id,"revision":r.data["revision"],"rel":link["rel"],"inputRevision":link["revision"],
-            "status":r.data["status"],"readRequest":read_request(&db.root.data["id"],r.data)
-        }));
-        out.within(out.left / 4, |o| o.extend("dependents", dependents));
-    }
     if focus.id == db.root.id {
         if q.id.is_some() || select::needs_attention(focus) {
             diagnostics(out, focus);
@@ -424,6 +417,107 @@ fn overview(out: &mut Brief, db: &Index<'_>, q: &Query, focus: Row<'_>, events: 
             }
         }
     }
+}
+
+fn dependent(root: &Value, r: Row<'_>, link: &Value) -> Value {
+    json!({"id":r.id,"revision":r.data["revision"],"rel":link["rel"],"input":link["id"],
+        "inputRevision":link["revision"],"status":r.data["status"],"readRequest":read_request(root,r.data)})
+}
+
+// Reserve the continuation before filling the page. Only changes to the
+// selected dependency network should interrupt an agent reading it.
+fn dependents(
+    q: &Query,
+    db: &Index<'_>,
+    focus: Row<'_>,
+    data: &mut Value,
+) -> Result<Option<Value>> {
+    let rows = db.downstream(focus);
+    let direct = rows.iter().take_while(|(_, l)| l["id"] == focus.id).count();
+    let unresolved = rows
+        .iter()
+        .filter(|(r, _)| {
+            !matches!(
+                r.status(),
+                "replayed" | "refuted" | "checked" | "finished" | "saved"
+            )
+        })
+        .count();
+    let total = rows.len();
+    data["impact"] = json!({"direct":direct,"downstream":total,"unresolved":unresolved});
+    let paged = q.offset.is_some() || q.limit.is_some() || q.page_guard.is_some();
+    let start = q.offset.unwrap_or(0).min(total);
+    let root = &db.root.data["id"];
+    let mut next = json!({"op":"context","root":root,"id":focus.id,"offset":0});
+    if let Some(limit) = q.limit {
+        next["limit"] = json!(limit);
+    }
+    if let Some(budget) = q.budget {
+        next["budget"] = json!(budget);
+    }
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|(r, l)| {
+            (
+                r.id,
+                &r.data["revision"],
+                r.status(),
+                &l["id"],
+                &l["revision"],
+                &l["rel"],
+            )
+        })
+        .collect();
+    let guard = crate::digest(serde_json::to_vec(&(
+        root,
+        focus.id,
+        &focus.data["revision"],
+        keys,
+    ))?);
+    if q.page_guard.as_ref().is_some_and(|old| *old != guard) {
+        return Ok(Some(
+            json!({"root":root,"status":"changed","restartRequest":next}),
+        ));
+    }
+    next["pageGuard"] = json!(guard);
+    next["offset"] = json!(total);
+    let mut page = if paged {
+        json!({"root":root,"id":focus.id,"offset":start,"total":total,"dependents":[]})
+    } else {
+        std::mem::take(data)
+    };
+    let limit = if paged {
+        q.limit.unwrap_or(100).min(100)
+    } else {
+        direct
+    };
+    if start < total {
+        page["pageRequest"] = next;
+    }
+    let mut out =
+        Brief::new(page, q.budget()).context("Increase budget to fit dependency navigation")?;
+    let room = if paged { out.left } else { out.left / 4 };
+    out.within(room, |o| {
+        o.extend(
+            "dependents",
+            rows.into_iter()
+                .skip(start)
+                .take(limit)
+                .map(|(r, l)| dependent(root, r, l)),
+        )
+    });
+    let count = array(&out.data, "dependents").len();
+    if start + count < total {
+        ensure!(!paged || count > 0, "Increase budget to fit a dependent");
+        out.data["pageRequest"]["offset"] = json!(start + count);
+    } else {
+        out.data.as_object_mut().unwrap().remove("pageRequest");
+    }
+    if paged {
+        return Ok(Some(out.finish()));
+    }
+    *data = out.finish();
+    Ok(None)
 }
 
 pub(super) fn context(q: &Query, db: &Index<'_>, events: &[Value]) -> Result<Value> {
@@ -484,8 +578,10 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[Value]) -> Result<Val
                 data[key] = root[key].clone();
             }
         }
-        if q.id.is_some() {
-            data["impact"] = db.impact(focus);
+        if q.id.is_some()
+            && let Some(page) = dependents(q, db, focus, &mut data)?
+        {
+            return Ok(page);
         }
     }
 

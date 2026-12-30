@@ -62,7 +62,11 @@ impl Mutation {
     pub(super) fn decode(op: Op, wire: Value) -> Result<Self> {
         let opts = Options::deserialize(&wire)?;
         let subject = match (op, opts.id, opts.revision) {
-            (Op::Finalize, Some(id), revision) => Subject::FinalProof { id, revision },
+            (Op::Finalize, Some(id), revision) => Subject::FinalProof {
+                id,
+                revision,
+                paper: crate::publication::Request::parse(&wire)?,
+            },
             (_, None, None) => {
                 ensure!(
                     opts.against.is_none(),

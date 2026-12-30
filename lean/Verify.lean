@@ -498,7 +498,19 @@ private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
         let t := thm.type.consumeMData
         unless t.isAppOfArity ``Not 1 do throw (IO.userError "Expected a negated objective")
         pure t.appArg!
-  return result.setObjVal! "objective" (← IO.ofExcept (objectiveIdentity cmd.env target))
+  -- Module imports hide private implementation bodies. Compare the module
+  -- against the workspace statement before hashing in its original environment.
+  let mut objectiveEnv := cmd.env
+  if let .ok original := req.getObjValAs? (Array String) "original" then
+    let canonical ← assemble cache original true
+    let (reference, _, _) ← elaborate cache canonical.src true incremental
+    let name ← IO.ofExcept (req.getObjValAs? String "theorem")
+    let some actual := theoremSignature cmd name | throw (IO.userError "Missing publication theorem")
+    if reference.messages.hasErrors || theoremSignature reference name != some actual ||
+        !sameTarget reference.env cmd.env actual.type then
+      throw (IO.userError "Publication module changed the original objective")
+    objectiveEnv := reference.env
+  return result.setObjVal! "objective" (← IO.ofExcept (objectiveIdentity objectiveEnv target))
 
 unsafe def serve : IO Unit := do
   initSearchPath (← findSysroot)

@@ -264,6 +264,7 @@ fn live_lake_trace_rejects_source_changes_with_preserved_time() -> Result<()> {
     let path = dir.path();
     let cancel = AtomicBool::new(false);
     let deadline = Deadline {
+        phase: crate::process::Phase::Lean("test"),
         cancel: &cancel,
         end: Instant::now() + Duration::from_millis(DEFAULT_TIME),
     };
@@ -461,6 +462,7 @@ fn live_imported_objective_survives_only_unrelated_edits() -> Result<()> {
             ),
         )?;
         let deadline = Deadline {
+            phase: crate::process::Phase::Lean("test"),
             cancel: &AtomicBool::new(false),
             end: Instant::now() + Duration::from_millis(DEFAULT_TIME),
         };
@@ -580,6 +582,11 @@ fn live_lean() -> Result<()> {
     let mut worker = Lean::default();
     let cancel = AtomicBool::new(false);
     let mut check = |q: Value| worker.check(path, &q, &cancel);
+    let timeout = check(json!({"target":"True","draft":"trivial","timeoutMs":1})).unwrap_err();
+    assert!(
+        format!("{timeout:#}").contains("timed out during startup"),
+        "{timeout:#}"
+    );
     live_statements(&mut check)?;
     let ok =
         check(json!({"target":"∀ n : Nat, n = n","draft":"intro n\nrfl","name":"N.identity"}))?;

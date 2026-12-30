@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,7 @@ use std::{
 struct Publication {
     source: String,
     receipt: Value,
+    challenge: Option<String>,
 }
 
 impl Store {
@@ -122,6 +123,7 @@ impl Store {
         Ok(Publication {
             source,
             receipt: metadata,
+            challenge: check["challenge"].as_str().map(str::to_owned),
         })
     }
 }
@@ -131,6 +133,7 @@ impl Workspace {
         &self,
         proof: &Record,
         job: &str,
+        manuscript: Option<crate::publication::Manuscript>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value> {
         // Queue time is independent of the Lean execution timeout.
@@ -154,6 +157,7 @@ impl Workspace {
         let Publication {
             source,
             receipt: export,
+            challenge,
         } = {
             let state = shared.lock();
             ensure!(!state.stopping, "Workspace closing");
@@ -170,15 +174,47 @@ impl Workspace {
             export["verification"]["sourceHash"] == done["result"]["verification"]["sourceHash"],
             "The certified source changed before publication"
         );
-        let dir = publish(&shared.project, &export, &source)?;
-        Ok(json!({
+        let mut result = json!({});
+        let (dir, file, receipt) = if let Some(paper) = manuscript {
+            let package = paper.build(&shared.project, &source, challenge.as_deref(), &export)?;
+            ensure!(!cancelled(), "Publication cancelled");
+            ensure!(
+                lean::fingerprint(&shared.project)? == env,
+                "Lean project changed while packaging"
+            );
+            let state = shared.lock();
+            ensure!(!state.stopping, "Workspace closing");
+            paper.check_current(&state.db, &proof.root)?;
+            state.db.publication(
+                &proof.root,
+                &proof.id,
+                proof.revision,
+                &shared.epoch,
+                &env,
+                Some(job),
+            )?;
+            let dir = package.commit(&shared.project)?;
+            result = json!({"directory":dir,"pdf":dir.join("Paper.pdf"),"format":package.format,"comparator":package.comparator,"paper":paper.pin()});
+            (dir, package.proof, "verification/Receipt.json")
+        } else {
+            (
+                publish(&shared.project, &export, &source)?,
+                "Proof.lean",
+                "Proof.json",
+            )
+        };
+        let mut reply = json!({
             "status":"finalized","verdict":export["status"],
             "root":proof.root,"id":proof.id,"revision":proof.revision,
-            "file":dir.join("Proof.lean"), "receipt":dir.join("Proof.json"),
+            "file":dir.join(file), "receipt":dir.join(receipt),
             "originalObjective":export["originalObjective"],
             "acceptedObjective":export["acceptedObjective"],
             "verification":export["verification"],"job":job
-        }))
+        });
+        if let Some(fields) = result.as_object_mut() {
+            reply.as_object_mut().unwrap().append(fields);
+        }
+        Ok(reply)
     }
 }
 
@@ -192,25 +228,7 @@ fn publish(project: &Path, receipt: &Value, source: &str) -> Result<PathBuf> {
     let mut metadata = serde_json::to_vec_pretty(receipt)?;
     metadata.push(b'\n');
     let name: String = theorem.chars().take(40).collect();
-    let mut parent = project.to_path_buf();
-    ensure!(
-        parent.to_str().is_some(),
-        "Project path must be valid UTF-8"
-    );
-    for part in ["dist", "propolis"] {
-        parent.push(part);
-        match fs::create_dir(&parent) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    fs::symlink_metadata(&parent)?.is_dir(),
-                    "Expected a directory at {}",
-                    parent.display()
-                );
-            }
-            Err(e) => return Err(e).with_context(|| format!("Creating {}", parent.display())),
-        }
-    }
+    let parent = crate::publication::parent(project)?;
     let dir = parent.join(format!("{name}-{}", &digest(&metadata)[..16]));
     let files = [
         ("Proof.lean", source.as_bytes()),

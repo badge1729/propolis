@@ -71,13 +71,14 @@ impl Workspace {
             return Ok(files.finish(&shared.project));
         }
         let mut collect = |db: &Store| -> Result<_> {
-            let scope = (op != Op::Library).then_some(root.as_str());
-            let env = if db.has_checks(&shared.epoch, scope)? {
-                lean::fingerprint(&shared.project).unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let session = Some((shared.epoch.as_str(), env.as_str()));
+            // Resolve only for visible, current-session Lean evidence. All roots
+            // in one library query share a single environment observation.
+            let env = std::cell::LazyCell::new(|| shared.observations.observe(&shared.project));
+            let resolve = || env.as_str();
+            let session = Some(crate::model::Live {
+                epoch: &shared.epoch,
+                environment: &resolve,
+            });
             if let Some(search) = &mut search {
                 if op == Op::Library {
                     // Reverse the roots as well as their heads to keep the
@@ -169,7 +170,7 @@ impl Workspace {
                 && db.record(root, id, head)?.is_lean()
             {
                 drop(state);
-                env = Some(lean::fingerprint(&self.shared.project).unwrap_or_default());
+                env = Some(self.shared.observations.observe(&self.shared.project));
                 continue;
             }
             let session = Some((
