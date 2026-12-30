@@ -36,6 +36,8 @@ On Windows x64, the [desktop viewer](src/desktop/README.md) opens automatically 
 
 ## From conjecture to paper
 
+**Examples** · [Minor Conjectures](https://github.com/badge1729/minor-conjectures) collects conjectures solved using Propolis, each with a written argument and a Lean 4 proof.
+
 The agent formalizes the question in [Lean 4](https://lean-lang.org/), develops the proof and writes a mathematical explanation. The proof map traces the definitions and lemmas used in the final theorem.
 
 Propolis marks the problem resolved when Lean verifies a proof or refutation of the full formal statement. Check that the statement captures the original question and that the written argument agrees with it.
