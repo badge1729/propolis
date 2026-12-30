@@ -3,6 +3,8 @@ name: propolis
 description: Start or resume mathematical research when the user asks to use Propolis or continue an existing Propolis investigation.
 ---
 
+Use Propolis for the entire investigation, from initial exploration through Lean verification. Work in the same investigation as your collaborators. Choose your own methods, tools and organization. Save work worth revisiting or sharing. Scratch work needs no write-up.
+
 Use `propolis` on PATH or in `~/.local/bin`. If missing, follow the [installation guide](https://github.com/badge1729/propolis/blob/main/docs/getting-started.md#published-releases). Use `propolis guide` for the installed version’s workflow, proof examples and finalization steps.
 
 When asked to solve a problem, continue until Lean certifies the full root statement or its negation. Explore freely. Reuse a supplied Lean target or formalize the root as soon as its meaning is clear. Check definitions, quantifiers and assumptions against the opening question. Use `propolis setup lean --project DIR` if needed. Save a named Lean proof with `proves` or `refutes` targeting the root, then send `{"op":"finalize","id":"@3","revision":1}` with the actual proof ID and revision. If blocked, leave the investigation open.

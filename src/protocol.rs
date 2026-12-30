@@ -189,10 +189,12 @@ mod tests {
 
     #[test]
     fn agent_guide_requests_use_the_public_schema() -> Result<()> {
+        assert_eq!(guide()["workflow"][0], crate::WORKSPACE_HINT);
         for (path, guide) in [
             ("AGENTS.md", include_str!("../AGENTS.md")),
             ("SKILL.md", include_str!("../skills/propolis/SKILL.md")),
         ] {
+            assert!(guide.contains(crate::WORKSPACE_HINT), "{path}");
             let mut count = 0;
             for block in guide.split("```jsonl").skip(1) {
                 let (examples, _) = block

@@ -58,7 +58,7 @@ fn skill(dir: &Path) -> Result<Value> {
                 "Update the linked skill at {} separately.",
                 path.display()
             );
-            // Only replace known, unedited copies of the v0.3 and preview guides.
+            // Only replace known, unedited copies of earlier guides.
             ensure!(
                 matches!(
                     hex::encode(Sha256::digest(previous.as_bytes())).as_str(),
@@ -67,6 +67,7 @@ fn skill(dir: &Path) -> Result<Value> {
                         | "3fdd6d645d050bc632433c3cd36e07fff6472c4d91efa0c4b672a6559fcaedc6"
                         | "bf3a77f691e20d64a0c54593652f2f91c0c4576835569c62b9872e31dcfc3069"
                         | "3eaada8a3c230770ab7873adaa534977fe223495bfe6337c70e7a3bf26f8070f"
+                        | "afee2ba16a08458294e39ecc4fc188df8acffcbdf9f7e3257630360cf3cfb966"
                 ),
                 "{} already contains a different skill. Review it before replacing it.",
                 path.display()
@@ -93,12 +94,8 @@ mod tests {
         assert_eq!(skill(&dir)?["installed"], false);
         let path = dir.join("SKILL.md");
         let current = fs::read_to_string(&path)?;
-        let previous = current
-            .replace("Keep the agent connection open. ", "")
-            .split("\n\n")
-            .filter(|p| !p.starts_with("Use `{\"op\":\"search\""))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let previous = current.replace(&format!("{}\n\n", propolis::WORKSPACE_HINT), "");
+        assert_ne!(previous, current);
         #[cfg(unix)]
         {
             let linked = tmp.path().join("managed");

@@ -12,7 +12,7 @@ use std::{
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const NORMAL_CALLS: usize = 64;
-const INSTRUCTIONS: &str = "Open a conjecture by title. Focus context by id before adding work. Share its root with collaborators. Programs and Lean run with local privileges.";
+const INSTRUCTIONS: &str = "Open a conjecture by title or resume with its root ID. Programs and Lean run with local privileges.";
 
 fn reply(mut payload: Value, id: &Value) -> io::Result<()> {
     payload["id"] = id.clone();
@@ -186,7 +186,7 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
                     json!({"result":{
                         "protocolVersion":version, "capabilities":{"tools":{}},
                         "serverInfo":{"name":"propolis-workspace","version":env!("CARGO_PKG_VERSION")},
-                        "instructions":format!("{INSTRUCTIONS} {} {}", crate::protocol::COMPLETION, crate::WRITING_HINT)
+                        "instructions":format!("{} {INSTRUCTIONS} {} {}", crate::WORKSPACE_HINT, crate::protocol::COMPLETION, crate::WRITING_HINT)
                     }}),
                     &id,
                 )?;

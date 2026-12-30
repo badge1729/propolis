@@ -351,6 +351,7 @@ fn run(cli: Cli) -> Result<()> {
                 let ui = json!(["ui", "--project", context["project"], "--root", root]);
                 context["agentArgs"] =
                     json!(["agent", "--project", context["project"], "--root", root]);
+                context["workspaceHint"] = json!(propolis::WORKSPACE_HINT);
                 context["writingHint"] = json!(propolis::WRITING_HINT);
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {

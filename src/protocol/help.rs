@@ -39,9 +39,10 @@ pub fn guide() -> Value {
     json!({
         "operations":PRIMARY,"kinds":PRIMITIVES,
         "workflow":[
+            crate::WORKSPACE_HINT,
             "With --root, resume with {}. Otherwise open by exact title and use the returned root on subsequent requests.",
             super::COMPLETION,
-            "Explore freely. Once the claim is clear, write formal on the root using its id and revision. Compare definitions, hypotheses and quantifiers with revision 1. A proof sketch, experiment or checked lemma is partial progress.",
+            "Once the claim is clear, write formal on the root using its id and revision. Compare definitions, hypotheses and quantifiers with revision 1. A proof sketch, experiment or checked lemma is partial progress.",
             "Follow team entries or send {\"op\":\"search\"} to browse saved work. Use readRequest for exact revisions. Follow pageRequest for more or restartRequest if results moved. Use eventsRequest and then nextRequest for the full change feed.",
             "Focus context on a statement ID to see dependencies, attempts and evidence. For independent review, supply the candidate id, revision and review:true. Follow the returned redacted reads for more.",
             "Use scratch:true for trial runs and checks. Programs and Lean run with your local privileges. If work is pending, follow next instead of resubmitting.",

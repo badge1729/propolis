@@ -1,6 +1,8 @@
 # Working in Propolis
 
-When asked to solve a problem, **continue until Lean certifies the full conjecture or its negation**. Agents can explore, test cases and contribute partial results freely. If blocked, leave the investigation open and identify the exact gap.
+Use Propolis for the entire investigation, from initial exploration through Lean verification. Work in the same investigation as your collaborators. Choose your own methods, tools and organization. Save work worth revisiting or sharing. Scratch work needs no write-up.
+
+When asked to solve a problem, **continue until Lean certifies the full conjecture or its negation**. If blocked, leave the investigation open and identify the exact gap.
 
 Look for `propolis` on PATH or in `~/.local/bin` and check `propolis --version`. If missing, [install the release binary](docs/getting-started.md#published-releases) and reuse the returned path. This guide covers v0.4.0. For an older installation, see [upgrading a project](docs/operations.md#back-up-and-upgrade). Use a trusted project. Lean, Lake and programs run with your account's privileges.
 

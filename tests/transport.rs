@@ -191,6 +191,7 @@ fn inventory_distinguishes_saved_projects_without_restarting_services() {
     assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
     assert!(!p.project.join(".propolis").exists());
     let first = p.run(&["open", "Question"]);
+    assert_eq!(first["workspaceHint"], propolis::WORKSPACE_HINT);
     assert_eq!(first["writingHint"], propolis::WRITING_HINT);
     assert!(p.request(json!({})).get("writingHint").is_none());
     let second = p.run(&["open", "Different question"]);
@@ -704,6 +705,12 @@ fn generated_mcp_configuration_negotiates_and_drains_calls_after_bad_input() {
             .as_str()
             .unwrap()
             .contains(propolis::WRITING_HINT)
+    );
+    assert!(
+        by_id(json!(2))["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .starts_with(propolis::WORKSPACE_HINT)
     );
     let tool = &by_id(json!(3))["result"]["tools"][0];
     assert_eq!(tool["name"], "propolis_run");

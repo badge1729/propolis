@@ -49,6 +49,9 @@ pub use model::{Kind, Link, Record};
 pub use protocol::{demo, guide, schema};
 pub use workspace::Workspace;
 
+/// Shared instruction for agents entering an investigation.
+pub const WORKSPACE_HINT: &str = "Use Propolis for the entire investigation, from initial exploration through Lean verification. Work in the same investigation as your collaborators. Choose your own methods, tools and organization. Save work worth revisiting or sharing. Scratch work needs no write-up.";
+
 /// Optional presentation guidance for agents starting an investigation.
 pub const WRITING_HINT: &str = "Give documents descriptive titles. Use Markdown headings, lists, tables or fenced code where helpful. Write inline LaTeX as `$x$` and displayed equations as `$$x$$`. Reuse existing work areas when they fit. For a subarea, use a spaced slash as in `Graph theory / Packing`. Revise an existing document as the same idea develops.";
 
