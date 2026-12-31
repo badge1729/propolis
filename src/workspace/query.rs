@@ -68,8 +68,12 @@ impl Workspace {
         if q.kind.as_deref() == Some("file")
             && let Some(files) = search.take()
         {
-            return Ok(files.finish(&shared.project));
+            let reply = files.finish_with(&shared.project, cancelled);
+            ensure!(!cancelled(), "Call cancelled");
+            return Ok(reply);
         }
+        let mut guard = None;
+        let mut shortcut = None;
         let mut collect = |db: &Store| -> Result<_> {
             // Resolve only for visible, current-session Lean evidence. All roots
             // in one library query share a single environment observation.
@@ -99,6 +103,37 @@ impl Workspace {
                 Op::Snapshot => db.events(&root, None, 40)?,
                 _ => vec![],
             };
+            if op == Op::Snapshot
+                && q.compact
+                && let Some(last) = events.last()
+            {
+                let environment = if db.has_checks(&shared.epoch, Some(&root))? {
+                    resolve()
+                } else {
+                    ""
+                };
+                let token = |seq: Option<i64>| {
+                    crate::digest(json!([shared.epoch, root, environment, seq]).to_string())
+                };
+                let next = token(last.seq);
+                if let Some(old) = &q.page_guard {
+                    if *old == next {
+                        shortcut = Some(json!({"root":root,"unchanged":true}));
+                    } else if let Some(prev) = events.iter().rev().nth(1)
+                        && q.since == prev.seq
+                        && *old == token(prev.seq)
+                        && last.kind == "document"
+                        && let Some(card) = db.isolated_document(&root, &last.id, &q)?
+                    {
+                        shortcut = Some(json!({"root":root,"since":q.since,"document":card,
+                            "events":events,"pageGuard":next}));
+                    }
+                    if shortcut.is_some() {
+                        return Ok((vec![], vec![]));
+                    }
+                }
+                guard = Some(next);
+            }
             Ok((db.view_rows(&root, &q, session)?, events))
         };
         let (rows, events) = if persistent {
@@ -110,9 +145,22 @@ impl Workspace {
         } else {
             collect(&shared.lock().db)?
         };
+        if let Some(reply) = shortcut {
+            return Ok(reply);
+        }
         match search {
-            Some(search) => Ok(search.finish(&shared.project)),
-            None => views::query(&q, &rows, &events),
+            Some(search) => {
+                let reply = search.finish_with(&shared.project, cancelled);
+                ensure!(!cancelled(), "Call cancelled");
+                Ok(reply)
+            }
+            None => {
+                let mut reply = views::query(&q, &rows, &events)?;
+                if let Some(tag) = guard {
+                    reply["pageGuard"] = tag.into();
+                }
+                Ok(reply)
+            }
         }
     }
 
@@ -123,20 +171,22 @@ impl Workspace {
         let mut s = self.shared.lock();
         loop {
             ensure!(!cancelled(), "Call cancelled");
-            let mut events = s.db.events(
+            let events = s.db.events(
                 root,
                 Some(since),
                 q.limit.unwrap_or(50).clamp(1, 250) as i64,
             )?;
             if !events.is_empty() || s.stopping || start.elapsed() >= timeout {
                 drop(s);
-                let cursor = events
-                    .last()
-                    .and_then(|v| v["seq"].as_i64())
-                    .unwrap_or(since);
-                for event in &mut events {
-                    event["readRequest"] = reading::read_request(&event["root"], event);
-                }
+                let cursor = events.last().and_then(|v| v.seq).unwrap_or(since);
+                let events = events
+                    .into_iter()
+                    .map(|event| {
+                        let mut wire = json!(event);
+                        wire["readRequest"] = event.read_request();
+                        wire
+                    })
+                    .collect::<Vec<_>>();
                 let mut next = q.request();
                 next["root"] = json!(root);
                 next["since"] = json!(cursor);
@@ -187,7 +237,7 @@ impl Workspace {
 impl Store {
     // Take the cursor under the same lock as the record. Otherwise the feed
     // could start after a concurrent edit that the reader has never seen.
-    pub(super) fn activity(&self, root: &str, q: &Query) -> Vec<Value> {
+    pub(super) fn activity(&self, root: &str, q: &Query) -> Vec<crate::store::Event> {
         if q.detail
             || q.field.is_some()
             || q.offset.is_some()
@@ -217,13 +267,14 @@ impl Store {
         } else {
             let graph = Graph::new(self.focused(root, id)?);
             let record = graph.get(id).map_err(|_| reading::missing(root, id))?;
-            let mut current = graph.focus_row(self, session, id)?;
+            let view = graph.focus_row(self, session, id)?;
+            let mut current = view.render()?;
             if let Some(job) = q.job.as_deref()
-                && current["job"]["id"] != job
+                && view.facts.job.as_ref().is_none_or(|saved| saved.id != job)
             {
                 current = self.historical(&record.root, id, record.revision, q)?;
-            } else if q.detail && !q.review && record.kind == Kind::Proof {
-                if current["stale"] == true {
+            } else if q.detail && !q.review && record.kind() == Kind::Proof {
+                if view.state == crate::model::State::Stale {
                     // A statement may have changed after the proof search
                     // without changing this proof's own revision.
                     if q.revision.is_some() {
@@ -233,6 +284,9 @@ impl Store {
                     current["proposition"] = graph.proposition(record)?.into();
                 }
             }
+            if id == root && q.detail && !q.review {
+                current["objectiveReview"] = self.objective_review(root)?;
+            }
             current
         };
         model::present_kind(&mut row);
@@ -240,20 +294,47 @@ impl Store {
     }
 
     fn jobs(&self, root: &str, q: &Query) -> Result<Value> {
-        let jobs = self.jobs_for(
+        let limit = q.limit.unwrap_or(30).clamp(1, 250);
+        let offset = q.offset.unwrap_or_default();
+        // Anchor the continuation to an immutable submission, independent of changing job states.
+        let anchor = q.page_guard.as_deref();
+        if let Some(id) = anchor {
+            ensure!(
+                offset == 0 && self.has_job(root, id, q.id.as_deref())?,
+                "Invalid job continuation. Restart with jobs"
+            );
+        }
+        let mut jobs = self.jobs_for(
             root,
             q.id.as_deref(),
-            q.limit.unwrap_or(30).min(250) as i64,
-            q.offset.unwrap_or_default() as i64,
+            limit as i64 + 1,
+            i64::try_from(offset)?,
+            anchor,
         )?;
-        Ok(json!({"root":root,"jobs":jobs}))
+        let mut out = json!({"root":root});
+        if jobs.len() > limit {
+            jobs.pop();
+            let mut next = q.next_page(0);
+            next["pageGuard"] = json!(jobs[limit - 1].id);
+            out["pageRequest"] = next;
+        }
+        out["jobs"] = serde_json::to_value(jobs)?;
+        Ok(out)
     }
 
     fn history(&self, root: &str, q: &Query) -> Result<Value> {
         let id = q.id()?;
         let total = self.head_revision(root, id)?;
-        let end = total - (q.offset.unwrap_or_default() as i64).min(total);
-        let limit = q.limit.unwrap_or(20).min(100);
+        let top = q
+            .page_guard
+            .as_deref()
+            .map(str::parse::<i64>)
+            .transpose()?
+            .unwrap_or(total);
+        ensure!((1..=total).contains(&top), "Invalid history anchor");
+        let offset = q.offset.unwrap_or_default();
+        let end = top - i64::try_from(offset)?.min(top);
+        let limit = q.limit.unwrap_or(20).clamp(1, 100);
         let mut history = vec![];
         for rev in (1..=end).rev().take(limit) {
             let h = self.record(root, id, rev)?;
@@ -262,7 +343,13 @@ impl Store {
                 "title":h.title, "updated":h.updated
             }));
         }
-        Ok(json!({"root":root,"id":id,"total":total,"history":history}))
+        let mut out = json!({"root":root,"id":id,"total":top,"history":history});
+        if end > limit as i64 {
+            let mut next = q.next_page(offset + limit);
+            next["pageGuard"] = json!(top.to_string());
+            out["pageRequest"] = next;
+        }
+        Ok(out)
     }
 
     // A continuation may arrive after a concurrent edit. Recover the matching
@@ -271,7 +358,7 @@ impl Store {
         let record = self.record(root, id, rev)?;
         let mut row = record.wire()?;
         row["status"] = json!("historical");
-        if record.kind == Kind::Proof {
+        if record.kind() == Kind::Proof {
             row["name"] = record.lean_name().into();
             if q.detail && !q.review {
                 row["proposition"] = self.pinned_proposition(&record)?.into();
@@ -285,18 +372,15 @@ impl Store {
             },
         };
         ensure!(
-            job["root"] == root
-                && job["subject"] == id
-                && job["version"] == record.version
-                && job["scratch"] != true,
+            job.root == root && job.subject == id && job.version == record.version && !job.scratch,
             "Job does not belong to this record version"
         );
-        if let Some(mut result) = job.as_object_mut().and_then(|m| m.remove("result")) {
-            row["job"] = job;
-            if record.kind == Kind::Program {
-                row["result"] = result;
-            } else if result["source"].is_string() {
-                row["check"] = json!({"status":"historical","source":result["source"].take()});
+        if let Some(result) = job.result.take() {
+            row["job"] = serde_json::to_value(job)?;
+            if record.kind() == Kind::Program {
+                row["result"] = result.into_wire();
+            } else if let Some(source) = result.source {
+                row["check"] = json!({"status":"historical","source":source});
             }
         }
         Ok(row)
@@ -361,7 +445,7 @@ fn publication_follows_the_requested_certificate_through_an_overlapping_check() 
             &proof,
             "env",
             "agent",
-            &json!({"mode":mode,"target":"True","draft":"trivial"}),
+            &json!({"mode":mode,"target":"True","draft":proof.content,"name":proof.lean_name(),"objective":"proves"}),
         )
     };
     let id = enqueue("certify")?;

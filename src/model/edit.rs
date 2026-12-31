@@ -85,7 +85,13 @@ impl Draft {
 }
 
 impl Graph {
-    fn links(&self, record: &Record, draft: &Draft, previous_kind: Kind) -> Result<Vec<Link>> {
+    fn links(
+        &self,
+        record: &Record,
+        draft: &Draft,
+        previous_kind: Kind,
+        kind: Kind,
+    ) -> Result<Vec<Link>> {
         let saved = &record.links;
         let additions = draft.links.as_ref().unwrap_or(&draft.add_links);
         // Validate before matching a saved link as well as before resolving
@@ -118,24 +124,12 @@ impl Graph {
         }
         ensure!(additions.len() + out.len() <= 512, "Too many links");
         for pin in additions {
-            let rel = relation(record.kind, &pin.rel);
+            let rel = relation(kind, &pin.rel);
             let prior = saved.iter().find(|l| {
-                pin.matches(l, record.kind)
+                pin.matches(l, kind)
                     && pin.revision == Some(l.revision)
                     && pin.version == Some(l.version)
             });
-            // Older editorial relations may map to distinct related revisions.
-            // Preserve them on round trips without admitting new duplicates.
-            ensure!(
-                out.iter()
-                    .filter(|l| pin.matches(l, record.kind))
-                    .all(|existing| rel == "related"
-                        && prior.is_some_and(|p| p != existing)
-                        && saved.contains(existing)),
-                "Repeated {} link to {}",
-                rel,
-                pin.id
-            );
             if let Some(old) = prior {
                 out.push(old.clone());
                 continue;
@@ -168,7 +162,7 @@ impl Graph {
             {
                 if let Some(i) = out
                     .iter()
-                    .position(|l| group(record.kind, &l.rel) == group(record.kind, rel))
+                    .position(|l| group(kind, &l.rel) == group(kind, rel))
                 {
                     merged.push(out.remove(i));
                 }
@@ -217,21 +211,17 @@ impl Graph {
         mut r: Record,
         draft: &Draft,
     ) -> Result<Record> {
+        let previous_kind = r.kind();
+        let mut kind = previous_kind;
         for (from, into) in [
             (&draft.title, &mut r.title),
             (&draft.content, &mut r.content),
-            (&draft.formal, &mut r.formal),
-            (&draft.name, &mut r.name),
             (&draft.tag, &mut r.tag),
             (&draft.scope, &mut r.scope),
-            (&draft.language, &mut r.language),
         ] {
             if let Some(value) = from {
                 into.clone_from(value);
             }
-        }
-        if r.formal.trim().is_empty() {
-            r.formal.clear();
         }
         if let Some(body) = &draft.append {
             ensure!(
@@ -243,48 +233,40 @@ impl Graph {
             }
             r.content.push_str(body);
         }
-        if let Some(modules) = &draft.modules {
-            r.modules.clone_from(modules);
-        }
-        if draft.witness.is_some() {
-            r.witness.clone_from(&draft.witness);
-        }
-        let previous_kind = r.kind;
         // Determine the receiving kind before resolving new links. A new
         // Lean declaration with a conclusion becomes a proof below.
         let mut infer_lean = false;
         if let Some(previous) = old {
-            let prose = matches!(previous.kind, Kind::Document | Kind::Argument);
-            let kind = match draft.kind {
+            let prose = matches!(previous.kind(), Kind::Document | Kind::Argument);
+            kind = match draft.kind {
                 Some(kind) => kind,
                 None if prose && draft.formal.is_some() => Kind::Statement,
                 None if prose && draft.language.as_deref() == Some("lean") => {
                     infer_lean = true;
                     Kind::Definition
                 }
-                None => r.kind,
+                None => previous_kind,
             };
-            ensure!(
-                r.kind == kind || (prose && !matches!(kind, Kind::Problem | Kind::Program)),
-                "Only a document can become a statement, definition or proof"
-            );
-            r.kind = kind;
         } else if r.id != r.root {
-            r.kind = draft.kind.context("Missing record kind")?;
+            kind = draft.kind.context("Missing record kind")?;
         }
         if draft.links.is_some()
             || !draft.add_links.is_empty()
             || !draft.remove_links.is_empty()
             || !draft.replace_relations.is_empty()
         {
-            r.links = self.links(&r, draft, previous_kind)?;
+            r.links = self.links(&r, draft, previous_kind, kind)?;
         }
         // An edit can supply both the Lean source and its first conclusion.
         if infer_lean && r.target().is_some() {
-            r.kind = Kind::Proof;
-        } else if r.kind == Kind::Document && r.target().is_some() {
-            r.kind = Kind::Argument;
+            kind = Kind::Proof;
+        } else if kind == Kind::Document && r.target().is_some() {
+            kind = Kind::Argument;
         }
+        if old.is_some() {
+            previous_kind.check_change(kind)?;
+        }
+        r.body.apply(kind, draft)?;
         // An explicit empty area opts out. Edits never silently move a record.
         if let Some(name) = &draft.area {
             r.area = area::normalize(name);
@@ -311,7 +293,7 @@ impl Graph {
             r.version = previous.version;
         } else {
             if let Some(previous) = old
-                && previous.kind == Kind::Problem
+                && previous.kind() == Kind::Problem
                 && db.sealed(previous)?
             {
                 anyhow::bail!(
@@ -319,9 +301,10 @@ impl Graph {
                 );
             }
             r.version = r.revision;
-            r.legacy_result = None;
         }
-        self.validate(db, &r, old)?;
+        self.validate(db, &r, old, |dep| {
+            Ok(db.latest(dep)?.is_some_and(|job| job.program_finished()))
+        })?;
         Ok(r)
     }
 
@@ -329,7 +312,7 @@ impl Graph {
     // program inputs, must still validate. Preserve the original evidence.
     pub fn replay(&self, db: &Store, agent: &str, record: &Record, against: i64) -> Result<Record> {
         ensure!(
-            record.witness.is_some(),
+            record.witness().is_some(),
             "Only a saved witness can be replayed against a statement"
         );
         let mut r = record.clone();
@@ -348,7 +331,6 @@ impl Graph {
         input.revision = target.revision;
         input.version = target.version;
         r.id = db.next_id(&r.root)?;
-        r.legacy_result = None;
         r.tag = "retest".into();
         r.title = format!("Retest {} against {} r{}", record.id, target.id, against);
         self.change(
@@ -370,9 +352,9 @@ impl Graph {
             .lines()
             .map(str::trim)
             .find(|s| !s.is_empty())
-            .unwrap_or(record.formal.trim());
-        let title = match record.kind {
-            Kind::Proof if !record.name.is_empty() => record.name.clone(),
+            .unwrap_or(record.formal().trim());
+        let title = match record.kind() {
+            Kind::Proof if !record.name().is_empty() => record.name().to_owned(),
             Kind::Proof if !first.is_empty() => {
                 let Some(target) = record.target() else {
                     return String::new();
@@ -397,7 +379,7 @@ impl Graph {
                 format!("Lean declarations · {}", declaration.unwrap_or(&record.id))
             }
             Kind::Program if !first.is_empty() => {
-                let language = match record.language.as_str() {
+                let language = match record.language() {
                     "python" => "Python",
                     "javascript" => "JavaScript",
                     "rust" => "Rust",

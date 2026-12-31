@@ -2,7 +2,10 @@
 //! Conditional proofs prove an implication. Open premises never become axioms.
 use crate::{Kind, Record, lean, model::Graph, store::Store};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -34,7 +37,121 @@ impl Record {
     }
 }
 
-#[derive(serde::Serialize)]
+/// The planner constructs a single subject. Only the store and worker see
+/// the flattened protocol representation.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Plan<'a> {
+    #[serde(flatten)]
+    task: Task<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scratch: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pin: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub palomar: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_to: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<HelperTarget>,
+}
+
+impl<'a> Plan<'a> {
+    pub fn mode(&self) -> Option<lean::Mode> {
+        match self.task {
+            Task::Lean { mode, .. } => Some(mode),
+            Task::Program { .. } => None,
+        }
+    }
+
+    pub fn scope(&self) -> Option<&str> {
+        match self.task {
+            Task::Program { scope, .. } if !scope.is_empty() => Some(scope),
+            _ => None,
+        }
+    }
+
+    fn new(task: Task<'a>, timeout_ms: Option<u64>) -> Self {
+        Self {
+            task,
+            timeout_ms,
+            scratch: false,
+            pin: false,
+            palomar: false,
+            compare_to: None,
+            references: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Task<'a> {
+    Lean {
+        #[serde(flatten)]
+        subject: Subject<'a>,
+        mode: lean::Mode,
+        definitions: Vec<SourcePin>,
+        helpers: Vec<SourcePin>,
+    },
+    Program {
+        language: &'a str,
+        source: &'a str,
+        output_limit: u64,
+        inputs: Vec<ProgramInput>,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        scope: &'a str,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Subject<'a> {
+    Statement {
+        target: &'a str,
+        modules: &'a [String],
+        statement_only: bool,
+    },
+    Proof {
+        #[serde(flatten)]
+        theorem: lean::Theorem<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        objective: Option<&'a str>,
+    },
+    Declaration {
+        source: &'a str,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgramInput {
+    root: String,
+    id: String,
+    revision: i64,
+    version: i64,
+    kind: &'static str,
+    content: String,
+    formal: String,
+    scope: String,
+    result: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    witness: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_scope: Option<String>,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+pub(crate) struct HelperTarget {
+    pub id: String,
+    pub name: String,
+    target: String,
+    challenge: String,
+}
+
+#[derive(Serialize)]
 struct SourcePin {
     root: String,
     id: String,
@@ -43,16 +160,114 @@ struct SourcePin {
     content: String,
 }
 
+impl Record {
+    // Rebuild only the submitted closure. A later editorial revision may have
+    // supplied a helper, provided it still has the version pinned by its user.
+    pub(crate) fn validate_submission(
+        &self,
+        db: &Store,
+        input: &lean::Submission<'_>,
+        mode: lean::Mode,
+    ) -> Result<()> {
+        let mut revisions = HashMap::new();
+        for pin in input.definitions.iter().chain(&input.helpers) {
+            ensure!(
+                pin.root.is_none_or(|root| root == self.root)
+                    && revisions
+                        .insert(pin.id, i64::try_from(pin.revision)?)
+                        .is_none(),
+                "Invalid submitted dependency {}",
+                pin.id
+            );
+        }
+        let mut records = Vec::new();
+        let mut seen = HashSet::new();
+        // Collect owned records iteratively, including the statements that
+        // constrain helpers. Frozen inputs are loaded by the planner itself.
+        let mut links: Vec<_> = self.live_inputs().cloned().collect();
+        while let Some(link) = links.pop() {
+            if !seen.insert(link.id.clone()) {
+                continue;
+            }
+            let revision = revisions
+                .get(link.id.as_str())
+                .copied()
+                .unwrap_or(link.revision);
+            let record = db.record(&self.root, &link.id, revision)?;
+            ensure!(
+                record.version == link.version,
+                "Wrong input version for {}",
+                link.id
+            );
+            links.extend(record.live_inputs().cloned());
+            records.push(record);
+        }
+        let graph = Graph::new(records);
+        let plan = graph.plan(db, self, None, mode)?;
+        let Task::Lean {
+            subject,
+            definitions,
+            helpers,
+            ..
+        } = plan.task
+        else {
+            anyhow::bail!("Expected a Lean submission")
+        };
+        let matches = |saved: &[lean::Dependency<'_>], expected: &[SourcePin]| {
+            saved.len() == expected.len()
+                && saved.iter().zip(expected).all(|(a, b)| {
+                    a.id == b.id
+                        && i64::try_from(a.revision) == Ok(b.revision)
+                        && a.version.is_none_or(|v| i64::try_from(v) == Ok(b.version))
+                        && a.content == b.content
+                })
+        };
+        ensure!(
+            matches(&input.definitions, &definitions) && matches(&input.helpers, &helpers),
+            "Submitted Lean dependencies differ from the saved revision"
+        );
+        let same = match subject {
+            Subject::Proof { theorem, objective } => {
+                !input.statement_only
+                    && input.source.is_none()
+                    && input.name == Some(theorem.name.as_str())
+                    && input.objective == objective
+                    && input.draft == Some(theorem.draft)
+                    && input.target == Some(theorem.target.as_str())
+                    && input.modules == theorem.modules
+            }
+            Subject::Statement {
+                target, modules, ..
+            } => {
+                input.statement_only
+                    && input.target == Some(target)
+                    && input.modules == modules
+                    && input.source.is_none()
+            }
+            Subject::Declaration { source } => {
+                input.source == Some(source) && input.target.is_none() && !input.statement_only
+            }
+        };
+        ensure!(
+            same && !input.scratch && input.mode == Some(mode),
+            "Lean submission differs from {} revision {}",
+            self.id,
+            self.revision
+        );
+        Ok(())
+    }
+}
+
 impl Graph {
     pub(crate) fn proposition(&self, r: &Record) -> Result<String> {
-        r.proposition_with(|p| Ok(self.current_input(p)?.formal.as_str()))
+        r.proposition_with(|p| Ok(self.current_input(p)?.formal()))
     }
     fn statement<'a>(&self, r: &'a Record) -> Result<lean::Theorem<'a>> {
         let target = self.proposition(r)?;
         let goal = self.current_input(r.target().context("Expected a proof")?)?;
-        let mut modules = goal.modules.clone();
+        let mut modules = goal.modules().to_vec();
         for p in r.refs("requires") {
-            for module in &self.current_input(p)?.modules {
+            for module in self.current_input(p)?.modules() {
                 if !modules.contains(module) {
                     modules.push(module.clone())
                 }
@@ -65,6 +280,85 @@ impl Graph {
             name: r.lean_name(),
         })
     }
+    // Only a linear extension preserves the exact provider prefix. Never
+    // borrow a sibling's imports or definitions to validate a helper.
+    fn predecessor<'a>(&'a self, proof: &Record) -> Option<&'a Record> {
+        let mut uses = proof.refs("uses");
+        let parent = self.current_input(uses.next()?).ok()?;
+        if uses.next().is_some()
+            || parent.kind() != Kind::Proof
+            || parent.objective_target().is_some()
+            || proof.objective_target().is_some()
+            || self.stale.contains(&proof.id)
+        {
+            return None;
+        }
+        for claim in proof
+            .links
+            .iter()
+            .chain(&parent.links)
+            .filter(|l| l.is_claim())
+        {
+            if self
+                .current_input(claim)
+                .ok()?
+                .refs("uses")
+                .next()
+                .is_some()
+            {
+                return None;
+            }
+        }
+        (self.statement(parent).ok()?.modules == self.statement(proof).ok()?.modules)
+            .then_some(parent)
+    }
+
+    pub(crate) fn replay_groups(&self) -> Vec<Vec<&Record>> {
+        let proofs = || self.records.iter().filter(|r| r.kind() == Kind::Proof);
+        let providers: HashSet<_> = proofs()
+            .filter_map(|r| self.predecessor(r).map(|p| &p.id))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut groups = vec![];
+        // Start at leaves. A shared ancestor is reported exactly once. Include
+        // a final sweep so even malformed cycles reach the normal validator.
+        for leaf in proofs()
+            .filter(|p| !providers.contains(&p.id))
+            .chain(proofs())
+        {
+            let mut path = vec![];
+            let mut next = Some(leaf);
+            while let Some(node) = next {
+                if !seen.insert(&node.id) {
+                    break;
+                }
+                path.push(node);
+                next = self.predecessor(node);
+            }
+            if !path.is_empty() {
+                path.reverse();
+                groups.push(path);
+            }
+        }
+        groups
+    }
+
+    pub(crate) fn references(&self, chain: &[&Record]) -> Result<Vec<HelperTarget>> {
+        let mut refs = Vec::with_capacity(chain.len());
+        for proof in chain {
+            let mut theorem = self.statement(self.current(&proof.id)?)?;
+            theorem.draft = "sorry";
+            let challenge = theorem.source()?;
+            refs.push(HelperTarget {
+                id: proof.id.clone(),
+                name: theorem.name,
+                target: theorem.target,
+                challenge,
+            });
+        }
+        Ok(refs)
+    }
+
     fn donors(
         &self,
         db: &Store,
@@ -112,7 +406,7 @@ impl Graph {
             active.remove(&node.id);
             visited.insert(node.id.clone(), node.version);
             if !node.is_goal() {
-                let source = match node.kind {
+                let source = match node.kind() {
                     Kind::Definition => node.content.clone(),
                     Kind::Proof => self.statement(node)?.source()?,
                     _ => anyhow::bail!("Non-Lean dependency {}", node.id),
@@ -130,14 +424,16 @@ impl Graph {
         Ok(())
     }
 
-    pub fn program(
+    pub fn program<'a>(
         &self,
         db: &Store,
-        r: &Record,
+        r: &'a Record,
         timeout_ms: Option<u64>,
         output_limit: u64,
-    ) -> Result<Value> {
-        ensure!(r.kind == Kind::Program, "Only a program can run");
+    ) -> Result<Plan<'a>> {
+        let crate::Body::Program { language, witness } = &r.body else {
+            anyhow::bail!("Only a program can run");
+        };
         let mut inputs = Vec::new();
         for link in r.refs("input") {
             // Only read the pinned parent and its result. No other proof,
@@ -154,91 +450,100 @@ impl Graph {
                 parent.version == link.version,
                 "Experiment input version mismatch"
             );
-            let result = if parent.kind == Kind::Program {
+            let result = if parent.kind() == Kind::Program {
                 let mut job = db.latest_result(parent)?.context("Missing input job")?;
                 ensure!(
-                    job["outcome"] == "finished" && job["result"]["status"] == "finished",
+                    job.program_finished(),
                     "Experiment {} has no completed result",
                     link.id
                 );
-                job["result"].take()
+                job.take_result()?.into_wire()
             } else {
                 Value::Null
             };
-            let mut input = json!({
-                "root":r.root,"id":link.id,"revision":link.revision,"version":link.version,
-                "kind":parent.kind.as_str(),"content":parent.effective_content(),"formal":parent.formal,
-                "scope":parent.scope
+            let witness = witness.as_ref().filter(|_| inputs.is_empty());
+            inputs.push(ProgramInput {
+                root: r.root.clone(),
+                id: link.id.clone(),
+                revision: link.revision,
+                version: link.version,
+                kind: parent.kind().as_str(),
+                content: parent.effective_content().to_owned(),
+                formal: parent.formal().to_owned(),
+                scope: parent.scope.clone(),
+                result,
+                witness: witness.cloned(),
+                test_scope: witness.map(|_| r.scope.clone()),
             });
-            input["result"] = result;
-            if inputs.is_empty()
-                && let Some(case) = &r.witness
-            {
-                input["witness"] = case.clone();
-                input["testScope"] = json!(r.scope);
-            }
-            inputs.push(input);
         }
-        let mut spec = json!({
-            "language":r.language,"source":r.content,
-            "timeoutMs":timeout_ms.unwrap_or(crate::experiment::DEFAULT_TIME),
-            "outputLimit":output_limit
-        });
-        spec["inputs"] = Value::Array(inputs);
-        // Scope belongs to the submitted experiment, even for scratch work
-        // with no saved record. A witness is already in the first input.
-        if !r.scope.is_empty() {
-            spec["scope"] = json!(r.scope);
-        }
-        Ok(spec)
+        Ok(Plan::new(
+            Task::Program {
+                language,
+                source: &r.content,
+                output_limit,
+                inputs,
+                scope: &r.scope,
+            },
+            Some(timeout_ms.unwrap_or(crate::experiment::DEFAULT_TIME)),
+        ))
     }
 
-    pub fn plan(
+    pub fn plan<'a>(
         &self,
         db: &Store,
-        r: &Record,
+        r: &'a Record,
         timeout_ms: Option<u64>,
         mode: lean::Mode,
-    ) -> Result<Value> {
-        ensure!(r.is_lean(), "Check a statement, proof or Lean document");
+    ) -> Result<Plan<'a>> {
         let mut visited = HashMap::new();
         let mut include = |record: &Record, sources: &mut Vec<SourcePin>| {
             self.donors(db, record, &mut visited, sources)
         };
         let mut defs = vec![];
         let mut helpers = vec![];
-        let mut spec = if r.is_goal() {
-            ensure!(
-                !r.formal.trim().is_empty(),
-                "Set a formal proposition on {} first",
-                r.id
-            );
-            include(r, &mut defs)?;
-            json!({"target":r.formal,"modules":r.modules,"statementOnly":true})
-        } else if r.kind == Kind::Proof {
-            for l in r.links.iter().filter(|l| l.is_claim()) {
-                include(self.current_input(l)?, &mut defs)?;
+        use crate::Body;
+        let subject = match &r.body {
+            Body::Statement(goal) | Body::Problem(goal) => {
+                ensure!(
+                    !goal.formal.trim().is_empty(),
+                    "Set a formal proposition on {} first",
+                    r.id
+                );
+                include(r, &mut defs)?;
+                Subject::Statement {
+                    target: &goal.formal,
+                    modules: &goal.modules,
+                    statement_only: true,
+                }
             }
-            let mut proof = serde_json::to_value(self.statement(r)?)?;
-            if let Some(goal) = r.objective_target() {
-                proof["objective"] = json!(goal.rel);
+            Body::Proof { .. } => {
+                for l in r.links.iter().filter(|l| l.is_claim()) {
+                    include(self.current_input(l)?, &mut defs)?;
+                }
+                Subject::Proof {
+                    theorem: self.statement(r)?,
+                    objective: r.objective_target().map(|l| l.rel.as_str()),
+                }
             }
-            proof
-        } else {
-            json!({"source":r.content})
+            Body::Definition { .. } => Subject::Declaration { source: &r.content },
+            Body::Document | Body::Argument | Body::Program { .. } => {
+                anyhow::bail!("Check a statement, proof or Lean document")
+            }
         };
         if !r.is_goal() {
             for l in r.refs("uses") {
                 include(self.current_input(l)?, &mut helpers)?;
             }
         }
-        spec["mode"] = json!(mode);
-        spec["definitions"] = serde_json::to_value(defs)?;
-        spec["helpers"] = serde_json::to_value(helpers)?;
-        if let Some(timeout) = timeout_ms {
-            spec["timeoutMs"] = json!(timeout);
-        }
-        Ok(spec)
+        Ok(Plan::new(
+            Task::Lean {
+                subject,
+                mode,
+                definitions: defs,
+                helpers,
+            },
+            timeout_ms,
+        ))
     }
 }
 
@@ -250,7 +555,7 @@ mod tests {
     fn record(id: &str, kind: &str) -> Record {
         Record {
             id: id.into(),
-            kind: kind.into(),
+            body: crate::Body::from(crate::Kind::from(kind)),
             root: "root".into(),
             revision: 1,
             version: 1,
@@ -268,10 +573,40 @@ mod tests {
     }
 
     #[test]
+    fn groups_preserve_scope_and_separate_root_certificates() {
+        let mut a = record("@1", "statement");
+        a.statement_mut().formal = "True".into();
+        let mut b = a.clone();
+        b.id = "@2".into();
+        b.statement_mut().modules.push("Lean".into());
+        let mut root = record("root", "problem");
+        root.statement_mut().formal = "True".into();
+        let proof = |id: &str, goal: &Record, uses: &[&Record]| {
+            let mut p = record(id, "proof");
+            p.links.push(pin(goal, "proves"));
+            p.links.extend(uses.iter().map(|r| pin(r, "uses")));
+            p
+        };
+        let first = proof("a", &a, &[]);
+        let second = proof("b", &a, &[&first]);
+        let branch = proof("c", &a, &[&first]);
+        let join = proof("d", &a, &[&second, &branch]);
+        let other = proof("e", &b, &[&join]);
+        let answer = proof("f", &root, &[&join]);
+        let graph = Graph::new(vec![root, a, b, first, second, branch, join, other, answer]);
+        let groups = graph.replay_groups();
+        assert_eq!(groups.iter().flatten().count(), 6);
+        assert_eq!(groups.len(), 5);
+        for id in ["d", "e", "f"] {
+            assert!(groups.iter().any(|g| g.len() == 1 && g[0].id == id));
+        }
+    }
+
+    #[test]
     fn deep_shared_helpers_are_emitted_once_in_dependency_order() -> Result<()> {
         let db = Store::open(std::path::Path::new("."), true)?;
         let mut claim = record("@1", "statement");
-        claim.formal = "True".into();
+        claim.statement_mut().formal = "True".into();
         let mut nodes = vec![claim];
         for i in 2..=2050 {
             let mut proof = record(&format!("@{i}"), "proof");
@@ -287,10 +622,15 @@ mod tests {
         let mut last = nodes.pop().unwrap();
         last.links.push(pin(&nodes[1], "uses"));
         let graph = Graph::new(nodes);
+        let groups = graph.replay_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2048);
+        assert_eq!(groups[0][0].id, "@2");
         let plan = graph.plan(&db, &last, None, lean::Mode::Check)?;
+        let plan = json!(plan);
         assert!(plan.get("timeoutMs").is_none());
         let timed = graph.plan(&db, &last, Some(50), lean::Mode::Check)?;
-        assert_eq!(timed["timeoutMs"], 50);
+        assert_eq!(timed.timeout_ms, Some(50));
         let helpers = plan["helpers"].as_array().unwrap();
         assert_eq!(helpers.len(), 2048);
         for (index, helper) in helpers.iter().enumerate() {
@@ -303,7 +643,8 @@ mod tests {
         let broken = Graph::new(nodes);
         let err = broken
             .plan(&db, &last, None, lean::Mode::Check)
-            .unwrap_err();
+            .err()
+            .context("Expected cycle")?;
         assert!(err.to_string().contains("Circular Lean dependency"));
         Ok(())
     }
@@ -317,8 +658,8 @@ mod tests {
         derived.content = "def b := a".into();
         derived.links.push(pin(&base, "uses"));
         let mut objective = record("root", "problem");
-        objective.formal = "b = 1".into();
-        objective.modules.push("Std".into());
+        objective.statement_mut().formal = "b = 1".into();
+        objective.statement_mut().modules.push("Std".into());
         objective.links.push(pin(&derived, "uses"));
         for input in [&base, &derived, &objective] {
             db.append(input, "create")?;
@@ -328,7 +669,11 @@ mod tests {
         base.content = "def a := 2".into();
         db.append(&base, "edit")?;
         let graph = Graph::new(db.heads("root")?);
-        let plan = |r: &Record| graph.plan(&db, r, None, lean::Mode::Check);
+        let plan = |r: &Record| {
+            graph
+                .plan(&db, r, None, lean::Mode::Check)
+                .map(|p| json!(p))
+        };
         let spec = plan(&objective)?;
         assert_eq!(spec["statementOnly"], true);
         assert_eq!(spec["modules"], json!(["Std"]));
@@ -336,6 +681,20 @@ mod tests {
         assert_eq!(spec["definitions"][0]["content"], "def a := 1");
         assert_eq!(spec["definitions"][1]["content"], "def b := a");
         assert_eq!(spec["helpers"], json!([]));
+
+        let validate = |value: &Value| {
+            objective.validate_submission(
+                &db,
+                &serde::Deserialize::deserialize(value)?,
+                lean::Mode::Check,
+            )
+        };
+        validate(&spec)?;
+        let mut changed = spec.clone();
+        changed["definitions"][0]["content"] = json!(base.content);
+        assert!(validate(&changed).is_err());
+        changed["definitions"][0]["revision"] = json!(base.revision);
+        assert!(validate(&changed).is_err());
 
         let mut proof = record("@3", "proof");
         proof.links.push(pin(&objective, "proves"));

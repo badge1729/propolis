@@ -6,9 +6,10 @@ use crate::{
     now,
     protocol::{Op, Query},
     reading,
-    store::{Job, Lane, Phase, Store, job_active, scope_job_links},
+    store::{Job, JobLink, Lane, Outcome, Phase, Store, WorkerResult},
 };
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -16,7 +17,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -24,36 +24,84 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
-// A saved job pins its subject. A scratch job has no subject in the graph,
-// so pin its direct inputs instead. Graph::current checks transitive validity.
-#[derive(serde::Deserialize)]
-struct Input<'a> {
-    id: &'a str,
-    version: i64,
+/// Read the scheduling fields independently of the worker payload.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Submission<'a> {
+    #[serde(default)]
+    scratch: bool,
+    #[serde(default)]
+    pin: bool,
+    mode: Option<lean::Mode>,
+    scope: Option<&'a str>,
+    timeout_ms: Option<u64>,
+    compare_to: Option<&'a str>,
 }
 
-fn inputs<'a>(job: &Job<'a>, raw: &'a Value) -> Result<Vec<Input<'a>>> {
+pub(super) trait Planned: serde::Serialize {
+    fn submission(&self) -> Result<Submission<'_>>;
+}
+
+impl Planned for crate::plan::Plan<'_> {
+    fn submission(&self) -> Result<Submission<'_>> {
+        Ok(Submission {
+            scratch: self.scratch,
+            pin: self.pin,
+            mode: self.mode(),
+            scope: self.scope(),
+            timeout_ms: self.timeout_ms,
+            compare_to: self.compare_to.as_deref(),
+        })
+    }
+}
+
+// Test workers also submit historical and intentionally malformed payloads.
+#[cfg(test)]
+impl Planned for Value {
+    fn submission(&self) -> Result<Submission<'_>> {
+        Ok(Submission::deserialize(self)?)
+    }
+}
+
+#[derive(Deserialize, PartialEq)]
+struct Comparison<'a> {
+    target: Option<&'a str>,
+    modules: Option<Vec<&'a str>>,
+    definitions: Option<Vec<Dependency<'a>>>,
+    helpers: Option<Vec<Dependency<'a>>>,
+}
+
+use crate::lean::Dependency;
+
+// Scratch work pins its direct inputs. Saved work pins its subject.
+fn inputs(job: &Job) -> Result<Vec<(&str, i64)>> {
     if job.scratch {
-        serde::Deserialize::deserialize(&raw["pins"]).context("Missing scratch inputs")
+        Ok(job
+            .pins
+            .as_ref()
+            .context("Missing scratch inputs")?
+            .iter()
+            .map(|pin| (pin.link.id.as_str(), pin.link.version))
+            .collect())
     } else {
-        Ok(vec![Input {
-            id: job.subject,
-            version: job.version,
-        }])
+        Ok(vec![(&job.subject, job.version)])
     }
 }
 
 impl State {
     // Claiming a job and installing its process flag happen under the same
     // mutex. An active row with no owner means both result writes failed.
-    fn reconcile(&self, job: &mut Value) -> Result<()> {
-        let key = Job::read(job)?;
+    fn reconcile(&self, job: &mut Job) -> Result<()> {
+        let key = &*job;
         if matches!(key.status, Phase::Running | Phase::Starting)
-            && !self.running.contains_key(key.id)
+            && !self.running.contains_key(&key.id)
         {
-            self.db.finish_job(
+            self.db.complete(
                 job,
-                &json!({"status":"interrupted","error":"Worker exited without storing a result"}),
+                &WorkerResult::terminal(
+                    Outcome::Interrupted,
+                    Some("Worker exited without storing a result".into()),
+                ),
             )?;
         }
         Ok(())
@@ -64,17 +112,17 @@ impl State {
         }
         for mut job in self.db.pending_jobs(None)? {
             self.reconcile(&mut job)?;
-            if job_active(&job["status"]) {
+            if job.status.active() {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn scoped_job(&self, root: Option<&str>, id: &str) -> Result<Value> {
+    fn scoped_job(&self, root: Option<&str>, id: &str) -> Result<Job> {
         let mut job = self.db.job_summary(id)?;
         ensure!(
-            root.is_none_or(|root| job["root"] == root),
+            root.is_none() || root == Some(job.root.as_str()),
             "Job belongs to another investigation"
         );
         self.reconcile(&mut job)?;
@@ -97,18 +145,15 @@ impl State {
             .collect();
         let mut flags = Vec::new();
         for mut job in self.db.pending_jobs(Some(root))? {
-            let key = Job::read(&job)?;
-            if !inputs(&key, &job)?
-                .iter()
-                .any(|pin| affected.contains(pin.id))
-            {
+            let key = &job;
+            if !inputs(key)?.iter().any(|pin| affected.contains(pin.0)) {
                 continue;
             }
-            if let Some(flag) = self.running.get(key.id) {
+            if let Some(flag) = self.running.get(&key.id) {
                 flags.push(flag.clone());
             } else {
                 self.db
-                    .finish_job(&mut job, &json!({"status":"superseded"}))?;
+                    .complete(&mut job, &WorkerResult::terminal(Outcome::Superseded, None))?;
             }
         }
         Ok(flags)
@@ -116,66 +161,78 @@ impl State {
 
     /// Check the exact subject and its dependencies under the write lock.
     /// An unrelated missing attachment must not invalidate a successful job.
-    fn outcome(&self, job: &Value, result: Result<Value>, cancelled: bool) -> Result<Value> {
-        let key = Job::read(job)?;
-        let pins = inputs(&key, job)?;
-        let ids = pins.iter().map(|pin| pin.id).collect::<Vec<_>>();
+    fn outcome(&self, job: &Job, result: Result<Value>, cancelled: bool) -> Result<WorkerResult> {
+        let key = job;
+        let pins = inputs(key)?;
+        let ids = pins.iter().map(|pin| pin.0).collect::<Vec<_>>();
         let graph = Graph::new(
             self.db
-                .inputs(key.root, &ids)
+                .inputs(&key.root, &ids)
                 .context("Checking job inputs")?,
         );
-        if !pins.iter().all(|pin| {
-            graph
-                .current(pin.id)
-                .is_ok_and(|r| pin.version == r.version)
-        }) {
-            return Ok(json!({"status":"superseded"}));
+        if !pins
+            .iter()
+            .all(|pin| graph.current(pin.0).is_ok_and(|r| pin.1 == r.version))
+        {
+            return Ok(WorkerResult::terminal(Outcome::Superseded, None));
         }
         if cancelled {
-            return Ok(json!({"status":"cancelled"}));
+            return Ok(WorkerResult::terminal(Outcome::Cancelled, None));
         }
-        let mut result = result?;
+        let output = result?;
         if key.lane == Lane::Lean {
+            #[derive(Deserialize)]
+            struct LeanOutput<'a> {
+                environment: Option<&'a str>,
+            }
             ensure!(
-                result["environment"] == job["environment"],
+                LeanOutput::deserialize(&output)?.environment == job.environment.as_deref(),
                 "Lean project changed before checking"
             );
-            if job["objectiveStatus"].is_string() && result["verification"].is_object() {
-                for key in ["objectiveStatus", "objectiveRevision"] {
-                    result["verification"][key] = job[key].clone();
-                }
+        }
+        let mut result: WorkerResult = serde_json::from_value(output)?;
+        if job.lane == Lane::Lean {
+            if let Some(status) = &job.objective_status
+                && let Some(proof) = &mut result.verification
+            {
+                proof.objective_status = Some(status.clone());
+                proof.objective_revision = job.objective_revision;
             }
-            // Only the queue knows the local theorem's record identity.
-            // Bind it before hashing and storing the receipt.
-            if let Some(trace) = result.get_mut("proofTrace") {
-                trace["target"] = job["target"].clone();
-                if let Some(premises) = job.get("requires") {
-                    trace["requires"] = premises.clone();
+            // Only the queue knows which local declaration produced the trace.
+            if let Some(trace) = result.proof_trace.as_mut() {
+                #[derive(serde::Serialize, Deserialize)]
+                struct Trace {
+                    edges: Vec<[String; 2]>,
+                    inputs: Vec<Value>,
+                    complete: bool,
                 }
-                trace["subject"] = json!({"root":key.root,"id":key.subject,
-                    "revision":key.revision,"version":key.version});
-                for edge in trace["edges"]
-                    .as_array_mut()
-                    .context("Invalid proof trace")?
-                {
-                    if edge[0] == "" {
-                        edge[0] = json!(key.subject);
+                let mut bound: Trace = serde_json::from_value(trace.take())?;
+                for [from, _] in &mut bound.edges {
+                    if from.is_empty() {
+                        from.clone_from(&job.subject);
                     }
                 }
+                *trace = serde_json::to_value(bound)?;
+                trace["target"] = json!(job.target);
+                if !job.requires.is_empty() {
+                    trace["requires"] = json!(job.requires);
+                }
+                trace["subject"] = json!({"root":job.root,"id":job.subject,"revision":job.revision,"version":job.version});
             }
         }
         Ok(result)
     }
 
-    fn finish(&self, job: &mut Value, mut result: Value, start: Instant) -> Result<()> {
-        result["elapsedMs"] = json!(start.elapsed().as_millis());
-        if let Err(e) = self.db.finish_job(job, &result) {
-            // A small metadata-only failure can still commit when saving a
-            // large result failed (for example, an unavailable blob store).
-            let fallback = json!({"status":"failed","elapsedMs":result["elapsedMs"],
-                "error":format!("Cannot accept worker output: {e:#}")});
-            self.db.finish_job(job, &fallback)?;
+    fn finish(&self, job: &mut Job, mut result: WorkerResult, start: Instant) -> Result<()> {
+        result.elapsed_ms = Some(start.elapsed().as_millis().try_into()?);
+        if let Err(e) = self.db.complete(job, &result) {
+            // A small failure can still commit if saving a large object failed.
+            let mut fallback = WorkerResult::terminal(
+                Outcome::Failed,
+                Some(format!("Cannot accept worker output: {e:#}")),
+            );
+            fallback.elapsed_ms = result.elapsed_ms;
+            self.db.complete(job, &fallback)?;
         }
         Ok(())
     }
@@ -201,7 +258,7 @@ impl IdleCompiler {
 impl Shared {
     fn execute(
         &self,
-        job: &mut Value,
+        job: &mut Job,
         request: &Value,
         cancel: &AtomicBool,
         prover: Option<&mut lean::Lean>,
@@ -210,8 +267,9 @@ impl Shared {
         let Some(prover) = prover else {
             return experiment::run(&self.project, request, cancel);
         };
-        let environment = job["environment"]
-            .as_str()
+        let environment = job
+            .environment
+            .as_deref()
             .context("Missing queued Lean environment")?
             .to_owned();
         let mut checked =
@@ -225,15 +283,16 @@ impl Shared {
                 self.ready.notify_all();
                 Ok(())
             })?;
-        if let Some(prior) = request["compareTo"].as_str() {
-            let previous = self.lock().db.job(prior, false)?;
-            checked["delta"] = lean::diagnostic_delta(prior, &previous["result"], &checked);
+        if let Some(prior) = Submission::deserialize(request)?.compare_to {
+            let previous = self.lock().db.job(prior, false)?.take_result()?.into_wire();
+            checked["delta"] = lean::diagnostic_delta(prior, &previous, &checked);
         }
         Ok(checked)
     }
 
     pub(super) fn worker(&self, lane: &str) {
         let mut idle = None;
+        let mut failures = 0;
         loop {
             // Dropping the engine waits for its process tree. Never do that
             // under the project mutex, or while a check owns the engine.
@@ -242,7 +301,12 @@ impl Shared {
             if s.stopping {
                 return;
             }
-            let (mut job, request) = match s.db.pick(lane) {
+            let picked = s.db.pick(lane);
+            if picked.is_ok() {
+                failures = 0;
+                s.queue_errors.remove(lane);
+            }
+            let (mut job, request) = match picked {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
                     if let Some(cache) = &idle {
@@ -254,19 +318,23 @@ impl Shared {
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("Cannot dequeue {lane} job: {e:#}");
-                    // pick can have recorded an unreadable request as failed.
+                    let message = format!("Cannot dequeue {lane} job: {e:#}");
+                    if s.queue_errors.get(lane) != Some(&message) {
+                        eprintln!("{message}");
+                    }
+                    s.queue_errors.insert(lane.to_owned(), message);
                     self.ready.notify_all();
-                    drop(s);
-                    thread::sleep(Duration::from_millis(100));
+                    failures += 1;
+                    if failures >= 3 {
+                        drop(self.ready.wait(s));
+                        failures = 0;
+                    } else {
+                        drop(self.ready.wait_timeout(s, Duration::from_millis(250)));
+                    }
                     continue;
                 }
             };
-            let Some(id) = job["id"].as_str().map(str::to_owned) else {
-                eprintln!("Cannot execute {lane} job without an ID");
-                self.ready.notify_all();
-                continue;
-            };
+            let id = job.id.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             s.running.insert(id.clone(), cancel.clone());
             drop(s);
@@ -281,7 +349,9 @@ impl Shared {
             let mut s = self.lock();
             let result = s
                 .outcome(&job, execution, cancel.load(Ordering::Acquire))
-                .unwrap_or_else(|e| json!({"status":"failed","error":format!("{e:#}")}));
+                .unwrap_or_else(|e| {
+                    WorkerResult::terminal(Outcome::Failed, Some(format!("{e:#}")))
+                });
             if let Err(e) = s.finish(&mut job, result, start) {
                 eprintln!("Cannot store job {id}: {e:#}");
             }
@@ -289,9 +359,8 @@ impl Shared {
             self.ready.notify_all();
             drop(s);
             if let Some(engine) = prover
-                && request["mode"] != "certify"
-                && crate::store::Job::read(&job)
-                    .is_ok_and(|j| j.status == crate::store::Phase::Finished)
+                && job.status == Phase::Finished
+                && job.mode != Some(lean::Mode::Certify)
             {
                 idle = Some(IdleCompiler {
                     engine,
@@ -318,43 +387,50 @@ fn unrelated_work_cannot_renew_an_idle_compiler() {
 }
 
 // Apply the record reader's budget and field pagination to job receipts too.
-pub(super) fn render_job(mut job: Value, q: &Query) -> Result<Value> {
+pub(super) fn render_job(mut job: Job, q: &Query) -> Result<Value> {
     let receipt = q.op == Op::Job;
-    let pending = job_active(&job["status"]);
-    if pending {
-        job["next"] = reading::next_job(
-            job["root"].as_str().context("Missing job root")?,
-            job["id"].as_str().context("Missing job ID")?,
-            q,
-        );
-    }
+    let next = job
+        .status
+        .active()
+        .then(|| reading::next_job(&job.root, &job.id, q));
     if receipt && q.detail && q.field.is_none() {
-        return Ok(job);
+        let mut reply = serde_json::to_value(job)?;
+        if let Some(next) = next {
+            reply["next"] = next;
+        }
+        return Ok(reply);
     }
     let mut row = if receipt {
-        let mut row = json!({"root":job["root"],"id":job["id"],"subject":job["subject"],
-            "revision":job["revision"],"version":job["version"],"lane":job["lane"],
-            "status":job["status"],"outcome":job["outcome"]});
-        if job["scratch"] == true {
-            row["scratch"] = json!(true);
+        let mut row = json!({"root":job.root,"id":job.id,"subject":job.subject,
+            "revision":job.revision,"version":job.version,"lane":job.lane,
+            "status":job.status,"outcome":job.outcome});
+        if job.scratch {
+            row["scratch"] = true.into();
         }
         row
     } else {
-        json!({"root":job["root"],"scratch":true,
-            "job":{"id":job["id"],"status":job["status"]},
-            "status":job["outcome"].as_str().unwrap_or("pending")})
+        json!({"root":job.root,"scratch":true,"job":{"id":job.id,"status":job.status},
+            "status":job.outcome.map_or_else(||json!("pending"), |v|json!(v))})
     };
-    if pending {
-        row["next"] = job["next"].take();
+    if let Some(next) = next {
+        row["next"] = next;
         return Ok(row);
     }
-    for field in ["agent", "title", "scope", "witness"] {
-        if let Some(value) = job.get_mut(field) {
-            row[field] = value.take();
-        }
+    let mut result = job.take_result()?.into_wire();
+    let job = job.attempt;
+    if let Some(v) = job.agent {
+        row["agent"] = v.into();
     }
-    let lean = job["lane"] == "lean";
-    let mut result = job["result"].take();
+    if let Some(v) = job.title {
+        row["title"] = v.into();
+    }
+    if let Some(v) = job.scope {
+        row["scope"] = v.into();
+    }
+    if let Some(v) = job.witness {
+        row["witness"] = v;
+    }
+    let lean = job.lane == Lane::Lean;
     if lean
         && !q.detail
         && q.field.is_none()
@@ -393,14 +469,25 @@ impl Workspace {
         timeout: Option<u64>,
         full: bool,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Value> {
+    ) -> Result<Job> {
         let start = Instant::now();
         let timeout = Duration::from_millis(timeout.unwrap_or(30_000));
         let mut s = self.shared.lock();
         loop {
             ensure!(!cancelled(), "Call cancelled");
             let job = s.scoped_job(root, id)?;
-            let active = job_active(&job["status"]);
+            let key = &job;
+            let active = key.status.active();
+            if key.status == Phase::Queued
+                && start.elapsed() >= Duration::from_secs(2)
+                && let Some(error) = s.queue_errors.get(if key.lane == Lane::Lean {
+                    "lean"
+                } else {
+                    "program"
+                })
+            {
+                anyhow::bail!("{error}. Job {id} remains queued. Check storage before retrying.");
+            }
             if !active || s.stopping || start.elapsed() >= timeout {
                 return s.db.receipt(job, full);
             }
@@ -420,14 +507,21 @@ impl Workspace {
     pub(super) fn cancel(&self, root: Option<&str>, id: &str) -> Result<Value> {
         let s = self.shared.lock();
         let mut j = s.scoped_job(root, id)?;
-        if let Some(flag) = s.running.get(id) {
+        let cancelling = if let Some(flag) = s.running.get(id) {
             flag.store(true, Ordering::Release);
-            j["cancelling"] = json!(true);
-        } else if j["status"] == "queued" {
-            s.db.finish_job(&mut j, &json!({"status":"cancelled"}))?;
-        }
+            true
+        } else {
+            if j.status == Phase::Queued {
+                s.db.complete(&mut j, &WorkerResult::terminal(Outcome::Cancelled, None))?;
+            }
+            false
+        };
         self.shared.ready.notify_all();
-        Ok(j)
+        let mut reply = serde_json::to_value(j)?;
+        if cancelling {
+            reply["cancelling"] = true.into();
+        }
+        Ok(reply)
     }
     pub(super) fn enqueue(
         &self,
@@ -435,92 +529,113 @@ impl Workspace {
         r: &Record,
         env: &str,
         agent: &str,
-        req: &Value,
+        plan: &impl Planned,
     ) -> Result<String> {
-        let scratch = req["scratch"] == true;
+        let payload = serde_json::to_value(plan)?;
+        let req = &payload;
+        let Submission {
+            scratch,
+            pin,
+            mode,
+            scope,
+            timeout_ms,
+            compare_to,
+        } = plan.submission()?;
         if scratch {
             ensure!(
-                req["pin"] != true && req["mode"] != "certify",
+                !pin && mode != Some(lean::Mode::Certify),
                 "Scratch checks cannot pin or certify"
             );
         }
-        let lane = if r.kind == Kind::Program {
+        let lane = if r.kind() == Kind::Program {
             Lane::Program
         } else {
             Lane::Lean
         };
         let objective_version = if scratch {
             None
-        } else if r.kind == Kind::Proof {
-            r.objective_target().map(|l| l.version)
-        } else if r.kind == Kind::Problem && req["pin"] == true {
-            Some(r.version)
         } else {
-            None
+            r.objective_version(pin)
         };
         let acceptance = if let Some(version) = objective_version
-            && r.kind == Kind::Proof
+            && r.kind() == Kind::Proof
         {
             Some(db.require_accepted_objective(&r.root, version)?)
         } else {
             None
         };
         if !scratch
-            && let Some(job) = db.latest(r)?
-            && job_active(&job["status"])
+            && let Some(key) = db.latest(r)?
+            && key.status.active()
         {
             ensure!(
                 lane == Lane::Lean
-                    && job["revision"] == r.revision
-                    && job["environment"] == env
-                    && job["inputHash"] == crate::digest(serde_json::to_vec(req)?)
-                    && job["objectiveVersion"] == json!(objective_version),
+                    && key.revision == r.revision
+                    && key.environment.as_deref() == Some(env)
+                    && key.input_hash.as_deref()
+                        == Some(crate::digest(serde_json::to_vec(req)?).as_str())
+                    && key.objective_version == objective_version,
                 "Job {} is already active",
-                job["id"]
+                key.id
             );
-            return Ok(job["id"].as_str().context("Bad job id")?.to_owned());
+            return Ok(key.id.to_owned());
         }
         let id = Uuid::new_v4().to_string();
         let submitted = now();
-        let mut job = json!({
-            "id":id, "root":r.root, "subject":r.id, "revision":r.revision,
-            "version":r.version, "title":r.title, "agent":agent, "lane":lane,
-            "objectiveVersion":objective_version, "mode":req["mode"], "epoch":self.shared.epoch,
-            "environment":env, "status":Phase::Queued, "submitted":submitted, "updated":submitted,
-            "timeoutMs":req["timeoutMs"]
-        });
-        if let Some((status, revision)) = acceptance {
-            job["objectiveStatus"] = json!(status);
-            job["objectiveRevision"] = json!(revision);
-        }
-        if req["scope"].is_string() {
-            job["scoped"] = json!(true);
-        }
-        if scratch {
-            job["scratch"] = json!(true);
-            job["pins"] = json!(r.live_inputs().collect::<Vec<_>>());
-        }
-        if r.kind == Kind::Proof {
-            job["target"] = json!(r.target());
-            let premises = r.refs("requires").collect::<Vec<_>>();
-            if !premises.is_empty() {
-                job["requires"] = json!(premises);
-            }
-        }
-        if let Some(id) = req["compareTo"].as_str() {
-            scope_job_links(&mut job, &r.root)?;
-            let prior = db.job(id, true)?;
+        let scoped = |link: &crate::Link| JobLink {
+            root: r.root.clone(),
+            link: link.clone(),
+        };
+        let mut job = Job {
+            epoch: Some(self.shared.epoch.clone()),
+            input_hash: None,
+            result_hash: None,
+            attempt: crate::store::Attempt {
+                id: id.clone(),
+                root: r.root.clone(),
+                subject: r.id.clone(),
+                revision: r.revision,
+                version: r.version,
+                title: Some(r.title.clone()),
+                agent: Some(agent.into()),
+                lane,
+                objective_version,
+                mode,
+                environment: Some(env.into()),
+                status: Phase::Queued,
+                submitted: Some(submitted.clone()),
+                updated: Some(submitted),
+                timeout_ms,
+                objective_status: acceptance.map(|(status, _)| status.to_owned()),
+                objective_revision: acceptance.map(|(_, rev)| rev),
+                scoped: scope.is_some(),
+                scratch,
+                pins: scratch.then(|| r.live_inputs().map(scoped).collect()),
+                target: r.target().map(scoped),
+                requires: r.refs("requires").map(scoped).collect(),
+                starting: None,
+                started: None,
+                elapsed_ms: None,
+                outcome: None,
+                scope: None,
+                witness: None,
+                request: Value::Null,
+                result: None,
+                extensions: Default::default(),
+            },
+        };
+        if let Some(id) = compare_to {
+            let key = db.job(id, true)?;
             ensure!(
-                job["target"].is_object()
-                    && prior["root"] == r.root
-                    && prior["lane"] == "lean"
-                    && prior["status"] == "finished"
-                    && prior["environment"] == env
-                    && prior["target"] == job["target"]
-                    && prior["requires"] == job["requires"]
-                    && ["target", "modules", "definitions", "helpers"]
-                        .iter()
-                        .all(|key| prior["request"][*key] == req[*key]),
+                r.kind() == Kind::Proof
+                    && r.target().is_some()
+                    && key.root == r.root
+                    && key.lane == Lane::Lean
+                    && key.status == Phase::Finished
+                    && key.environment.as_deref() == Some(env)
+                    && key.target.as_ref().map(|p| &p.link) == r.target()
+                    && key.requires.iter().map(|p| &p.link).eq(r.refs("requires"))
+                    && Comparison::deserialize(&key.request)? == Comparison::deserialize(req)?,
                 "compareTo requires a finished proof check for the same target revision, assumptions, helpers and Lean environment"
             );
         }

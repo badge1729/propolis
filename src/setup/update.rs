@@ -13,7 +13,7 @@ use std::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn release(version: &str) -> Result<[u32; 3]> {
-    let invalid = || anyhow::anyhow!("Expected a release version such as v0.4.0");
+    let invalid = || anyhow::anyhow!("Expected a release version such as v0.5.0");
     let mut parts = version.split('.');
     let mut number = || {
         parts
@@ -27,11 +27,10 @@ fn release(version: &str) -> Result<[u32; 3]> {
     Ok(result)
 }
 
-// Earlier releases cannot open schema 3 or restore this installation offline.
 fn check_destination(version: &str) -> Result<()> {
     ensure!(
-        release(version)? >= [0, 4, 0],
-        "Propolis {version} cannot open v0.4 workspaces. Use the installer with a separate empty directory and a pre-upgrade project copy."
+        release(version)? >= [0, 5, 0],
+        "Propolis {version} predates the v0.5.0 workspace baseline. Use the installer with a separate empty directory and a pre-upgrade project copy."
     );
     Ok(())
 }
@@ -213,7 +212,7 @@ impl Activation {
     }
 }
 
-pub fn update(pin: Option<String>, rollback: bool) -> Result<Value> {
+pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Value> {
     let current = env::current_exe()?;
     let dir = current.parent().context("Missing executable directory")?;
     let name = format!("propolis{}", env::consts::EXE_SUFFIX);
@@ -267,22 +266,68 @@ pub fn update(pin: Option<String>, rollback: bool) -> Result<Value> {
         return Ok(unchanged());
     }
 
+    let downgrade = release(&next)? < release(VERSION)?;
+    let schema = if downgrade {
+        check_destination(&next)?;
+        let output = Command::new(&staged).arg("schema").output()?;
+        ensure!(
+            output.status.success(),
+            "Cannot inspect the target workspace schema"
+        );
+        let version =
+            serde_json::from_slice::<Value>(&output.stdout)?["x-propolis-workspace-schema"]
+                .as_i64()
+                .context("Unknown target workspace schema")?;
+        Some(version)
+    } else {
+        None
+    };
     // No project was touched during download, verification or startup checks.
-    let guard = propolis::transport::prepare_update(&current)?;
+    let mut recovered = Vec::new();
+    let mut projects = std::collections::BTreeSet::new();
+    let mut preflight = |dir: &Path| -> Result<()> {
+        if let Some(target) = schema
+            && dir.is_dir()
+        {
+            let dir = dir.canonicalize()?;
+            if projects.insert(dir.clone())
+                && let Some(copy) = propolis::portable::rollback_copy(&dir, target)?
+            {
+                recovered.push((dir, copy));
+            }
+        }
+        Ok(())
+    };
+    preflight(project)?;
+    let mut guard = propolis::transport::prepare_update(&current, preflight)?;
     ensure!(
         digest(&current)? == active,
         "Installation changed during the update. Run the new client."
     );
+    if let Some(target) = schema {
+        for dir in projects {
+            ensure!(
+                recovered.iter().any(|(root, _)| *root == dir)
+                    || propolis::portable::compatible(&dir, target)?,
+                "Workspace schema changed during update. Retry."
+            );
+        }
+    }
     activation.prepare(&active, &hash)?;
     replace(&current, &staged, &activation.incoming)
         .context("Replacing the Propolis executable")?;
+    let drained = guard.activated();
+    let recovered: Vec<_> = recovered
+        .into_iter()
+        .map(|(project, copy)| json!({"project":project,"recovered":copy.keep()}))
+        .collect();
     activation
         .recover(&hash)
         .context("Propolis changed. Run update again to finish saving the rollback")?;
     Ok(json!({
         "status":if rollback { "rolled-back" } else { "updated" },
-        "executable":path,"version":next,"previousVersion":VERSION,"drained":guard.drained,
-        "skills":skills(),"hint":"Restart long-lived clients and agent sessions to load the updated guide."
+        "executable":path,"version":next,"previousVersion":VERSION,"drained":drained,
+        "recoveredProjects":recovered,"skills":skills(),"hint":"Restart long-lived clients and agent sessions to load the updated guide."
     }))
 }
 
@@ -340,7 +385,8 @@ mod tests {
             assert!(release(version).is_err());
         }
         assert!(check_destination("0.3.999").is_err());
-        check_destination("0.4.0")?;
+        assert!(check_destination("0.4.1").is_err());
+        check_destination("0.5.0")?;
         check_destination("1.0.0")?;
         Ok(())
     }

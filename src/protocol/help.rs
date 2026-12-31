@@ -31,6 +31,7 @@ pub fn schema() -> Value {
     }
     json!({
         "type":"object",
+        "x-propolis-workspace-schema":crate::store::SCHEMA_VERSION,
         "description":"Send {} to resume. Use guide for examples or schema for operation fields.",
         "properties":properties,
         "additionalProperties":true
@@ -51,7 +52,7 @@ pub fn guide() -> Value {
             "Match formal to the original definitions, assumptions and quantifiers. Keep variants separate. Search kind:proof for helpers, include their pins in uses and call them by name. After tactic edits, recheck the dependent proof directly.",
             "Save a named Lean proof targeting the root with proves or refutes. Discharge all premises.",
             super::COMPLETION,
-            "In memory, certify and export. For Palomar, confirm licensing and attribution, use a supported Lean version and report Comparator status."
+            "In memory, certify and export. For Palomar, confirm licensing and attribution, check doctor before starting (tested Lean 4.36.0) and report Comparator status."
         ],
         "examples":[
             {"op":"open","objective":"Consecutive sums","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},

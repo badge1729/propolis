@@ -2,6 +2,7 @@
 *.dll binary
 *.ico binary
 *.png binary
+*.prop binary
 *.zip binary
 src/ui/controls.js linguist-generated=true
 src/ui/typeset.js linguist-generated=true

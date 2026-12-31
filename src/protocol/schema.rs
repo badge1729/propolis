@@ -59,15 +59,16 @@ fn options(op: Op) -> Value {
             &["id", "revision", "fromRevision"],
             "check wait waitMs timeoutMs",
         ),
-        Op::History => (&["id"], "limit offset"),
-        Op::Jobs => (&[], "id limit offset"),
-        Op::List => (&[], "budget limit offset"),
+        Op::History => (&["id"], "limit offset pageGuard"),
+        Op::Jobs => (&[], "id limit offset pageGuard"),
+        Op::List => (&[], "budget limit offset pageGuard"),
         Op::Job => (&["job"], "wait waitMs budget field offset limit"),
         Op::Cancel => (&["job"], ""),
-        Op::Graph => (&[], "id layer depth limit offset"),
+        Op::Graph => (&[], "id layer depth limit offset pageGuard"),
         Op::Events => (&[], "since waitMs limit"),
         Op::Schema => (&[], "for"),
-        Op::Guide | Op::Snapshot => (&[], ""),
+        Op::Guide => (&[], ""),
+        Op::Snapshot => (&[], "compact since pageGuard"),
     };
     let mut properties = json!({"op":{"const":op}});
     for key in required
@@ -210,7 +211,8 @@ fn property(op: Op, key: &str) -> Value {
             json!({"type":"integer","minimum":0,"description":"With id, page downstream records breadth first, starting at zero. Follow pageRequest."})
         }
         "offset" | "waitMs" | "since" => json!({"type":"integer","minimum":0}),
-        "check" | "pin" | "wait" | "detail" | "projectFiles" | "mathlib" | "review" | "scratch" => {
+        "check" | "pin" | "wait" | "detail" | "compact" | "projectFiles" | "mathlib" | "review"
+        | "scratch" => {
             json!({"type":"boolean"})
         }
         _ => json!({"type":"string"}),

@@ -17,6 +17,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod certify;
+pub(crate) use certify::{Certificate, ReplayFailure};
 mod finalize;
 mod jobs;
 mod query;
@@ -26,6 +28,7 @@ struct State {
     db: Store,
     stopping: bool,
     running: HashMap<String, Arc<AtomicBool>>,
+    queue_errors: HashMap<String, String>,
 }
 struct Shared {
     project: PathBuf,
@@ -99,6 +102,7 @@ impl Workspace {
                 db,
                 stopping: false,
                 running: HashMap::new(),
+                queue_errors: HashMap::new(),
             }),
         });
         let mut workspace = Self {

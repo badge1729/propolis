@@ -107,7 +107,7 @@ impl Worker {
                 }
             })
             .context("Starting Lean protocol reader")?;
-        let worker = Self {
+        let mut worker = Self {
             stdin: child.take_stdin(),
             child,
             lines,
@@ -117,15 +117,18 @@ impl Worker {
             temp,
         };
         // Do not report a running job before Lean has compiled the verifier.
-        worker.receive(deadline, "Starting Lean verifier", |line| {
-            (line.trim_ascii() == b"propolis-ready").then_some(())
-        })?;
+        worker
+            .receive(deadline, "Waiting for Lean verifier readiness", |line| {
+                (line.trim_ascii() == b"propolis-ready").then_some(())
+            })
+            .with_context(|| format!("Starting Lean verifier for {}", worker.compiler.toolchain))?;
         Ok(worker)
     }
 
     pub fn reuse(mut self, project: &Path, key: &str) -> Option<Self> {
         (self.compiler.cwd == project
             && self.key == key
+            && self.compiler.unchanged()
             && matches!(self.child.try_wait(), Ok(None)))
         .then_some(self)
     }
@@ -133,7 +136,7 @@ impl Worker {
     // Only the exact startup marker or a response carrying this request's
     // token is protocol data. Retain a bounded prefix of other output on error.
     fn receive<T>(
-        &self,
+        &mut self,
         deadline: &Deadline,
         phase: &str,
         accept: impl Fn(&[u8]) -> Option<T>,
@@ -143,10 +146,16 @@ impl Worker {
             let line = match deadline.recv(&self.lines) {
                 Ok(line) => line?,
                 Err(error) => {
-                    deadline.check()?;
+                    // Close the process tree before waiting for its diagnostic pipe.
+                    self.child.stop_tree();
                     let out = String::from_utf8_lossy(&diagnostics);
                     let err = last_diagnostics(&self.diagnostics);
-                    return Err(error.context(format!("{phase}: {out}{err}")));
+                    let details = format!("{out}{err}");
+                    return Err(error.context(if details.trim().is_empty() {
+                        phase.to_owned()
+                    } else {
+                        format!("{phase}: {details:.1024}")
+                    }));
                 }
             };
             if let Some(reply) = accept(&line) {

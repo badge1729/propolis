@@ -2,14 +2,86 @@ use super::*;
 use std::{fs, path::Path};
 use tempfile::tempdir;
 
+fn fixtures(values: &[Value]) -> Result<Vec<ViewRecord>> {
+    values
+        .iter()
+        .map(|data| {
+            let kind = Kind::parse(text(data, "kind"))?;
+            let state = match text(data, "status") {
+                _ if data["stale"] == true => State::Stale,
+                "open" => State::Open,
+                "conditional" => State::Conditional,
+                "stale" => State::Stale,
+                "pending" | "queued" | "running" | "starting" | "checking" => State::Active,
+                "replayed" => State::Replayed,
+                "refuted" => State::Refuted,
+                "checked" => State::Checked,
+                _ if crate::reading::program_finished(&data["status"]) => State::Finished,
+                "saved"
+                    if kind == Kind::Program
+                        && crate::reading::program_finished(&data["result"]["status"]) =>
+                {
+                    State::Finished
+                }
+                "saved" => State::Saved,
+                "repair" | "error" | "failed" | "conflict" | "blocked" | "interrupted"
+                | "cancelled" | "timeout" | "limited" => State::NeedsAttention,
+                _ => State::Other,
+            };
+
+            let mut facts: crate::model::Facts = serde_json::from_value(data.clone())?;
+            if let Some(id) = data["job"]["id"].as_str()
+                && let Ok(phase) =
+                    serde_json::from_value::<crate::store::Phase>(data["job"]["status"].clone())
+            {
+                facts.job = Some(serde_json::from_value(json!({
+                    "id":id,"status":phase,"root":facts.root,"subject":facts.id,
+                    "version":1,"revision":1,"lane":if kind==Kind::Program{"program"}else{"lean"}
+                }))?);
+            }
+            facts.has_witness = !data["witness"].is_null();
+            facts.warning = !text(&data["result"], "warning").is_empty();
+            facts.validation_failed = matches!(
+                text(data, "validation"),
+                "repair"
+                    | "failed"
+                    | "error"
+                    | "limited"
+                    | "cancelled"
+                    | "interrupted"
+                    | "timeout"
+                    | "blocked"
+            );
+            let mut fields = crate::model::Fields::default();
+            fields.fixture = Some(data.clone());
+            Ok(ViewRecord {
+                facts,
+                kind,
+                state,
+                fields,
+            })
+        })
+        .collect()
+}
 fn query(project: &Path, q: &Value, records: &[Value], events: &[Value]) -> Result<Value> {
+    let records = fixtures(records)?;
     let request: Query = serde_json::from_value(q.clone())?;
     if matches!(request.op, Op::Search | Op::Library) {
         let mut search = Search::new(&request)?;
-        search.scan(records, |r| Ok(r.clone()))?;
+        search.scan(records, |_| Ok(()))?;
         return Ok(search.finish(project));
     }
-    super::query(&request, records, events)
+    let events = events
+        .iter()
+        .map(|e| {
+            let mut data = json!({"root":request.root,"revision":1,"kind":"note","status":"saved"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(e.as_object().unwrap().clone());
+            serde_json::from_value(data)
+        })
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    super::query(&request, &records, &events)
 }
 
 fn example() -> Vec<Value> {
@@ -22,7 +94,7 @@ fn example() -> Vec<Value> {
         json!({"id":"@3","kind":"observation","area":"Parity","agent":"anne","status":"saved","version":1,"revision":1,
             "content":"Even factors can yield 0 modulo 8.","tag":"negative","scope":"integer products","links":[{"id":"@4","rel":"related"}]}),
         json!({"id":"@4","kind":"review","status":"saved","version":1,"agent":"bill","tag":"gap","links":[{"id":"@3","rel":"reviews"}]}),
-        json!({"id":"@5","kind":"experiment","status":"saved","language":"python","revision":2,"version":2,"legacy_result":{"output":"Tested thirty cases\nSquare checks passed."}}),
+        json!({"id":"@5","kind":"experiment","status":"saved","language":"python","revision":2,"version":2,"result":{"output":"Tested thirty cases\nSquare checks passed."}}),
         json!({"id":"@6","kind":"definition","status":"checked","version":1,"revision":3,
             "title":"Fact","content":"theorem consecutive_even : True := trivial",
             "check":{"exports":[{"name":"Arithmetic.consecutive_even","line":1}],"source":"Exclude this source"},
@@ -141,10 +213,7 @@ fn only_explicit_counterexamples_are_flagged_and_warnings_remain_visible() -> Re
     assert_eq!(response["active"][0]["id"], "@11");
     assert_eq!(response["needsAttention"][0]["id"], "@10");
     assert!(response["needsAttention"][0]["output"].is_null());
-    assert_eq!(
-        response["experiments"][0]["evidence"],
-        "archived experiment"
-    );
+    assert_eq!(response["experiments"][0]["evidence"], "experimental");
     let focus = query(
         Path::new("."),
         &json!({"op":"context","root":"root","id":"@1"}),
@@ -414,7 +483,7 @@ fn a_long_goal_and_an_exact_focus_can_share_a_small_response() -> Result<()> {
 fn repair_diagnostics_are_local_and_not_independent_review_material() -> Result<()> {
     let mut rows = example();
     rows[2]["status"] = json!("repair");
-    rows[2]["job"] = json!({"id":"failed-job","status":"done"});
+    rows[2]["job"] = json!({"id":"failed-job","status":"finished"});
     rows[2]["check"] = json!({
         "goals":[{"text":"⊢ False"}],"errors":["type mismatch","regression"],
         "delta":{"previousJob":"prior","addedGoals":1},"source":"do not inline"
@@ -518,7 +587,7 @@ fn a_busy_area_cannot_bury_counterexamples_or_verification_warnings() -> Result<
     );
     rows.push(
         json!({"id":"@9","kind":"experiment","area":"Parity","status":"stale",
-        "legacy_result":{"output":"Do not present this old run."}}),
+        "result":{"output":"Do not present this old run."}}),
     );
     for id in 10..130 {
         rows.push(
@@ -625,8 +694,6 @@ fn graph_versions_and_desktop_preserve_metadata_edits() -> Result<()> {
     assert_ne!(rows[2]["links"][0]["stale"], true);
     assert_eq!(rows[2]["links"][1]["id"], "@1");
     assert_ne!(rows[2]["links"][1]["stale"], true);
-    assert_eq!(rows[5]["archived"], true);
-    assert!(rows[5]["legacy_result"].is_null());
     assert_eq!(rows[6]["links"][0]["changed"], true);
     assert_ne!(rows[6]["links"][0]["stale"], true);
     assert!(rows[6]["check"].is_null());
@@ -674,7 +741,6 @@ fn search_prioritizes_current_declarations_and_excludes_hidden_sources() -> Resu
         &records,
         &[],
     )?;
-    assert_eq!(old["hits"][0]["archived"], true);
     assert_eq!(old["hits"][0]["field"], "output");
     Ok(())
 }
@@ -785,10 +851,9 @@ fn every_local_view_rejects_a_foreign_head_and_search_checks_expansion() -> Resu
     rows[2]["preview"] = json!(true);
     let q = serde_json::from_value(json!({"op":"search","root":"root","query":"intro"}))?;
     for key in ["root", "id", "version", "revision", "status"] {
-        let result = Search::new(&q)?.scan(&rows, |summary| {
-            let mut wrong = summary.clone();
-            wrong[key] = json!("different");
-            Ok(wrong)
+        let result = Search::new(&q)?.scan(fixtures(&rows)?, |summary| {
+            summary.fields.fixture.as_mut().unwrap()[key] = json!("different");
+            Ok(())
         });
         assert!(result.is_err(), "accepted a changed {key}");
     }
@@ -818,5 +883,27 @@ fn pending_jobs_have_one_classification_across_views() -> Result<()> {
     let hit = &view("search")?["hits"][0];
     assert_eq!(hit["readRequest"], active["readRequest"]);
     assert!(hit.get("pin").is_none());
+    Ok(())
+}
+
+#[test]
+fn rendering_cannot_change_identity_dependencies_or_evidence() -> Result<()> {
+    let rows = fixtures(&example())?;
+    let mut rendered = example();
+    let q = serde_json::from_value(json!({"op":"snapshot","root":"root"}))?;
+    // Simulate a presentation layer replacing labels or hiding pin details.
+    rendered[2] = json!({"id":"elsewhere","kind":"statement","status":"replayed",
+        "certified":true,"links":[]});
+    rendered[1]["version"] = 99.into();
+    let index = Index::new(&q, &rows, &rendered)?;
+    let proof = index.by_id["@2"];
+    assert!(!proof.checked());
+    assert_ne!(proof.facts.certified, Some(true));
+    assert_eq!(proof.links().len(), 2);
+    assert_eq!(index.direct_count(index.by_id["@1"]), 1);
+    assert!(matches!(
+        index.target(&proof.links()[1]),
+        Target::Current(_)
+    ));
     Ok(())
 }

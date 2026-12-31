@@ -13,10 +13,10 @@ export function stage(item){
   }
   return pending.has(item.status)&&pending.has(item.job?.status)?item.job.status:item.status;
 }
-export const verified=status=>ok.has(status)||status==='completed';
+export const verified=status=>ok.has(status);
 export const inProgress=status=>pending.has(status);
 export function mood(status){
-  if(verified(status)||status==='finished')return 'green';
+  if(verified(status)||status==='finished'||status==='completed')return 'green';
   if(pending.has(status)||status==='open'||status==='conditional')return 'gold';
   return failed.has(status)?'red':'';
 }
@@ -35,6 +35,7 @@ export function diagnostics(item){
 }
 
 export function statusGroup(item){
+  if(item.statusGroup)return item.statusGroup; // Older services only supply raw status.
   const status=stage(item);
   if(problem.has(status)||item.warning)return 'Needs attention';
   if(pending.has(status))return 'In progress';

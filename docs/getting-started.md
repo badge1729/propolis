@@ -4,7 +4,7 @@ One executable runs the CLI, local service and optional MCP server. Start explor
 
 ## Install and open a project
 
-This guide covers Propolis v0.4.1. Use an installer below, [download a single executable](https://github.com/badge1729/propolis/releases/latest), or [build from source](../CONTRIBUTING.md#build-from-source). If you already have a copy, run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
+This guide covers Propolis v0.5.0. For an unreleased version, [build from source](../CONTRIBUTING.md#build-from-source). For published releases, use the installer below or [download a single executable](https://github.com/badge1729/propolis/releases/latest). Run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
 
 ### Published releases
 
@@ -30,7 +30,7 @@ $p = & $installer
 
 Use the path printed by the installer wherever this guide says `propolis`. The default is `~/.local/bin/propolis` on Linux and macOS or `& "$HOME\.local\bin\propolis.exe"` in PowerShell.
 
-The v0.4 installer reuses an identical executable and refuses to overwrite a different one. Use `propolis update` for an existing v0.4 installation. For earlier releases, [back up and upgrade](operations.md#back-up-and-upgrade) in a separate directory.
+The installer reuses an identical executable and preserves any different one. From v0.5.0 onward, use `propolis update`. If you have older projects, keep their original executable and [install separately](operations.md#back-up-and-upgrade) with `--install-dir DIR` or `-InstallDir DIR`.
 
 ## Try a conjecture
 
@@ -67,7 +67,7 @@ Return `pdf` and `directory` from the [publication package](operations.md#publis
 
 Give each collaborator the same project path and the `root` UUID returned by `open`. Use distinct author names. If the title has changed, find the UUID with `propolis list --project ./research/odd-squares`. To locate an existing project, run `propolis sessions --recent`.
 
-On Windows x64, double-click the executable reported by `open` or run `propolis ui`. Use **Ctrl+O** to choose a project or investigation. The [session guide](operations.md#share-a-project-service) covers isolated shells and the [upgrade instructions](operations.md#back-up-and-upgrade) explain updates and rollback.
+Run `propolis ui` to open the viewer in your browser on macOS and Linux or on the desktop on Windows x64. Use **Ctrl+O** to choose a project or investigation. The [session guide](operations.md#share-a-project-service) covers isolated shells and the [upgrade instructions](operations.md#back-up-and-upgrade) explain updates and rollback.
 
 ```sh
 propolis agent --project ./research/odd-squares --root UUID --agent reviewer
@@ -84,4 +84,4 @@ To amend a document, send `write` with its ID, current revision and changed fiel
 - **MCP** · Run `propolis config --project DIR --root UUID --agent reviewer` to print the configuration. The `propolis_run` tool takes the same JSON objects. Explicit request fields override client defaults.
 - **Optional skills** · Run `propolis setup codex` or `propolis setup claude` to install the [agent skill](../skills/propolis/SKILL.md) for the current user. Start a new session to discover it.
 
-[Verify a proof](operations.md#verify-a-result) · [View the project on Windows](../src/desktop/README.md) · [CLI reference](operations.md)
+[Verify a proof](operations.md#verify-a-result) · [Workspace viewer](../src/desktop/README.md) · [CLI reference](operations.md)

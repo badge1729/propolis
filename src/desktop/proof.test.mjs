@@ -190,3 +190,22 @@ test('a goal with no proof has no invented path from a different subgoal',()=>{
   assert.equal(route.links.length,0);
   assert.match(route.caption,/No proof yet/);
 });
+
+test('compact frames load only the selected trace and reject an older job',()=>{
+  const index=example(),proof=index.byId.get('p'),sent=[];
+  const expected=paths(proofRoute(index,'g','g'));
+  const {proofTrace}=proof;
+  delete proof.proofTrace;
+  proof.job={id:'one',status:'finished'};
+  const view=reader(m=>sent.push(m));
+  const route=()=>proofRoute(index,'g','g','',view.open);
+  assert.match(route().caption,/Loading/);
+  assert.equal(sent.length,1);
+  const data={...proof,check:{proofTrace}};
+  view.accept({request:sent[0].request,data});
+  assert.deepEqual(paths(route()),expected);
+  proof.job={id:'two',status:'finished'};
+  assert.match(route().caption,/Loading/);
+  view.accept({request:sent[1].request,data});
+  assert.notDeepEqual(paths(route()),expected);
+});

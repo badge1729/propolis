@@ -28,7 +28,7 @@ impl Workspace {
         let db = &state.db;
         if let Some(existing) = db.by_title(title, distinct)? {
             ensure!(
-                draft.formal.as_ref().is_none_or(|v| v == &existing.formal)
+                draft.formal.as_ref().is_none_or(|v| v == existing.formal())
                     && draft
                         .content
                         .as_ref()
@@ -36,7 +36,7 @@ impl Workspace {
                     && draft
                         .modules
                         .as_ref()
-                        .is_none_or(|v| v == &existing.modules),
+                        .is_none_or(|v| v == existing.modules()),
                 "This investigation already exists with different starting details. Open by title and inspect the target before editing."
             );
             return Ok(existing.root);
@@ -45,7 +45,7 @@ impl Workspace {
         let seed = Record {
             id: root.clone(),
             root: root.clone(),
-            kind: Kind::Problem,
+            body: crate::Body::Problem(Default::default()),
             ..Default::default()
         };
         let r = Graph::new(vec![]).change(db, agent, None, seed, draft)?;
@@ -106,9 +106,8 @@ impl Workspace {
         let metadata = edited && !material;
         let mut draft = Value::Null;
         if job.is_none() && !metadata {
-            draft = subject.unchecked()?;
-            subject.offer_finish(db, &mut draft)?;
-            if subject.kind == Kind::Argument && subject.target().is_some_and(|l| l.id == root) {
+            draft = subject.draft_reply(db)?;
+            if subject.kind() == Kind::Argument && subject.target().is_some_and(|l| l.id == root) {
                 draft["completion"] = json!(crate::protocol::COMPLETION);
             }
         }
@@ -152,7 +151,7 @@ impl Workspace {
             }
             Some(job) if !change.wait => (
                 json!({
-                    "id":subject.id,"kind":subject.kind,"root":root,"revision":subject.revision,"version":subject.version,
+                    "id":subject.id,"kind":subject.kind(),"root":root,"revision":subject.revision,"version":subject.version,
                     "status":"pending","job":{"id":job,"status":"pending"},"next":reading::next_job(&root, &job, &q)
                 }),
                 vec![],
@@ -180,7 +179,7 @@ impl Workspace {
         timeout: Option<u64>,
         q: &Query,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Value, Vec<Value>)> {
+    ) -> Result<(Value, Vec<crate::store::Event>)> {
         let outcome = self.wait(Some(&subject.root), job, timeout, false, cancelled)?;
         let shared = &self.shared;
         let env = if subject.is_lean() {
@@ -190,26 +189,28 @@ impl Workspace {
         };
         let state = shared.lock();
         let graph = Graph::new(state.db.focused(&subject.root, &subject.id)?);
-        let pending = crate::store::job_active(&outcome["status"]);
+        let pending = outcome.status.active();
         let current = graph
             .current(&subject.id)
             .is_ok_and(|r| r.version == subject.version);
-        if !current || (subject.is_lean() && outcome["environment"] != env) {
+        if !current || (subject.is_lean() && outcome.environment.as_deref() != Some(env.as_str())) {
             return Ok((
                 json!({
                     "status":"superseded", "id":subject.id, "root":subject.root,
                     "revision":subject.revision, "version":subject.version,
-                    "job":{"id":job,"status":outcome["status"]}, "outcome":outcome["status"]
+                    "job":{"id":job,"status":outcome.status}, "outcome":outcome.status
                 }),
                 vec![],
             ));
         }
-        let mut row = graph.subject_row(
-            &state.db,
-            Some((&shared.epoch, &env)),
-            subject,
-            Some(outcome),
-        )?;
+        let mut row = graph
+            .subject_row(
+                &state.db,
+                Some((&shared.epoch, &env)),
+                subject,
+                Some(outcome),
+            )?
+            .render()?;
         if pending {
             row["next"] = reading::next_job(&subject.root, job, q);
             return Ok((row, vec![]));
@@ -311,7 +312,7 @@ impl Mutation {
                 Some("run"),
             ),
             Subject::Saved(_)
-                if graph.get(&at.id)?.kind == Kind::Proof && self.execution.uses_lean() =>
+                if graph.get(&at.id)?.kind() == Kind::Proof && self.execution.uses_lean() =>
             {
                 (graph.prepare_proof(db, &at.id, None)?, None)
             }
@@ -331,19 +332,16 @@ impl Mutation {
     fn rerun(&self, db: &Store, record: &Record) -> Result<(Record, Option<&'static str>)> {
         let mut subject = record.clone();
         let mut action = None;
-        ensure!(subject.kind == Kind::Program, "Only a program can run");
+        ensure!(subject.kind() == Kind::Program, "Only a program can run");
         let prior = db.latest(&subject)?;
         ensure!(
-            !prior
-                .as_ref()
-                .is_some_and(|j| crate::store::job_active(&j["status"])),
+            !prior.as_ref().is_some_and(|j| j.status.active()),
             "Already executing this revision"
         );
-        if prior.is_some() || subject.legacy_result.is_some() {
+        if prior.is_some() {
             // Even identical source can produce a different result on a rerun.
             subject.revision = record.next_revision()?;
             subject.version = subject.revision;
-            subject.legacy_result = None;
             subject.agent.clone_from(&self.agent);
             subject.updated = now();
             action = Some("run");
@@ -352,7 +350,12 @@ impl Mutation {
         Ok((subject, action))
     }
 
-    fn plan(&self, db: &Store, graph: &Graph, subject: &Record) -> Result<Option<Value>> {
+    fn plan<'a>(
+        &self,
+        db: &Store,
+        graph: &Graph,
+        subject: &'a Record,
+    ) -> Result<Option<crate::plan::Plan<'a>>> {
         let mut spec = match &self.execution {
             Execution::Save => return Ok(None),
             Execution::Run { output_limit } => {
@@ -360,30 +363,30 @@ impl Mutation {
             }
             Execution::Pin => {
                 ensure!(
-                    subject.kind == Kind::Problem,
+                    subject.kind() == Kind::Problem,
                     "Only a successful check of the original objective can pin it"
                 );
                 let mut spec = graph.plan(db, subject, self.timeout_ms, lean::Mode::Check)?;
-                spec["pin"] = json!(true);
+                spec.pin = true;
                 spec
             }
             Execution::Check { mode, compare_to } => {
                 ensure!(
-                    *mode != lean::Mode::Certify || subject.kind == Kind::Proof,
+                    *mode != lean::Mode::Certify || subject.kind() == Kind::Proof,
                     "Only proofs can be certified"
                 );
                 let mut spec = graph.plan(db, subject, self.timeout_ms, *mode)?;
                 if matches!(&self.subject,Subject::FinalProof{paper:Some(p),..} if p.palomar()) {
-                    spec["palomar"] = json!(true);
+                    spec.palomar = true;
                 }
                 if let Some(prior) = compare_to {
-                    spec["compareTo"] = json!(prior);
+                    spec.compare_to = Some(prior.clone());
                 }
                 spec
             }
         };
         if self.scratch {
-            spec["scratch"] = json!(true);
+            spec.scratch = true;
         }
         Ok(Some(spec))
     }

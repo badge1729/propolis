@@ -1,10 +1,8 @@
 //! New objects participate in the same SQLite transaction as their references.
-//! Older projects can still contain immutable files under .propolis/objects.
 use super::{Store, digest};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::{Serialize, de::DeserializeOwned};
-use std::fs;
 
 const INLINE_LIMIT: usize = 8192;
 
@@ -42,17 +40,9 @@ impl Store {
         let mut query = self
             .db
             .prepare_cached("SELECT bytes FROM attachments WHERE hash=?1")?;
-        let bytes: Vec<u8> = match query.query_row([hash], |row| row.get(0)).optional()? {
-            Some(bytes) => bytes,
-            None => {
-                let path = self
-                    .legacy_objects
-                    .as_ref()
-                    .with_context(|| format!("Missing object {hash}"))?
-                    .join(hash);
-                fs::read(path).with_context(|| format!("Missing object {hash}"))?
-            }
-        };
+        let bytes: Vec<u8> = query
+            .query_row([hash], |row| row.get(0))
+            .with_context(|| format!("Missing object {hash}"))?;
         ensure!(digest(&bytes) == hash, "Corrupt object {hash}");
         Ok(serde_json::from_slice(&bytes)?)
     }

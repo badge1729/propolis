@@ -12,15 +12,22 @@ export function mapViewport(onZoom){
     if(!scene||!plane)return;
     x=clamp(x,Math.min(26,w/2-scene.width*zoom),Math.max(w/2,w-26-scene.width*zoom));
     y=clamp(y,Math.min(24,h/2-scene.height*zoom),Math.max(h/2,h-24-scene.height*zoom));
-    const layer=plane.querySelector('#layer');
+    const layer=plane.querySelector('.map-layer');
     layer.classList.toggle('glide',smooth);
     layer.style.transform='translate('+x+'px,'+y+'px) scale('+zoom+')';
+    if(!plane.inert){
+      // Skip alternate grid lines at overview scales to keep them at least 24px apart.
+      let step=48*zoom;
+      while(step<24)step*=2;
+      plane.style.backgroundSize=step+'px '+step+'px';
+      plane.style.backgroundPosition=x+'px '+y+'px';
+    }
     const next=mapWindow(scene,x,y,w,h,zoom,coverage);
     if(force||coverage!==next){
       coverage=next;
       paint(layer);
     }
-    if(percent!==Math.round(zoom*100)&&!frame)frame=requestAnimationFrame(()=>{
+    if(onZoom&&percent!==Math.round(zoom*100)&&!frame)frame=requestAnimationFrame(()=>{
       frame=null;
       if(!plane)return;
       percent=Math.round(zoom*100);
@@ -74,7 +81,16 @@ export function mapViewport(onZoom){
     if(!force&&w===width&&h===height)return;
     const {id,items,by,root,links,focus,nodes}=model;
     const old=scene?.cards.get(id);
-    scene=nodes?proofMap(nodes,links,width):focus?focusMap(id,links,width):workspaceMap(items,root,by,links,width);
+    const layoutWidth=plane.inert?Math.max(740,width*2.3):width;
+    scene=nodes?proofMap(nodes,links,width):focus?focusMap(id,links,width):workspaceMap(items,root,by,links,layoutWidth);
+    if(plane.inert){
+      // Keep the objective and upper branches legible even on very tall maps.
+      w=width;h=height;
+      zoom=Math.min(.65,(w-24)/scene.width,Math.max(.38,(h-22)/scene.height));
+      x=(w-scene.width*zoom)/2;
+      y=Math.max(10,(h-scene.height*zoom)/2);
+      return position(false,true);
+    }
     const current=scene.cards.get(id);
     if(reset){
       // Open at readable scale. Fit is an explicit way to see the entire canvas.
@@ -184,11 +200,24 @@ export function mapViewport(onZoom){
   return {
     get zoom(){return zoom},
     disconnect,scale,fit,
+    press(){
+      const card=plane?.querySelector('.node[aria-pressed=true]');
+      if(!card||plane.inert||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+      const active=card.getAnimations().find(a=>a.id==='map-press');
+      const start=active?getComputedStyle(card).transform:'scale(1)';
+      active?.cancel();
+      card.animate([
+        {transform:start,easing:'ease-out'},
+        {transform:'scale(.975)',offset:.25,easing:'ease-in-out'},
+        {transform:'scale(1.008)',offset:.68,easing:'ease-in-out'},
+        {transform:'scale(1)'}
+      ],{id:'map-press',duration:320});
+    },
     show(element,next){
       if(plane!==element){
         disconnect();
         plane=element;
-        bind();
+        if(!plane.inert)bind();
         observer.observe(plane);
       }
       if(!model||model.focus!==next.focus||model.by!==next.by||

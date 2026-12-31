@@ -6,7 +6,7 @@ import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmS
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { tasks } from './tasks.mjs';
-import { activity } from './trace.mjs';
+import { activity, Contamination } from './trace.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const toolchain = new URL('../lean-toolchain', import.meta.url);
@@ -78,7 +78,7 @@ export function replay(task, answer, checker) {
     const { root, revision } = seedQuestion(send, task);
     const proof = certify(send, root, revision, answer);
     if (proof.status !== 'replayed') {
-      assert.ok(['repair', 'open', 'draft'].includes(proof.status), 'Checker failure: ' + proof.status);
+      assert.ok(['repair', 'open', 'draft'].includes(proof.status), 'Checker failure: ' + (proof.check?.error ?? proof.status));
       return 'fail';
     }
     const exported = send({ op: 'export', root, id: proof.id, revision: proof.revision });
@@ -101,31 +101,35 @@ function trial(task, bin, config) {
     const elapsedMs = performance.now() - start;
     const timedOut = child.error?.code === 'ETIMEDOUT';
     if (child.error && !timedOut) throw child.error;
-    if (!timedOut) assert.equal(child.status, 0, 'Adapter failed');
-    const trace = readFileSync(tracePath, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
-    const trial = { root, trace, elapsedMs };
-    if (timedOut) {
-      activity(trial, bin, settings.agents);
-      return { ...trial, verdict: 'timeout' };
+    const trial = { root, elapsedMs, trace: [] };
+    try {
+      for (const line of readFileSync(tracePath, 'utf8').trim().split(/\r?\n/)) trial.trace.push(JSON.parse(line));
+      if (timedOut) return { ...trial, verdict: 'timeout' };
+      assert.equal(child.status, 0, 'Adapter failed');
+      const { answer, usage } = JSON.parse(child.stdout);
+      assert.notEqual(answer, undefined, 'Missing answer');
+      assert.ok(Number.isFinite(usage.usd) && usage.usd >= 0, 'Invalid cost');
+      const counts = ['inputTokens', 'outputTokens', 'cachedTokens', 'toolCalls'];
+      for (const key of ['recoveryTokens', 'repeatedFailures']) if (key in usage) counts.push(key);
+      for (const key of counts) {
+        assert.ok(Number.isSafeInteger(usage[key]) && usage[key] >= 0, 'Missing or invalid ' + key);
+      }
+      if ('checksMs' in usage) {
+        assert.ok(Array.isArray(usage.checksMs) && usage.checksMs.every(n => Number.isFinite(n) && n >= 0));
+      }
+      const observed = activity({ ...trial, answer, usage }, bin, settings.agents);
+      let verdict;
+      if (usage.usd > settings.maxUsd) verdict = 'over-budget';
+      else if (elapsedMs > settings.timeoutMs) verdict = 'timeout';
+      else if (bin && observed.reached < settings.agents) verdict = 'workspace-failed';
+      else if (answer === null) verdict = 'unsolved';
+      else if (!observed.complete) verdict = 'incomplete';
+      return { ...trial, answer, usage, verdict };
+    } catch (error) {
+      const contaminated = error instanceof Contamination;
+      return { ...trial, verdict: timedOut ? 'timeout' : contaminated ? 'contaminated' : 'invalid-trace',
+        reason: error.message };
     }
-    const { answer, usage } = JSON.parse(child.stdout);
-    assert.notEqual(answer, undefined, 'Missing answer');
-    assert.ok(Number.isFinite(usage.usd) && usage.usd >= 0, 'Invalid cost');
-    const counts = ['inputTokens', 'outputTokens', 'cachedTokens', 'toolCalls'];
-    for (const key of ['recoveryTokens', 'repeatedFailures']) if (key in usage) counts.push(key);
-    for (const key of counts) {
-      assert.ok(Number.isSafeInteger(usage[key]) && usage[key] >= 0, 'Missing or invalid ' + key);
-    }
-    if ('checksMs' in usage) {
-      assert.ok(Array.isArray(usage.checksMs) && usage.checksMs.every(n => Number.isFinite(n) && n >= 0));
-    }
-    const observed = activity({ ...trial, usage }, bin, settings.agents);
-    let verdict;
-    if (usage.usd > settings.maxUsd) verdict = 'over-budget';
-    else if (elapsedMs > settings.timeoutMs) verdict = 'timeout';
-    else if (!observed.complete) verdict = 'workspace-failed';
-    else if (answer === null) verdict = 'unsolved';
-    return { ...trial, answer, usage, verdict };
   });
   if (result.verdict) return result;
   const { answer } = result;

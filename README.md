@@ -30,9 +30,11 @@ With shell and internet access, the agent can install Propolis, set up Lean and 
 
 Agents working on the same problem share notes, experiments and proofs across sessions. Each result records which versions of earlier work it uses. When a lemma changes, Propolis flags the arguments that need review.
 
-On Windows x64, the [desktop viewer](src/desktop/README.md) opens automatically when an agent starts work. Press **Ctrl+O** to switch projects.
+Run `propolis ui` to [follow the work](src/desktop/README.md). Home lists active and saved investigations. On macOS and Linux it opens in your browser. On Windows x64 the viewer opens automatically when an agent starts work.
 
-[![The Windows viewer displaying a problem statement, research notes grouped by topic and results affected by revisions.](docs/images/investigation.png)](docs/images/investigation.png)
+[![The written proof of Vieta descent on the Markov surface, alongside its statements and checked lemmas.](docs/images/investigation.png)](docs/images/investigation.png)
+
+**Try this workspace.** Download [markov-descent.prop](docs/markov-descent.prop) and choose **Import .prop** on Home. The example follows a classical descent argument from the quadratic factorization to a proof in Lean.
 
 ## From conjecture to paper
 
@@ -42,10 +44,21 @@ The agent formalizes the question in [Lean 4](https://lean-lang.org/), develops 
 
 Propolis marks the problem resolved when Lean verifies a proof or refutation of the full formal statement. Check that the statement captures the original question and that the written argument agrees with it.
 
-[![Proof map with the final theorem selected and its direct dependencies highlighted in amber.](docs/images/proof-map.png)](docs/images/proof-map.png)
+[![Five Lean lemmas feed into the certified Markov descent theorem. Amber arrows highlight its direct dependencies and the objective it proves.](docs/images/proof-map.png)](docs/images/proof-map.png)
 
 The agent returns a **PDF** and a [publication folder](docs/operations.md#publish-a-paper) with editable Markdown and LaTeX, a standalone Lean project and a verification receipt. To reproduce the formal build, run `lake build` inside the folder.
 
-For a [Palomar package](docs/operations.md#palomar), add **"Include a Palomar version."** It includes separate challenge and solution modules, Comparator configuration and submission metadata. Confirm authorship and licensing before sharing.
+For a [Palomar package](docs/operations.md#palomar), add **"Include a Palomar version."** Check `propolis doctor` before starting. Use Lean 4.36.0 with matching dependencies for this format. It includes separate challenge and solution modules, Comparator configuration and submission metadata. Confirm authorship and licensing before sharing.
+
+## Move or review a project
+
+Export the whole project from Home or run `propolis pack -o research.prop`. The [archive](docs/prop-format.md) includes **private research history** and files in `propolis-assets/`. Inspect it before sharing.
+
+```sh
+propolis inspect research.prop
+propolis restore research.prop new-folder
+```
+
+`propolis verify PATH` checks a project, archive or paper without executing its code. Imported results remain historical until [replayed](docs/operations.md#independent-verification). Workspace compatibility starts with [v0.5.0](docs/releases/v0.5.0.md).
 
 [Manual installation](docs/getting-started.md#published-releases) · [Agent integration](docs/getting-started.md#connect-an-agent) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

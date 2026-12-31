@@ -3,8 +3,51 @@ import assert from 'node:assert/strict';
 import {graph} from '../ui/graph.js';
 import {connections,drawMap,focusMap,mapWindow,proofMap,workspaceMap,route} from '../ui/map.js';
 import {dependentLabel,organize} from '../ui/organization.js';
+import {mapViewport} from '../ui/viewport.js';
 
 const problem={id:'r',kind:'statement',isRoot:true,title:'Odd sums',agent:'lead'};
+test('Home uses the workspace map renderer without binding navigation',t=>{
+  const noop=()=>{},classList={toggle:noop};
+  globalThis.ResizeObserver=class {observe(){} disconnect(){}};
+  globalThis.document={activeElement:null};
+  t.after(()=>{delete globalThis.ResizeObserver;delete globalThis.document});
+  const layer={style:{},classList,contains:()=>false,querySelector:()=>null};
+  const plane={inert:true,clientWidth:400,clientHeight:210,classList,querySelectorAll:()=>[],
+    querySelector:key=>key==='.map-layer'?layer:null};
+  const items=[problem,{id:'a',kind:'proof',title:'Parity',links:[{id:'r',rel:'proves'}]}];
+  const {links}=connections(graph({root:'r',records:items}));
+  const card=id=>({html:id,label:id});
+  const view=mapViewport();
+  view.show(plane,{items,root:'r',by:'area',id:'r',links,card});
+  assert.equal(layer.innerHTML,drawMap(workspaceMap(items,'r','area',links,920),'r',card));
+  assert.equal(plane.onpointerdown,undefined);
+  assert.equal(plane.onkeydown,undefined);
+  view.disconnect();
+});
+test('map presses animate the selected card only on navigation and respect reduced motion',t=>{
+  const noop=()=>{},classList={toggle:noop},animations=[];
+  let reduced=false;
+  globalThis.ResizeObserver=class {observe(){} disconnect(){}};
+  globalThis.document={activeElement:null};
+  globalThis.matchMedia=()=>({matches:reduced});
+  t.after(()=>{delete globalThis.ResizeObserver;delete globalThis.document;delete globalThis.matchMedia});
+  const layer={style:{},classList,contains:()=>false,querySelector:()=>null};
+  const selected={getAnimations:()=>[],animate:frames=>animations.push(frames)};
+  const plane={clientWidth:800,clientHeight:500,classList,querySelectorAll:()=>[],addEventListener:noop,
+    style:{},querySelector:key=>key==='.node[aria-pressed=true]'?selected:layer};
+  const view=mapViewport();
+  view.show(plane,{items:[problem],root:'r',by:'area',id:'r',links:[],card:id=>({html:id,label:id})});
+  view.scale(1.5);
+  assert.equal(animations.length,0);
+  view.press();
+  reduced=true;
+  view.press();
+  assert.equal(animations.length,1);
+  assert.equal(animations[0][0].transform,'scale(1)');
+  assert.ok(animations[0].every(frame=>frame.transform.startsWith('scale(')));
+  assert.equal(animations[0].at(-1).transform,'scale(1)');
+  view.disconnect();
+});
 const shared=[
   {id:'@4',kind:'program',agent:'lab',area:'Bounds'},
   {id:'@3',kind:'document',agent:'lab',area:'Bounds'},

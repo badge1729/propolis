@@ -73,7 +73,18 @@ private def placeholderGoals (cmd : Command.State) (src : String) : IO (Array St
 -- Cache imported environments and the last draft's snapshots. Lean checks
 -- that a command is unchanged before reusing its state. The reference and
 -- draft never reuse each other's snapshots.
+-- Source-only data. Reuse never bypasses elaboration or kernel checks.
+private structure Piece where
+  src : String
+  isModule : Bool
+  preludeFlag : Bool
+  imports : Array ((String × String) × Nat)
+  base : Nat
+  body : Array String
+  deriving Inhabited
+
 private structure CacheData where
+  providers : Array Piece := #[]
   imports : List (String × Environment) := []
   draft : Option (String × IncrementalState) := none
   reference : Option (String × IncrementalState) := none
@@ -119,52 +130,60 @@ private structure Assembly where
   src : String
   origins : Array (Array Nat)
 
+private def parsePiece (src : String) (provider : Bool) : IO Piece := do
+  let ctx := Parser.mkInputContext src "Workspace.lean"
+  let (h,_,msgs) ← Parser.parseHeader ctx
+  if msgs.hasErrors then
+    let errors ← msgs.toList.mapM fun m => m.data.toString
+    throw (IO.userError s!"Invalid Lean module header: {String.intercalate "\n" errors}")
+  let imports := HeaderSyntax.imports h false
+  let mut names := #[]
+  for j in [:imports.size] do
+    let pos := h.raw[2][j].getPos?.getD 0
+    let imp := imports[j]!
+    names := names.push ((toString imp, toString imp.module), (ctx.fileMap.toPosition pos).line)
+  let start := h.raw.getTailPos?.getD 0
+  let raw := (String.Pos.Raw.extract src start src.rawEndPos).splitOn "\n"
+  let body := raw.dropWhile (·.trimAscii.isEmpty)
+  let base := (ctx.fileMap.toPosition start).line + (raw.length - body.length)
+  let body := if provider then (body.reverse.dropWhile (·.trimAscii.isEmpty)).reverse else body
+  return ⟨src, HeaderSyntax.isModule h, !h.raw[1].isNone, names, base, body.toArray⟩
+
 private unsafe def assemble (cache : Cache) (pieces : Array String) (reference : Bool)
     : IO Assembly := do
   if pieces.size == 1 then return ⟨pieces[0]!, #[]⟩
-  let mut headers := #[]
-  let mut preludeNeeded := false
-  let mut moduleNeeded := false
-  for src in pieces do
-    let ctx := Parser.mkInputContext src "Workspace.lean"
-    let (h,_,msgs) ← Parser.parseHeader ctx
-    if msgs.hasErrors then
-      let errors ← msgs.toList.mapM fun m => m.data.toString
-      throw (IO.userError s!"Invalid Lean module header: {String.intercalate "\n" errors}")
-    preludeNeeded := preludeNeeded || !h.raw[1].isNone
-    moduleNeeded := moduleNeeded || (HeaderSyntax.isModule h)
-    headers := headers.push h
+  let prior := (← cache.get).providers
+  let mut parsed := #[]
+  for i in [:pieces.size] do
+    let src := pieces[i]!
+    let provider := i + 1 < pieces.size
+    let piece ← match prior[i]? with
+      | some piece => if provider && piece.src == src then pure piece else parsePiece src provider
+      | none => parsePiece src provider
+    parsed := parsed.push piece
+  if !reference then cache.modify fun c => {c with providers := parsed.pop}
+  let moduleNeeded := parsed.any (·.isModule)
   let mut lines := #[]
   if moduleNeeded then lines := lines.push "module"
-  if preludeNeeded then lines := lines.push "prelude"
+  if parsed.any (·.preludeFlag) then lines := lines.push "prelude"
   let mut origins := #[]
-  for i in [:headers.size] do
-    let h := headers[i]!
-    let ctx := Parser.mkInputContext pieces[i]! "Workspace.lean"
-    let imports := HeaderSyntax.imports h false
-    for j in [:imports.size] do
-      let imp := imports[j]!
-      let text := if moduleNeeded then toString imp else s!"import {imp.module}"
-      if lines.contains text then continue
-      let pos := h.raw[2][j].getPos?.getD 0
-      origins := origins.push #[lines.size+1, i, (ctx.fileMap.toPosition pos).line, 1]
+  let mut seen : Std.HashSet String := {}
+  for i in [:parsed.size] do
+    for ((fullName, name), line) in parsed[i]!.imports do
+      let text := if moduleNeeded then fullName else s!"import {name}"
+      if seen.contains text then continue
+      seen := seen.insert text
+      origins := origins.push #[lines.size+1, i, line, 1]
       lines := lines.push text
-  for i in [:pieces.size] do
-    let h := headers[i]!
-    let src := pieces[i]!
-    let ctx := Parser.mkInputContext src "Workspace.lean"
-    let start := h.raw.getTailPos?.getD 0
-    -- Separate pieces once, accounting for any blank lines removed after imports.
-    let raw := (String.Pos.Raw.extract src start src.rawEndPos).splitOn "\n"
-    let body := raw.dropWhile (·.trimAscii.isEmpty)
-    let base := (ctx.fileMap.toPosition start).line + (raw.length - body.length)
-    let provider := i + 1 < pieces.size
-    let body := if provider then (body.reverse.dropWhile (·.trimAscii.isEmpty)).reverse else body
+  for i in [:parsed.size] do
+    let piece := parsed[i]!
+    let src := piece.src
+    let provider := i + 1 < parsed.size
     if !lines.isEmpty then lines := lines.push ""
-    if moduleNeeded && !(HeaderSyntax.isModule h) then lines := lines.push "public section"
+    if moduleNeeded && !piece.isModule then lines := lines.push "public section"
     else if provider then lines := lines.push "section"
-    origins := origins.push #[lines.size+1, i, base, body.length]
-    lines := lines ++ body.toArray
+    origins := origins.push #[lines.size+1, i, piece.base, piece.body.size]
+    lines := lines ++ piece.body
     if provider then
       if src.contains "namespace" || src.contains "section" then
         let (probe, _) ← elaborate cache (String.intercalate "\n" lines.toList) reference true
@@ -387,6 +406,23 @@ private def checkImports (env : Environment) : IO Json := do
     ("projectModules", toJson artifacts), ("sourceTimesChecked", toJson checked),
     ("sourceHashesChecked", toJson traced)]
 
+private structure HelperTarget where
+  name : String
+  target : String
+  challenge : String
+  deriving FromJson
+
+-- Compare every theorem to its own isolated statement, even when several
+-- consecutive helper proofs share a single elaboration and kernel replay.
+private def checkTarget (cmd reference : Command.State) (name target : String) : Option String := Id.run do
+  if let .error message := Parser.runParserCategory reference.env `term target then
+    return some s!"Expected a single Lean proposition: {message}"
+  let some actual := theoremSignature cmd name | return some s!"Expected a theorem named '{name}' in this source."
+  if reference.messages.hasErrors || theoremSignature reference name != some actual ||
+      !sameTarget reference.env cmd.env actual.type then
+    return some s!"Theorem '{name}' differs from the original target."
+  return none
+
 private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
   let incremental := (req.getObjValAs? Bool "incremental").toOption.getD false
   let statement := (req.getObjValAs? String "statement").toOption
@@ -429,16 +465,16 @@ private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
       if !isProp then
         errors := errors.push (diagnostic 1 1 "Expected a proposition of type Prop.")
     if let .ok name := req.getObjValAs? String "theorem" then
-      match theoremSignature cmd name with
-      | none => errors := errors.push (diagnostic 1 1 s!"Expected a theorem named '{name}' in this source.")
-      | some actual =>
-        if let some reference := refCmd then
-          if let .ok target := req.getObjValAs? String "target" then
-            if let .error message := Parser.runParserCategory reference.env `term target then
-              errors := errors.push (diagnostic 0 0 s!"Expected a single Lean proposition: {message}")
-          if reference.messages.hasErrors || theoremSignature reference name != some actual ||
-              !sameTarget reference.env cmd.env actual.type then
-            errors := errors.push (diagnostic 0 0 s!"Theorem '{name}' differs from the original target.")
+      let some reference := refCmd | throw (IO.userError "Missing reference theorem")
+      let target ← IO.ofExcept (req.getObjValAs? String "target")
+      if let some message := checkTarget cmd reference name target then
+        errors := errors.push (diagnostic 0 0 message)
+    if let .ok raw := req.getObjVal? "references" then
+      let refs ← IO.ofExcept (fromJson? (α := Array HelperTarget) raw)
+      for item in refs do
+        let (reference, _, _) ← elaborate cache item.challenge true false
+        if let some message := checkTarget cmd reference item.name item.target then
+          errors := errors.push (diagnostic 0 0 message)
     let context : Core.Context := {
       fileName := "Workspace.lean", fileMap := default
       initHeartbeats := ← IO.getNumHeartbeats }

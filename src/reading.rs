@@ -1,12 +1,26 @@
 //! Agent reads are compact by default. Page offsets count Unicode scalar
 //! values in the original field, while budgets include all JSON escaping.
-use crate::model::archived;
 use crate::{
     protocol::{Op, Query, reference},
     store::Investigation,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+
+pub(crate) fn program_finished(status: &Value) -> bool {
+    status == "finished"
+}
+
+/// Independent review withholds verdicts, so it cannot safely present a
+/// failed or interrupted run's partial stdout as if it were complete.
+pub(crate) fn review_output(row: &Value) -> Option<&str> {
+    let result = row.get("result")?;
+    let status = result.get("status").unwrap_or(&row["status"]);
+    if !program_finished(status) || row["archived"] == true || row["stale"] == true {
+        return None;
+    }
+    result["output"].as_str()
+}
 
 pub(crate) const DEFAULT_BUDGET: usize = 4096;
 
@@ -18,6 +32,10 @@ fn width(c: char) -> usize {
     }
 }
 
+pub(crate) fn string_chars(s: &str) -> usize {
+    2 + s.chars().map(width).sum::<usize>()
+}
+
 // Match serde_json's compact encoding without allocating an escaped copy
 // of a potentially large result or diagnostic.
 pub(crate) fn chars(value: &Value) -> usize {
@@ -25,7 +43,7 @@ pub(crate) fn chars(value: &Value) -> usize {
         Value::Null | Value::Bool(true) => 4,
         Value::Bool(false) => 5,
         Value::Number(n) => n.to_string().len(),
-        Value::String(s) => 2 + s.chars().map(width).sum::<usize>(),
+        Value::String(s) => string_chars(s),
         Value::Array(a) => 2 + a.len().saturating_sub(1) + a.iter().map(chars).sum::<usize>(),
         Value::Object(o) => {
             2 + o.len().saturating_sub(1)
@@ -113,12 +131,12 @@ pub(crate) fn missing(root: &str, id: &str) -> anyhow::Error {
 // Use only saved revisions. A job can report an older revision or have a
 // different submitter. Show at most one record per teammate and never attach
 // old authorship to a record subsequently edited by the reader.
-pub(crate) fn record_reply(row: Value, q: &Query, events: &[Value]) -> Result<Value> {
+pub(crate) fn record_reply(row: Value, q: &Query, events: &[crate::store::Event]) -> Result<Value> {
     let mut out = read(row, q)?;
     if q.review || out["status"] == "historical" {
         return Ok(out);
     }
-    let Some(cursor) = events.last().and_then(|e| e["seq"].as_u64()) else {
+    let Some(cursor) = events.last().and_then(|e| e.seq).map(|seq| seq as u64) else {
         return Ok(out);
     };
     let reader = q.agent.as_deref().unwrap_or("main");
@@ -126,18 +144,19 @@ pub(crate) fn record_reply(row: Value, q: &Query, events: &[Value]) -> Result<Va
     let mut authors = std::collections::HashSet::from([reader]);
     let mut team = Vec::new();
     for event in events.iter().rev() {
-        if event["kind"] == "job" || event["id"] == out["id"] || event["id"] == out["root"] {
+        if event.kind == "job" || event.id == out["id"] || event.id == out["root"] {
             continue;
         }
-        let (Some(id), Some(agent)) = (event["id"].as_str(), event["agent"].as_str()) else {
+        let Some(agent) = event.agent.as_deref() else {
             continue;
         };
+        let id = event.id.as_str();
         if !records.insert(id) || !authors.insert(agent) {
             continue;
         }
-        let title = event["title"].as_str().unwrap_or_default();
+        let title = event.title.as_deref().unwrap_or_default();
         let (label, _) = prefix(title, 64, 64);
-        let mut item = json!({"agent":agent,"readRequest":read_request(&out["root"], event)});
+        let mut item = json!({"agent":agent,"readRequest":event.read_request()});
         if !label.is_empty() {
             item["title"] = if label == title {
                 json!(label)
@@ -201,8 +220,7 @@ pub(crate) fn page(record: &Value, q: &Query) -> Result<Value> {
     let cap = q.budget();
     let value = match field {
         "content" | "formal" => &record[field],
-        "output" | "stderr" if record["result"].is_object() => &record["result"][field],
-        "output" | "stderr" => &record["legacy_result"][field],
+        "output" | "stderr" => &record["result"][field],
         "source" => &record["check"]["source"],
         _ => anyhow::bail!("Choose content, formal, output, stderr or source"),
     };
@@ -245,9 +263,6 @@ pub(crate) fn page(record: &Value, q: &Query) -> Result<Value> {
                 out["detailRequest"] = detail_request(record);
             }
         }
-    }
-    if matches!(field, "output" | "stderr") && archived(record) {
-        out["archived"] = json!(true);
     }
     let (text, n) = prefix(tail, cap.saturating_sub(chars(&out)), limit);
     if start + n == total {
@@ -342,11 +357,7 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
             out["job"]["revision"] = revision.clone();
         }
     }
-    let run = if r["result"].is_object() {
-        &r["result"]
-    } else {
-        &r["legacy_result"]
-    };
+    let run = &r["result"];
     let check = &r["check"];
     let fields = [
         ("formal", &r["formal"]),
@@ -487,7 +498,7 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
 // Redact before rendering so a detail or page continuation cannot reintroduce
 // an author's identity, unrelated links, diagnostics, or prior verdicts.
 fn redact(row: &mut Value) -> Result<()> {
-    let completed = crate::model::review_output(row).is_some();
+    let completed = review_output(row).is_some();
     let fields = row.as_object_mut().context("Missing record")?;
     if !completed {
         fields.remove("result");
@@ -537,9 +548,6 @@ pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
         return Ok(record);
     }
     let cap = q.budget();
-    if archived(&record) {
-        record["archived"] = json!(true);
-    }
     // Keep runtime metadata such as paths and input hashes in detail reads.
     if let Some(job) = record["job"].as_object_mut() {
         job.retain(|key, _| matches!(key.as_str(), "id" | "status" | "revision" | "agent"));
@@ -551,11 +559,6 @@ pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
             result
                 .retain(|_, v| !v.is_null() && v != "" && !v.as_array().is_some_and(Vec::is_empty));
         }
-    }
-    if record["result"].is_object()
-        && let Some(fields) = record.as_object_mut()
-    {
-        fields.remove("legacy_result");
     }
     record
         .as_object_mut()
@@ -571,8 +574,6 @@ pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
         "/result/stderr",
         "/check/source",
         "/check/localSource",
-        "/legacy_result/output",
-        "/legacy_result/stderr",
     ]
     .iter()
     .any(|p| {
@@ -608,10 +609,19 @@ pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
 
     let cap = q.budget();
     let total = roots.len();
+    let guard = crate::digest(serde_json::to_vec(
+        &roots
+            .iter()
+            .map(|r| (&r.id, r.revision))
+            .collect::<Vec<_>>(),
+    )?);
+    if let Some(reply) = q.restart_if_changed(&guard) {
+        return Ok(reply);
+    }
     let start = q.offset.unwrap_or_default().min(total);
     let limit = q.limit.unwrap_or(total.max(1));
     let mut out = json!({"investigations":[], "next":hint, "offset":start, "total":total});
-    let mut next = json!({"op":"list","budget":cap,"limit":limit,"offset":total});
+    let mut next = json!({"op":"list","budget":cap,"limit":limit,"offset":total,"pageGuard":guard});
     let continuation = json!({"pageRequest":next,"nextOffset":total,"truncated":true});
     let mut space = cap.saturating_sub(chars(&out) + chars(&continuation));
     let mut rows = vec![];
@@ -756,17 +766,11 @@ mod tests {
     }
 
     #[test]
-    fn archived_output_stays_labeled_and_pages_at_unicode_boundaries() -> Result<()> {
+    fn output_pages_at_unicode_boundaries() -> Result<()> {
         let mut r = record();
         let text = "∀x∈ℕ\n".repeat(560);
-        r["legacy_result"] = json!({"output":text,"status":"finished"});
+        r["result"] = json!({"output":text,"status":"finished"});
         let head = read(r.clone(), &small_read())?;
-        assert_eq!(head["archived"], true);
-        let page = read(
-            r.clone(),
-            &serde_json::from_value(head["pageRequest"].clone())?,
-        )?;
-        assert_eq!(page["archived"], true);
         assert_eq!(
             head["result"]["output"].as_str().unwrap().to_owned()
                 + &collect(&r, head["pageRequest"].clone())?,

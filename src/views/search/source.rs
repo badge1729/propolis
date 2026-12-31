@@ -267,6 +267,7 @@ pub(super) fn search(
     term: &Term,
     hits: &mut Results,
     reply: &mut Value,
+    cancelled: &dyn Fn() -> bool,
 ) {
     // A local project and Mathlib share one I/O and declaration budget.
     const MAX_ENTRIES: usize = 50_000;
@@ -299,6 +300,9 @@ pub(super) fn search(
     let mut remaining = MAX_TOTAL_BYTES;
     let mut skipped = 0;
     for (index, entry) in files.enumerate() {
+        if cancelled() {
+            return;
+        }
         if index >= MAX_ENTRIES || seen.len() >= 250_000 {
             reply["truncated"] = json!(true);
             break;

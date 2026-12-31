@@ -1,10 +1,13 @@
-export {followSelection,transitionPane} from './motion.js';
+export {followSelection} from './motion.js';
 import {createRoot} from 'react-dom/client';
 import {createPortal,flushSync} from 'react-dom';
-import {useLayoutEffect,useRef,useState} from 'react';
+import {useCallback,useLayoutEffect,useRef,useState} from 'react';
 import {bindLens} from './lens.js';
+import {Home} from './home.jsx';
+import {createSpring,springSet,springTo,stepSpring} from '@moerat/liquid-glass';
 import {
-  GlassScene,GlassSurface,GlassButton,GlassHighlight,GlassToolbar,GlassToolbarButton,
+  GlassScene,GlassSurface,GlassButton,GlassGroup,GlassHighlight,GlassToolbar,GlassToolbarButton,
+  GlassMenu,GlassMenuTrigger,GlassMenuPopup,
   GlassSearchField,GlassCallout,GlassNotice,GlassSwitch,GlassSegmented,GlassSegmentedItem,
   preloadGlassEngine,useGlassScene
 } from '@moerat/liquid-glass/react';
@@ -12,7 +15,7 @@ import {
 preloadGlassEngine();
 
 // https://moerat.dev/liquid-glass — one shared scene, including controls
-// portaled into the document, both sidebars and floating panels.
+// portaled into the document, sidebar and floating panels.
 const palette=getComputedStyle(document.documentElement);
 const tintFor=name=>palette.getPropertyValue('--glass-'+name).trim();
 const base=tintFor('base'),activeTint=tintFor('active'),pane=tintFor('pane');
@@ -85,10 +88,33 @@ function searchInput(input){
   }
 }
 
-export function mountControls(element,{paths,changeView,changeGrouping,changeMap,follow,toggle,matches}){
+export function mountControls(element,{paths,changeView,changeGrouping,changeMap,follow,toggle,matches,menuChange}){
   const root=createRoot(element);
   const bridge={};
   const ready=new Promise(resolve=>{bridge.ready=resolve});
+  const sheet=document.getElementById('sheet'),dock=sheet.parentNode;
+
+  // Keep one live content tree. Moerat owns placement, trigger morphing and
+  // dismissal, including the interval when the previous menu is closing.
+  function Menu({name,open,align,side,children,...props}){
+    const trigger=useRef(null),host=useRef(null);
+    const mount=useCallback(node=>{
+      host.current=node;
+      node.append(sheet);
+      return ()=>{if(node.contains(sheet))dock.append(sheet)};
+    },[]);
+    useLayoutEffect(()=>{
+      if(open&&host.current&&!host.current.contains(sheet))host.current.append(sheet);
+    },[open]);
+    return <GlassMenu open={open} onOpenChange={value=>menuChange(trigger.current,value)}>
+      <GlassMenuTrigger {...props} ref={trigger} data-menu={name} tint={props.render?undefined:base}>{children}</GlassMenuTrigger>
+      <GlassMenuPopup container={document.getElementById('app')} className="workspace-menu" data-origin={name}
+        tint={pane} radius={22} maxHeight={Infinity} align={align} side={side}
+        alignOffset={name==='info'?-7:side==='top'||name==='search'?-3:0} aria-labelledby="pane-title">
+        <div ref={mount}/>
+      </GlassMenuPopup>
+    </GlassMenu>;
+  }
 
   function Icon({name,size=18}){
     return <svg className="icon" width={size} height={size} viewBox="0 0 24 24" fill="none"
@@ -103,6 +129,50 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
       <Icon name={icon}/>
     </Button>;
   }
+  function Footer({menu,canExport}){
+    const [expanded,setExpanded]=useState(false);
+    const scene=useGlassScene(),group=useRef(null),spring=useRef(createSpring(0));
+    // Moerat Morph geometry. Keep a fixed footprint so folding never moves the file tree.
+    useLayoutEffect(()=>{
+      const motion=spring.current,target=Number(expanded),style=group.current.style;
+      function draw(){
+        const p=Math.max(0,Math.min(1,motion.value));
+        const fade=Math.max(0,Math.min(1,(p-.25)*2));
+        style.setProperty('--fold',1-p);
+        style.setProperty('--reveal',fade*fade*(3-2*fade));
+      }
+      if(!scene||scene.error||scene.reducedMotion){
+        springSet(motion,target);
+        return draw();
+      }
+      if(!motion.active&&motion.value===target)return;
+      springTo(motion,target,{response:expanded ? .46 : .42,dampingRatio:.91});
+      let last=performance.now();
+      return scene.animate(now=>{
+        if(!motion.active)return false;
+        stepSpring(motion,Math.max(0,now-last)/1000);
+        last=now;
+        draw();
+        return motion.active;
+      },{movesLayout:true});
+    },[expanded,scene]);
+    const label=expanded?'Collapse tools':'Expand tools';
+    return <GlassGroup ref={group} className="sidebar-tools" role="group" aria-label="Workspace tools" tint={base} spacing={12} liftable>
+      <GlassButton className="iconbtn" aria-expanded={expanded} aria-label={label} data-tip={label}
+        onClick={()=>setExpanded(value=>!value)}><Icon name="plus"/></GlassButton>
+      <div inert={!expanded}>
+        <Menu name="sessions" open={menu==='sessions'} side="top" align="end" className="iconbtn"
+          aria-label="Workspaces" data-tip="Workspaces (Ctrl+O)"><Icon name="layers"/></Menu>
+      </div>
+      <div inert={!expanded}>
+        <Tool act="export" icon="download" label="Export entire project as .prop" disabled={!canExport}/>
+      </div>
+      <div inert={!expanded}>
+        <Menu name="settings" open={menu==='settings'} side="top" align="end" className="iconbtn"
+          aria-label="Settings" data-tip="Settings"><Icon name="settings"/></Menu>
+      </div>
+    </GlassGroup>;
+  }
   function Pager({page}){
     const {key,number,count}=page;
     return <GlassToolbar className="map-tools proof-routes pages" aria-label="Pages" tint={base}>
@@ -111,29 +181,41 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
       <Tool item act="page-next" id={key} data-page={number+1} icon="right" label="Next page" disabled={number>=count-1}/>
     </GlassToolbar>;
   }
-  function render(state,{headline,canBack,canForward,filter,goal,multiple,zoom,checks=[],currentId,proofIndex=0,proofCount=0}){
+  function render(state,{home,menu,headline,canBack,canForward,canExport,filter,goal,multiple,zoom,checks=[],currentId,proofIndex=0,proofCount=0}){
     const {mode,paused,contrast}=state;
     const workspace=headline+' · Switch workspace';
+    function settings(){
+      return preferences.map(([key,label])=>
+        <div className="setting" key={key}>
+          <label htmlFor={'pref-'+key}>{label}</label>
+          <AmberSwitch id={'pref-'+key} data-id={key} aria-label={label} checked={state[key]}
+            onCheckedChange={value=>toggle(key,value)}/>
+        </div>);
+    }
     function control(node){
       const {slot,id,selected}=node.dataset;
       switch(slot){
+        case 'header':return <GlassSurface material="clear" radius={0}/>;
         case 'navigation':return <>
           {!state.left&&<Tool act="left" icon="sidebar" label="Show sidebar (Ctrl+B)"/>}
           <GlassToolbar aria-label="History" className="history-tools" tint={base}>
             <Tool item act="prev" icon="left" label="Back" tip="Back (Alt+Left)" disabled={!canBack}/>
             <Tool item act="next" icon="right" label="Forward" tip="Forward (Alt+Right)" disabled={!canForward}/>
           </GlassToolbar>
-          <GlassButton className="project" data-act="sessions" data-tip={workspace} aria-label={workspace} tint={base}>
+          <Menu name="project" open={menu==='project'} className="project" data-tip={workspace} aria-label={workspace}>
             <span>{headline}</span><Icon name="down" size={14}/>
-          </GlassButton>
+          </Menu>
         </>;
-        case 'panels':return <Tool act="right" icon="panel" label={(state.right?'Hide':'Show')+' details (Ctrl+J)'}/>;
+        case 'info':return <Menu name="info" open={menu==='info'} align="end" className="iconbtn"
+          aria-label="Workspace details" data-tip="Workspace details (Ctrl+J)"><Icon name="info"/></Menu>;
         case 'brand':return <Tool act="left" icon="sidebar" label="Hide sidebar (Ctrl+B)"/>;
-        case 'search':return <GlassButton className="navitem" data-act="search" aria-label="Search" radius={15} tint={base}>
+        case 'search':return <Menu name="search" open={menu==='search'} className="navitem" aria-label="Search" radius={15}>
           <Icon name="search" size={17}/><span>Search</span><kbd>Ctrl K</kbd>
-        </GlassButton>;
+        </Menu>;
+        case 'foot':return <Footer menu={menu} canExport={canExport}/>;
         case 'tree':return <GlassToolbar className="tree-tools" aria-label="Workspace files" tint={base}>
-          <Tool item act="filters" icon="filter" label="Filter by work area, agent, type or status"/>
+          <Menu name="filters" open={menu==='filters'} render={<GlassToolbarButton/>}
+            aria-label="Filter workspace" data-tip="Filter by work area, agent, type or status"><Icon name="filter"/></Menu>
           <Tool item act="fold" icon="fold" label="Collapse or expand folders"/>
         </GlassToolbar>;
         case 'grouping':return <AmberSegments label="Group workspace" value={state.groupBy} onChange={changeGrouping}>
@@ -143,7 +225,6 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
         case 'filter':return filter&&<GlassButton className="filter" data-act="clear" aria-label="Clear filters" tint={base}>
           <span>{filter}</span><Icon name="close" size={13}/>
         </GlassButton>;
-        case 'info':return <Tool act="info" icon="info" label="About workspace details"/>;
         case 'pages':return <Pager page={{key:id,number:Number(node.dataset.number),count:Number(node.dataset.count)}}/>;
         case 'checks':return checks.map(({name,rows,total,pager})=><section key={name}>
           <h3>{name}<small>{total}</small></h3>
@@ -193,34 +274,27 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
           <GlassHighlight key={selected} target={selected?node:null} radius={12} tint={base}/>
         </GlassSurface>;
         case 'selection':return <GlassSurface className="lens" as="span" radius={12} bleed={6} tint={activeTint}/>;
-        case 'sheet':return <GlassSurface className="surface" radius={22} smoothing={1} tint={pane} floating>
-          <div id="detail"/>
-        </GlassSurface>;
         case 'back':return <Tool act="back" icon="left" label="Back" className="iconbtn back"/>;
         case 'close':return <Tool act="close" icon="close" label="Close"/>;
         case 'find':return <GlassSearchField className="searchbox" ref={searchInput} label="Search all items"
           placeholder="Search all items" onValueChange={matches} tint={base}/>;
-        case 'preferences':return preferences.map(([key,label])=>
-          <div className="setting" key={key}>
-            <label htmlFor={'pref-'+key}>{label}</label>
-            <AmberSwitch id={'pref-'+key} data-id={key} aria-label={label} checked={state[key]}
-              onCheckedChange={value=>toggle(key,value)}/>
-          </div>);
+        case 'preferences':return settings();
       }
     }
     // Commit together before the host measures a pane or moves keyboard focus.
-    const slots=Array.from(document.querySelectorAll('[data-slot]'),node=>
+    const slots=home?createPortal(<Home {...home} Icon={Icon} tint={base} pane={pane} settings={settings()}/>,document.getElementById('home')):
+      Array.from(document.querySelectorAll('[data-slot]'),node=>
       createPortal(control(node),node,node.dataset.slot==='pages'?'pages:'+node.dataset.id:node.id||node.dataset.slot));
     flushSync(()=>root.render(
       <GlassScene className="controls" captureRoot={document.body} appearance="dark" backdrop="#1e1e20"
         adaptive={false} specular={!contrast}>
         <SceneTools bridge={bridge}/>
-        <AmberSegments label="Workspace view" value={mode==='map'||mode==='document'?mode:null} onChange={changeView}>
+        {!home&&<><AmberSegments label="Workspace view" value={mode==='map'||mode==='document'?mode:null} onChange={changeView}>
           <GlassSegmentedItem value="document">Document</GlassSegmentedItem>
           <GlassSegmentedItem value="map">Map</GlassSegmentedItem>
         </AmberSegments>
         <AmberSwitch checked={!paused} onCheckedChange={follow}
-          aria-label="Follow workspace updates" data-tip="Follow workspace updates"/>
+          aria-label="Follow workspace updates" data-tip="Follow workspace updates"/></>}
         {slots}
       </GlassScene>
     ));

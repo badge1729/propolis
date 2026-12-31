@@ -112,12 +112,12 @@ fn follow(root: &Value, row: &Value, review: bool) -> Value {
 }
 
 // Link identities remain exact even when another agent has edited the target.
-fn reference(db: &Index<'_>, link: &Value, review: bool) -> Value {
+fn reference(db: &Index<'_>, link: &super::ViewPin, review: bool) -> Value {
     let mut pin = db.pin(link);
-    pin["readRequest"] = follow(&db.root.data["id"], link, review);
+    pin["readRequest"] = follow(&db.root.data["id"], &pin, review);
     if !review && let Target::Current(target) = db.target(link) {
         pin["status"] = target.data["status"].clone();
-        if matches!(text(link, "rel"), "requires" | "proves" | "refutes") {
+        if matches!(link.rel.as_str(), "requires" | "proves" | "refutes") {
             pin["title"] = json!(short(target.label(), 80));
         }
     }
@@ -155,12 +155,12 @@ fn diagnostics(item: &mut Brief, row: Row<'_>) {
 // Reuse an exact case only if the claim changed and all other inputs
 // still match. Running a saved program always requires an explicit request.
 fn retest(db: &Index<'_>, row: Row<'_>) -> Option<Value> {
-    if row.state != State::Stale || row.data["witness"].is_null() {
+    if row.state != State::Stale || !row.facts.has_witness {
         return None;
     }
-    let mut inputs = row.links().iter().filter(|p| p["rel"] == "input");
+    let mut inputs = row.links().iter().filter(|p| p.rel == "input");
     let claim = inputs.next()?;
-    let head = db.by_id.get(text(claim, "id"))?;
+    let head = db.by_id.get(claim.id.as_str())?;
     if head.state == State::Stale
         || !matches!(db.target(claim), Target::Changed)
         || inputs.any(|p| db.target(p).stale())
@@ -226,7 +226,7 @@ fn summary(db: &Index<'_>, row: Row<'_>, view: View, cap: usize) -> Option<Value
         return Some(item.finish());
     }
 
-    if !row.data["witness"].is_null() {
+    if row.facts.has_witness {
         item.field("witness", &row.data["witness"]);
     }
     item.body(row.data, &["formal", "content"]);
@@ -237,9 +237,9 @@ fn summary(db: &Index<'_>, row: Row<'_>, view: View, cap: usize) -> Option<Value
     {
         item.body(row.data, &["title"]);
     }
-    if row.state != State::Stale && row.kind == Kind::Program && row.data["preview"] != true {
+    if row.state != State::Stale && row.kind == Kind::Program && !row.facts.preview {
         if independent {
-            if crate::model::review_output(row.data).is_some() {
+            if row.state == State::Finished {
                 item.body(&row.data["result"], &["output"]);
             }
         } else {
@@ -254,14 +254,15 @@ fn summary(db: &Index<'_>, row: Row<'_>, view: View, cap: usize) -> Option<Value
 fn review_inputs(out: &mut Brief, db: &Index<'_>, focus: Row<'_>) {
     let mut seen = HashSet::new();
     for pin in focus.links().iter().filter(|l| material(l)) {
-        let id = text(pin, "id");
+        let id = pin.id.as_str();
         if id == db.root.id || !seen.insert(id) {
             continue;
         }
-        let Some(row) =
-            db.by_id.get(id).copied().filter(|row| {
-                row.data["revision"] == pin["revision"] && row.data["preview"] != true
-            })
+        let Some(row) = db
+            .by_id
+            .get(id)
+            .copied()
+            .filter(|row| row.facts.revision == pin.revision && !row.facts.preview)
         else {
             out.omit();
             continue;
@@ -308,21 +309,20 @@ fn navigation(out: &mut Brief, q: &Query, db: &Index<'_>, cursor: u64) {
 
 fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool, cursor: u64) {
     let root = db.root.data;
-    if !q.review && !focused && root["status"] == "open" {
-        if root["revised"] == true {
+    if !q.review && !focused && db.root.state == State::Open {
+        if db.root.facts.revised {
             out.field("completion", &json!("The current target differs from the opening Lean statement. Only the original objective can resolve this investigation."));
-        } else if root["completion"].is_string() {
-            out.field("completion", &root["completion"]);
+        } else if let Some(message) = db.root.facts.finish.and_then(|f| f.message()) {
+            out.field("completion", &json!(message));
         } else {
             out.field("completion", &json!(crate::protocol::COMPLETION));
-            if let Some(proof) = db
+            if let Some((_, request)) = db
                 .incoming(db.root.id)
                 .iter()
-                .map(|(proof, _)| proof)
-                .filter(|proof| proof.data["finishRequest"].is_object())
-                .max_by_key(|proof| proof.checked())
+                .filter_map(|(proof, _)| Some((proof.checked(), proof.facts.finish_request()?)))
+                .max_by_key(|(checked, _)| *checked)
             {
-                out.field("finishRequest", &proof.data["finishRequest"]);
+                out.field("finishRequest", &request);
             }
         }
     }
@@ -330,7 +330,7 @@ fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool, cursor: 
         out.field("target", &root["formal"]);
     }
     let title = text(root, "title");
-    if root["revision"].as_i64().is_some_and(|rev| rev > 1) {
+    if db.root.facts.revision.is_some_and(|rev| rev > 1) {
         let mut original = read_request(&root["id"], root);
         original["revision"] = json!(1);
         if q.review {
@@ -353,7 +353,7 @@ fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool, cursor: 
         if !text(root, "content").is_empty() && root["content"] != out.data["objective"] {
             out.field("problem", &root["content"]);
         }
-        let uses = array(root, "links").iter().filter(|l| l["rel"] == "uses");
+        let uses = db.root.links().iter().filter(|l| l.rel == "uses");
         out.extend("targetInputs", uses.map(|pin| reference(db, pin, q.review)));
         if !array(root, "modules").is_empty() {
             out.field("modules", &root["modules"]);
@@ -361,7 +361,13 @@ fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool, cursor: 
     });
 }
 
-fn overview(out: &mut Brief, db: &Index<'_>, q: &Query, focus: Row<'_>, events: &[Value]) {
+fn overview(
+    out: &mut Brief,
+    db: &Index<'_>,
+    q: &Query,
+    focus: Row<'_>,
+    events: &[crate::store::Event],
+) {
     if focus.id == db.root.id {
         if q.id.is_some() || select::needs_attention(focus) {
             diagnostics(out, focus);
@@ -375,10 +381,12 @@ fn overview(out: &mut Brief, db: &Index<'_>, q: &Query, focus: Row<'_>, events: 
         out.within(out.left / 2, |o| o.extend("solutions", solutions));
     }
     let records = select::records(q, db, focus, events);
-    let changes = records.changes.iter().map(|e| json!({
-        "seq":e["seq"],"id":e["id"],"agent":e["agent"],"status":e["status"],"revision":e["revision"],
-        "readRequest":read_request(&db.root.data["id"],e)
-    }));
+    let changes = records.changes.iter().map(|e| {
+        json!({
+            "seq":e.seq,"id":e.id,"agent":e.agent,"status":e.status,"revision":e.revision,
+            "readRequest":e.read_request()
+        })
+    });
     out.within(out.left / 4, |o| o.extend("changes", changes));
     if !records.areas.is_empty() {
         out.field("areaCount", &json!(records.areas.len()));
@@ -419,9 +427,9 @@ fn overview(out: &mut Brief, db: &Index<'_>, q: &Query, focus: Row<'_>, events: 
     }
 }
 
-fn dependent(root: &Value, r: Row<'_>, link: &Value) -> Value {
-    json!({"id":r.id,"revision":r.data["revision"],"rel":link["rel"],"input":link["id"],
-        "inputRevision":link["revision"],"status":r.data["status"],"readRequest":read_request(root,r.data)})
+fn dependent(root: &Value, r: Row<'_>, link: &super::ViewPin) -> Value {
+    json!({"id":r.id,"revision":r.data["revision"],"rel":link.rel,"input":link.id,
+        "inputRevision":link.revision,"status":r.data["status"],"readRequest":read_request(root,r.data)})
 }
 
 // Reserve the continuation before filling the page. Only changes to the
@@ -433,16 +441,8 @@ fn dependents(
     data: &mut Value,
 ) -> Result<Option<Value>> {
     let rows = db.downstream(focus);
-    let direct = rows.iter().take_while(|(_, l)| l["id"] == focus.id).count();
-    let unresolved = rows
-        .iter()
-        .filter(|(r, _)| {
-            !matches!(
-                r.status(),
-                "replayed" | "refuted" | "checked" | "finished" | "saved"
-            )
-        })
-        .count();
+    let direct = rows.iter().take_while(|(_, l)| l.id == focus.id).count();
+    let unresolved = rows.iter().filter(|(r, _)| !r.state.complete()).count();
     let total = rows.len();
     data["impact"] = json!({"direct":direct,"downstream":total,"unresolved":unresolved});
     let paged = q.offset.is_some() || q.limit.is_some() || q.page_guard.is_some();
@@ -461,10 +461,10 @@ fn dependents(
             (
                 r.id,
                 &r.data["revision"],
-                r.status(),
-                &l["id"],
-                &l["revision"],
-                &l["rel"],
+                text(r.data, "status"),
+                &l.id,
+                &l.revision,
+                &l.rel,
             )
         })
         .collect();
@@ -520,7 +520,7 @@ fn dependents(
     Ok(None)
 }
 
-pub(super) fn context(q: &Query, db: &Index<'_>, events: &[Value]) -> Result<Value> {
+pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event]) -> Result<Value> {
     if q.review {
         q.id()
             .context("Select a record by id for independent review")?;
@@ -530,7 +530,7 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[Value]) -> Result<Val
     if let Some(revision) = q.revision {
         let id = q.id()?;
         ensure!(
-            focus.data["revision"] == revision,
+            focus.facts.revision == Some(revision),
             "{id} changed since revision {revision}. Read the requested revision with {} or select the new head explicitly.",
             follow(&root["id"], &json!({"id":id,"revision":revision}), q.review)
         );
@@ -539,20 +539,21 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[Value]) -> Result<Val
     let (older, events) = events.split_at(events.len().saturating_sub(super::CONTEXT_EVENTS));
     let overflow = !q.review
         && (q.detail || q.since.is_some())
-        && older.last().is_some_and(|event| {
-            event["seq"].as_i64().unwrap_or_default() > q.since.unwrap_or_default()
-        });
+        && older
+            .last()
+            .is_some_and(|event| event.seq.unwrap_or_default() > q.since.unwrap_or_default());
     let cursor = events
         .last()
-        .and_then(|e| e["seq"].as_u64())
+        .and_then(|e| e.seq.map(|seq| seq as u64))
         .unwrap_or(0)
         .max(q.since.unwrap_or(0) as u64);
     // A proof can refer to an older objective. Omit the new question from
     // independent review and point at the exact revision in that case.
     let historical = focus.links().iter().find(|p| {
-        q.review && p["id"] == root["id"] && material(p) && p["revision"] != root["revision"]
+        q.review && p.id == db.root.id && material(p) && p.revision != db.root.facts.revision
     });
-    let question = historical.unwrap_or(root);
+    let old = historical.map(|p| db.pin(p));
+    let question = old.as_ref().unwrap_or(root);
     let mut data = json!({"root":root["id"],"revision":question["revision"],
         "readRequest":follow(&root["id"],focus.data,q.review)});
     if focused {

@@ -57,6 +57,7 @@ fs.writeFileSync(path.join(project, 'lean-toolchain'), 'leanprover/lean4:v4.36.0
 fs.writeFileSync(path.join(dir, 'metadata.json'), JSON.stringify(meta))
 console.log(dir)
 try {
+  assert.equal(JSON.parse(run('doctor')).palomar.supported, true)
   const [first] = stream(guide.slice(0,3))
   const [, , proof, paper] = stream([...guide.slice(3,5).map(s => s.replace('ROOT', first.root)),
     JSON.stringify({op: 'write', title: 'Manuscript', content: manuscript})])
@@ -81,6 +82,8 @@ try {
     assert.equal(receipt.format, format)
     assert.equal(receipt.lakeBuild, 'passed')
     assert(receipt.verification.freshReplay)
+    assert.match(receipt.verification.compilerSha256, /^[a-f0-9]{64}$/)
+    assert.match(receipt.verification.externalImports, /unverified/)
     objectiveHash ??= receipt.verification.objectiveHash
     assert(objectiveHash && objectiveHash === receipt.verification.objectiveHash)
     for (const [file, hash] of Object.entries(receipt.sha256)) {
@@ -96,8 +99,31 @@ try {
       assert.equal(metadata.review.status, 'unchecked')
     }
     assert(fs.readFileSync(out.pdf).subarray(0,5).equals(Buffer.from('%PDF-')))
+    const verified = JSON.parse(execFileSync(exe, ['verify', out.directory, '--trust'], opts))
+    assert.equal(verified.replay, 'passed')
+    assert.equal(verified.theorem, receipt.verification.theorem)
+    const unexpected = path.join(out.directory, format==='paper' ? 'Solution.lean' : 'Proof.lean')
+    fs.writeFileSync(unexpected,'unexpected')
+    assert.throws(()=>execFileSync(exe, ['verify', out.directory], {...opts,stdio:'pipe'}),
+      err=>/unexpected publication artifact/i.test(err.stdout+err.stderr))
+    fs.unlinkSync(unexpected)
     console.log(format, 'passed')
   }
+  const archive = path.join(dir, 'research.prop')
+  const restored = path.join(dir, 'restored')
+  run('pack', '-o', archive)
+  const command = (...args) => JSON.parse(execFileSync(exe, args, opts))
+  assert.equal(command('inspect', archive).verification, 'historical')
+  command('restore', archive, restored)
+  const offline = command('verify', restored)
+  assert.equal(offline.replay, 'not run')
+  assert.equal(offline.publications.length, 2)
+  assert.equal(offline.objectives[0].resolution, 'unverified')
+  const replay = command('verify', archive, '--trust', '--require-resolved', first.root)
+  assert.equal(replay.requiredObjective.passed, true)
+  assert.equal(replay.replay, 'passed')
+  assert.equal(replay.proofs.find(p => p.originalObjective).objectiveHash, objectiveHash)
+  console.log('archive passed')
 } finally {
   run('stop')
 }

@@ -4,7 +4,6 @@ use crate::{
     protocol::{Op, operation},
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) fn opens_record(q: &Value) -> bool {
@@ -99,25 +98,4 @@ fn legacy_relation(s: &str) -> bool {
             | "blocks"
             | "extends"
     )
-}
-
-pub(crate) fn relation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let name = String::deserialize(d)?;
-    Ok(if legacy_relation(&name) {
-        "related".into()
-    } else {
-        name
-    })
-}
-
-/// Pre-0.4 documents may both cite and review the same revision. Collapse
-/// identical navigation pins after translating their labels. Retain distinct
-/// revisions and all material links in their original order.
-pub(crate) fn links<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<crate::Link>, D::Error> {
-    let mut links = Vec::<crate::Link>::deserialize(d)?;
-    if links.len() > 1 {
-        let mut seen = std::collections::HashSet::new();
-        links.retain(|l| l.rel != "related" || seen.insert((l.id.clone(), l.revision, l.version)));
-    }
-    Ok(links)
 }

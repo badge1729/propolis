@@ -1,20 +1,20 @@
 import {graph,diagnostics,activitySummary,activityEvents,changedDocuments,
   stage,mood,statusGroup} from './graph.js';
 import {reader} from './reader.js';
-import {workspaceSections,workspaceTransition} from './sessions.js';
+import {homeSessions,mergeDocument,workspaceSections,workspaceTransition} from './sessions.js';
 import {organize,treeFor,page,revealItem,dependentLabel,workArea,withinArea,sidebarTitle} from './organization.js';
 import {connections as mapConnections} from './map.js';
 import {initialMap,proofRoute} from './proof.js';
 import {mapViewport} from './viewport.js';
-import {mountControls,followSelection,transitionPane} from './controls.js';
+import {mountControls,followSelection} from './controls.js';
 
-import {setupPanels,setupHints,transitionFolders} from './panels.js';
+import {setupSidebar,setupHints,transitionFolders} from './panels.js';
 import {esc,searchFor,highlighter,prose,headingText,button,referenceButton} from './content.js';
 
 const $=selector=>document.querySelector(selector);
 const paths={
+  download:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   sidebar:'M3 4h18v16H3zM10 4v16',
-  panel:'M3 4h18v16H3zM14 4v16',
   agent:'M16 8a4 4 0 11-8 0 4 4 0 118 0M4 20a8 6.5 0 0116 0',
   agents:'M13 8a3.5 3.5 0 11-7 0 3.5 3.5 0 117 0M2 19a7 5.5 0 0115 0M16 5a3 3 0 010 6M18 14q4 1 4 5',
   wrap:'M4 6h16M4 12h13a3 3 0 010 6h-5m3-3-3 3 3 3M4 18h4',
@@ -49,8 +49,8 @@ const slot=(name,id='')=>`<span data-slot="${name}" data-id="${esc(id)}"></span>
 const get=(name,initial='')=>{try{return localStorage.getItem('propolis-'+name)??initial}catch{return initial}};
 function set(name,value){try{localStorage.setItem('propolis-'+name,value)}catch{}}
 const state={root:'',goal:'',mapMode:'',proofId:'',inspect:'',agent:'',area:'',type:'',status:'',groupBy:get('grouping')==='agent'?'agent':'area',mode:'document',paused:false,
-  left:get('left')!=='0',right:get('right')!=='0',wrap:get('wrap')!=='0',
-  contrast:get('contrast')==='1',seconds:get('seconds')==='1',reverse:false};
+  left:get('left')!=='0',wrap:get('wrap')!=='0',
+  contrast:get('contrast')!=='0',seconds:get('seconds')==='1',reverse:false};
 const view=mapViewport(paintControls);
 const expanded=new Map(),pages=new Map(),past=[],future=[];
 let followItem=true;
@@ -63,15 +63,24 @@ function listPage(rows,key,format,size){
   return part.pager?'<div data-page-list="'+esc(key)+'">'+body+'</div>'+pagerMarkup(part.pager):body;
 }
 let data,info,catalog={},items=[],goals=[],agents=[],index,selected,drawer,paneHistory=[];
-const host=window.chrome?.webview;
+let home=false,transfer='',transferring=false;
+import {browserHost} from './browser.js';
+const host=window.chrome?.webview??browserHost();
 const documents=reader(message=>host.postMessage(message));
 let opened,readingPosition;
 const controls=mountControls($('#controls'),{
-  paths,matches(query){matches(query);paintControls()},
+  paths,matches(query){if(drawer?.type==='search'){matches(query);paintControls()}},
+  menuChange(trigger,open){
+    if(!trigger||!info)return;
+    const key=trigger.dataset.menu;
+    if(open)show(key==='project'?'sessions':key,'',trigger);
+    else if(drawer?.trigger===trigger)close(false);
+  },
   toggle(key,value){
     state[key]=value;
     set(key,value?'1':'0');
-    render();
+    if(home)paintControls();
+    else render();
   },
   changeView(mode){
     if(mode==='document'&&index.route)return readStep();
@@ -98,7 +107,7 @@ const controls=mountControls($('#controls'),{
     render();
   }
 });
-const sizePanels=setupPanels($('#app'),state,get,set);
+const sizeSidebar=setupSidebar($('#app'),state,get,set);
 const hideHint=setupHints($('#hint'),controls.showHint);
 const agentName=a=>a||'Unattributed';
 const itemName=i=>i?.title||i?.id||'Untitled';
@@ -112,10 +121,10 @@ const statusName=s=>({interrupted:'Unfinished',timeout:'Timed out'})[s]||
 const time=at=>!at||isNaN(Date.parse(at))?'—':new Date(at).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',...(state.seconds?{second:'2-digit'}:{})});
 const date=at=>!at||isNaN(Date.parse(at))?'':new Date(at).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
 function chip(s){
-  return `<span class="chip ${mood(s)}"><i></i>${esc(statusName(s))}</span>`;
+  return `<span class="chip ${mood(s)}">${esc(statusName(s))}</span>`;
 }
-function avatar(a){
-  const h=(index.avatarIndex.get(a)??0)%6;
+function avatar(a,model=index){
+  const h=(model.avatarIndex.get(a)??0)%6;
   return `<span title="${esc(agentName(a))}" aria-hidden="true" class="avatar a${h}">${esc(agentName(a)[0].toUpperCase())}</span>`;
 }
 function fileIcon(i){
@@ -124,12 +133,17 @@ function fileIcon(i){
   return icon(({statement:'file',definition:'book',program:'code'})[i.kind]||'text',16);
 }
 const list=xs=>xs.map(x=>esc(x.name??x)).join(', ');
+function workspaceIndex(snapshot){
+  const model=graph(snapshot);
+  const names=[...new Set(model.items.map(i=>i.agent).filter(Boolean))].sort();
+  model.avatarIndex=new Map(names.map((a,i)=>[a,i]));
+  return model;
+}
 function prepare(){
-  index=graph(data);
+  index=workspaceIndex(data);
   ({items,goals}=index);
   index.summary=activitySummary(items);
-  agents=[...new Set(items.map(i=>i.agent).filter(Boolean))].sort();
-  index.avatarIndex=new Map(agents.map((a,i)=>[a,i]));
+  agents=[...index.avatarIndex.keys()];
   resolveSelection();
 }
 // Navigation changes the selection without rebuilding the snapshot graph.
@@ -154,9 +168,48 @@ function updateSection(el,html){
   el.scrollTop=scroll;
   if(offset&&el.querySelector('.lines'))el.querySelector('.lines').scrollLeft=offset;
 }
+function followFeatured(){
+  const last=get('last-session');
+  const all=homeSessions(catalog);
+  const featured=all.find(row=>row.selector===last)||all[0];
+  if(home.featured?.selector!==featured?.selector){
+    home={};
+    host.postMessage({type:'observe',root:featured?.selector||'home'});
+  }
+  Object.assign(home,{all,featured,recent:!!featured&&featured.selector===last});
+  paintControls();
+}
+function showHome(){
+  close(false);
+  hideHint();
+  documents.refresh(true);
+  view.disconnect();
+  home={};
+  $('#app').inert=true;
+  $('#home').hidden=false;
+  document.title='Propolis Workspace — Home';
+  host.postMessage({type:'sessions'});
+  followFeatured();
+  $('#home button')?.focus();
+}
+function archive(type,root){
+  if(transferring)return;
+  transferring=true;
+  transfer=type==='import'?'Importing project…':'Exporting project…';
+  host.postMessage({type,root});
+  paintControls();
+}
 function switchRoot(root){
   close();
   state.root=root;state.paused=false;
+  const frame=home&&home.frame;
+  if(home){
+    home=false;
+    $('#home').hidden=true;
+    $('#app').inert=false;
+    if(frame?.selector===root&&frame.data?.root)return receive(frame);
+    if(info?.selector===root)render();
+  }
   if(info?.selector!==root)receive({type:'state',root,selector:root,data:null,connecting:true});
   host.postMessage({type:'observe',root});
 }
@@ -195,6 +248,7 @@ function navigate(id,mode='document',remember=true,goal,position){
   }
   readingPosition=mode==='document'?position:null;
   render();
+  if(mode==='map')view.press();
   $('#document').scrollTop=position?.top||0;
   if($('.lines'))$('.lines').scrollLeft=position?.left||0;
   if(state.left)$('.tree .selected')?.scrollIntoView({block:'nearest'});
@@ -206,12 +260,14 @@ function travel(from,to){
   navigate(step.id,step.mode,false,step.goal,step);
 }
 function paintControls(){
+  if(home)return controls.render(state,{home:{...home,catalog,archive,open:switchRoot,transfer,transferring}});
   controls.render(state,{
-    headline:data.objective?[data.objective,info.observedProject,data.saved&&'Saved'].filter(Boolean).join(' · '):'Select a workspace',
+    canExport:!!info?.selector&&!!data.root&&!transferring,
+    headline:data.objective?[data.objective,info.observedProject,data.liveUnavailable?'Saved (live service unavailable)':data.saved&&'Saved'].filter(Boolean).join(' · '):'Select a workspace',
     canBack:past.length>0,canForward:future.length>0,
     filter:[state.area,state.type,state.status,state.agent&&agentName(state.agent)].filter(Boolean).join(' / '),
     goal:selected,multiple:goals.length>1,zoom:view.zoom,
-    checks:index.checks,currentId:chosen(),
+    checks:index.checks,currentId:chosen(),menu:drawer?.trigger.dataset.menu,
     proofCount:index.route?.attempts.length,proofIndex:index.route?.attemptIndex
   });
 }
@@ -220,13 +276,12 @@ function render(){
   const focus=document.activeElement;
   // Drawer actions can have the same ID as buttons behind the drawer. Keep
   // keyboard focus in the pane that owned it before replacing any content.
-  const focusPane=focus.closest('#sheet,#explorer,#document,#inspector,header');
+  const focusPane=focus.closest('#sheet,#explorer,#document,header');
   const app=$('#app');
   app.classList.toggle('hide-left',!state.left);
-  app.classList.toggle('hide-right',!state.right);
   app.classList.toggle('nowrap',!state.wrap);
-  sizePanels();
-  syncPanels();
+  sizeSidebar();
+  $('#explorer').inert=!state.left;
   if(!painted)requestAnimationFrame(()=>app.classList.add('ready'));
   $('#notice').textContent=info.connecting?'Connecting…':info.unavailable?'Source unavailable. Reconnecting… Choose another workspace to switch.':data.fault||
     (data.truncated?'Some earlier records are unavailable.':'');
@@ -242,7 +297,7 @@ function render(){
     index.list={key,visible,groups,tree:treeFor(groups),large:visible.length>80};
   }
   index.route=state.mode==='map'&&state.mapMode==='proof'&&items.length?
-    proofRoute(index,data.root,chosen(),state.proofId):null;
+    proofRoute(index,data.root,chosen(),state.proofId,documents.open):null;
   if(index.route){
     state.inspect=index.route.id;
     state.goal=index.route.goalId;
@@ -271,7 +326,6 @@ function render(){
       readingPosition=null;
     }
   }
-  inspector();
   if(drawer?.type==='search')matches($('#find').value);
   else if(drawer)showDrawer();
   paintControls();
@@ -332,7 +386,7 @@ function explorer(){
   const filter=state.type||state.agent||state.area||state.status;
   const folder=folders(index.list.tree.roots);
   const panel=$('#explorer');
-  updateSection(panel,`<div class="brand"><img src="mark.svg" width="20" height="25" alt="">Propolis${slot('brand')}</div>
+  updateSection(panel,`<div class="brand"><button data-act="home" aria-label="Propolis home" data-tip="All sessions"><img src="mark.svg" width="20" height="25" alt="">Propolis</button>${slot('brand')}</div>
     <nav><div class="selection" data-slot="sidebar" id="nav-selection" aria-hidden="true"></div>
       ${slot('search')}
       ${action('objective','Objective','target')}${action('activity','Activity','history')}
@@ -341,7 +395,7 @@ function explorer(){
     ${slot('grouping')}
     <div id="filter" data-slot="filter"></div>
     <div class="tree"><div class="tree-body"><div id="selection" class="selection" data-slot="sidebar" aria-hidden="true"></div><div id="folders"></div></div></div>
-    <div class="sidebar-foot"></div>`);
+    <div class="sidebar-foot" data-slot="foot"></div>`);
   const active=$('nav [data-act="'+state.mode+'"]');
   for(const row of document.querySelectorAll('nav .navitem')){
     row.classList.toggle('selected',row===active);
@@ -350,9 +404,6 @@ function explorer(){
   }
   moveNavigation??=followSelection($('#nav-selection'));
   moveNavigation(active);
-  const switcher=button('sessions',icon('layers',17)+'<span>Workspaces</span><kbd>Ctrl O</kbd>',
-    'Switch workspace (Ctrl+O)','navitem');
-  updateSection($('.sidebar-foot'),switcher+action('settings','Settings','settings'));
   updateSection($('#folders'),folder||(filter?'<p>No matching documents.</p>'+button('clear','Clear filters','Clear filters','small'):
     '<p>'+(!data.root?'Choose a workspace to see its files.':data.saved?'No files were recorded.':'New notes and proofs will appear here.')+'</p>'));
   syncTree();
@@ -387,23 +438,34 @@ function readStep(){
   navigate(chosen(),'document',true,undefined,{pin:index.route?.steps.get(chosen())?.item.revision,
     proofId:index.route?.proof?.id,top:0,left:0});
 }
-function mapCard(id,relation){
-  const step=index.route?.steps.get(id);
-  const i=step?.item??index.byId.get(id),status=step?.status??stage(i),name=itemName(i);
+function mapCard(model,id,relation){
+  const step=model.route?.steps.get(id);
+  const i=step?.item??model.byId.get(id),status=step?.status??stage(i),name=itemName(i);
   const who=i.agent?agentName(i.agent):'';
-  const count=step?0:index.network.near.get(id).size;
+  const count=step?0:model.network.near.get(id).size;
   const role=[kind(i),recordId(i)].filter(Boolean).join(' · ');
   const detail=step?'r'+i.revision:dependentLabel(i);
   const label=[name,role,detail,workArea(i),who,statusName(status),tagName(i),relation].filter(Boolean).join(' · ');
   const degree=step||i.kind==='statement'?esc(detail):count?icon('map',13)+count:'';
   const counter=degree?'<span class="degree">'+degree+'</span>':'';
   const signal=status==='saved'&&i.tag?tagName(i):statusName(status);
-  const html='<span class="node-kind">'+(id===data.root?icon('target',16):fileIcon(i))+
+  const html='<span class="node-kind">'+fileIcon(i)+
     '<span>'+esc(role)+'</span>'+counter+'</span><strong>'+esc(name)+'</strong>'+
-    '<span class="node-meta">'+(who?avatar(i.agent)+'<span>'+esc(who)+'</span>':'')+
+    '<span class="node-meta">'+(who?avatar(i.agent,model)+'<span>'+esc(who)+'</span>':'')+
     '<small class="'+mood(status)+'">'+esc(signal)+'</small></span>'+
     (relation?'<span class="node-relation">'+esc(relation)+'</span>':'');
   return {html,label};
+}
+function homeMap(snapshot){
+  return plane=>{
+    if(!plane)return;
+    const model=workspaceIndex(snapshot);
+    model.network=mapConnections(model);
+    const viewport=mapViewport();
+    viewport.show(plane,{items:model.items,by:state.groupBy,root:snapshot.root,id:snapshot.root,
+      links:model.network.links,card:mapCard.bind(null,model)});
+    return viewport.disconnect;
+  };
 }
 function renderMap(doc){
   const {visible,key}=index.list;
@@ -418,28 +480,22 @@ function renderMap(doc){
   const network=route??(index.network??=mapConnections(index));
   const id=chosen(),count=network.near.get(id)?.size||0;
   updateSection(doc,`<div class="map-bar">${slot('map-mode')}${slot('proof-routes')}${slot('map')}</div>
-    <div id="plane" tabindex="0" aria-label="Research map. Arrow keys pan, plus and minus zoom, zero fits the map. Select a card to trace its links."><div id="layer"></div></div>
+    <div id="plane" tabindex="0" aria-label="Research map. Arrow keys pan, plus and minus zoom, zero fits the map. Select a card to trace its links."><div class="map-layer"></div></div>
     <div class="map-caption" role="status"></div>${slot('zoom')}`);
   const direction=route?'Input → proof → conclusion':'Document → reference';
   const summary=route?route.caption:focus?
     (count?count+' linked document'+(count===1?'':'s'):'No direct links for this document'):
     visible.length+' of '+items.length+' documents · '+(state.groupBy==='agent'?'By agent':'By work area');
   $('.map-caption').textContent=network.links.length&&(!focus||count)?direction+' · '+summary:summary;
-  view.show($('#plane'),{items:visible,by:state.groupBy,root:data.root,id,focus,card:mapCard,
+  view.show($('#plane'),{items:visible,by:state.groupBy,root:data.root,id,focus,card:mapCard.bind(null,index),
     filter:route?'proof:'+(route.proof?.id||route.goalId):key,links:network.links,nodes:route?.nodes});
 }
 
 function inspector(){
-  const panel=$('#inspector');
-  if(!state.right){
-    index.checks=[];
-    return updateSection(panel,'');
-  }
-  updateSection(panel,`<div class="inspector-heading">${icon('workspace',19)}<h2>Details</h2>${slot('info')}</div>
-    <div class="inspector-scroll"><div id="summary"></div>
+  updateSection($('.inspector-scroll'),`<div id="summary"></div>
     <div id="checks" data-slot="checks"></div><div id="dependencies"></div>
     <div id="people"><div id="agent-selection" class="selection" data-slot="sidebar" aria-hidden="true"></div>
-    <div id="contributors"></div></div></div>`);
+    <div id="contributors"></div></div>`);
   const current=index.byId.get(chosen());
   const {attention,running,open,checked,counts}=index.summary;
   const heading=(name,n)=>'<h3>'+esc(name)+(n==null?'':'<small>'+n+'</small>')+'</h3>';
@@ -552,12 +608,24 @@ function sourceBlock(i){
     ${i.check?.goals?.length?'<h3>Open goals</h3><pre>'+esc(i.check.goals.join('\n\n'))+'</pre>':''}
     ${diagnostic?'<h3>Diagnostic</h3><pre>'+esc(diagnostic)+'</pre>':''}
     ${i.check?.exports?.length?'<h3>Exports</h3><p>'+list(i.check.exports)+'</p>':''}
+    ${objectiveReview(i.objectiveReview)}
     ${evidence(i)}`;
+}
+function objectiveReview(review){
+  if(!review)return '';
+  const opening=review.opening;
+  const changes=review.changes.filter(c=>c.previous).map(c=>
+    '<h3>Revision '+esc(c.to)+'</h3><p>'+esc(c.review.join(', '))+'</p><pre>'+esc(c.previous)+'\n\u2193\n'+esc(c.formal)+'</pre>').join('');
+  return '<h3>Opening question</h3>'+prose([opening.title,opening.text].filter(Boolean).join('\n\n'),index.byId)+
+    (review.acceptedFormal?'<h3>Accepted statement</h3>'+renderSource(review.acceptedFormal,'lean'):
+      review.current?'<p class="flag">Revised statement awaiting review.</p>':'')+
+    changes+'<p>'+esc(review.correspondence)+'</p>';
 }
 function evidence(i){
   const verification=i.kind==='proof'&&i.check?.verification,env=i.result?.environment;
   if(!verification&&!env)return '';
   const rows=verification?[
+    ['Scope','Formal theorem only. Review the translation of the question.'],
     ['Theorem',verification.theorem],['Toolchain',verification.toolchain],
     ['Mode',verification.freshReplay?'Fresh replay':verification.mode],
     ['Axioms',verification.axioms?.join(', ')||'None'],['Target',verification.targetHash],
@@ -621,7 +689,7 @@ function documentPage(i){
       ${i.updated?'<time title="'+esc(date(i.updated))+'">'+esc(time(i.updated))+'</time>':''}</div>
     ${focus?`<section class="focus"><h3>Statement</h3><div class="math">${esc(focus)}</div></section>`:''}
     ${i.isRoot&&i.revised?'<p class="flag">This Lean statement differs from the original target. The original objective remains open.</p>':''}
-    ${sourceBlock(i)}${state.right?'':connections(i)}</article>`;
+    ${sourceBlock(i)}</article>`;
 }
 function activity(){
   const events=index.events??=activityEvents(data,index);
@@ -684,82 +752,41 @@ function link(act,id,name,desc='',active=false){
     [name,desc,active&&'Selected'].filter(Boolean).join(' · '),'link'+(active?' current':''),id);
 }
 const sheet=$('#sheet');
-function positionSheet(){
-  if(!drawer||!sheet.classList.contains('floating'))return;
-  const anchor=$(drawer.anchor);
-  if(!anchor)return close(false);
-  const r=anchor.getBoundingClientRect(),gap=10;
-  const x=drawer.type==='filters'?r.right-sheet.offsetWidth:r.left;
-  sheet.style.setProperty('--space',Math.max(150,innerHeight-r.bottom-18)+'px');
-  const left=Math.max(gap,Math.min(innerWidth-sheet.offsetWidth-gap,x));
-  sheet.style.left=left+'px';
-  sheet.style.transformOrigin=(r.left+r.width/2-left)+'px 0';
-  sheet.style.top=r.bottom+7+'px';
-}
-new ResizeObserver(positionSheet).observe(sheet);
-window.addEventListener('resize',positionSheet);
-function syncPanels(){
-  $('#explorer').inert=!state.left||(!sheet.hidden&&sheet.classList.contains('side-left'));
-  $('#inspector').inert=!state.right||(!sheet.hidden&&sheet.classList.contains('side-right'));
-}
-let paneAnimation;
 function arrange(){
-  paneAnimation?.cancel();
-  sheet.removeAttribute('data-exiting');
-  sheet.inert=false;
-  const {type,anchor}=drawer;
-  const floating=anchor==='.project'||type==='filters';
-  const right=['goals','info'].includes(type);
-  sheet.className=floating?'floating':right?'side-right':'side-left';
+  const {type}=drawer;
   sheet.dataset.view=type;
-  sheet.style.left=sheet.style.top='';
-  sheet.hidden=false;
-  syncPanels();
   showDrawer();
+  if(type==='search')matches('');
   paintControls();
-  positionSheet();
   $('.pane-content').scrollTop=0;
-  paneAnimation=transitionPane(sheet,drawer.trigger,true);
-  if(type==='search'){
-    matches($('#find').value);paintControls();$('#find').focus();
-  }else if(type==='sessions'&&sheet.querySelector('[data-act=root]')){
+  if(type==='search')$('#find').focus({preventScroll:true});
+  else if(type==='sessions'&&sheet.querySelector('[data-act=root]')){
     const current=sheet.querySelector('.link.current')||sheet.querySelector('[data-act=root]');
     current.focus({preventScroll:true});
     current.scrollIntoView({block:'nearest'});
   }else $('#detail [data-act=close]')?.focus({preventScroll:true});
 }
 function show(type,id='',trigger){
+  if(type==='search'&&drawer?.type==='search')return $('#find').focus();
   if(type==='sessions')host.postMessage({type:'sessions'});
-  const nested=drawer&&trigger&&sheet.contains(trigger);
+  const nested=drawer&&sheet.contains(trigger);
   if(nested)paneHistory.push(drawer);
-  else paneHistory=[];
-  const anchor=trigger?.matches('.project')?'.project':type==='filters'?'[data-act=filters]':'';
-  drawer={type,id,anchor,trigger};
+  else{
+    paneHistory=[];
+    if(!trigger?.dataset.menu)trigger=$('.project');
+  }
+  drawer={type,id,trigger:nested?drawer.trigger:trigger};
   arrange();
 }
 function close(restore=true){
   if(!drawer)return;
-  const trigger=paneHistory[0]?.trigger||drawer.trigger;
-  if(drawer.type==='search')documents.find('');
+  const {trigger,type}=drawer;
+  if(type==='search')documents.find('');
   drawer=null;paneHistory=[];
-  function clearPane(){
-    sheet.removeAttribute('data-exiting');
-    paneAnimation=null;
-    updateSection($('#detail'),'');
-    paintControls();
-  }
-  // Closing during an entrance starts at the current pose. Release input
-  // immediately, and cancel the old animation if another pane takes over.
-  const exit=transitionPane(sheet,trigger,false);
-  paneAnimation?.cancel();
-  sheet.inert=true;
-  if(exit)sheet.setAttribute('data-exiting','');
-  sheet.hidden=true;
-  syncPanels();
-  if(exit){
-    paneAnimation=exit;
-    exit.onfinish=()=>{if(paneAnimation===exit)clearPane()};
-  }else clearPane();
+  // Retain the contents through Moerat's closing animation. Recreate them
+  // on the next open so input values and pending searches never carry over.
+  $('#detail')._last=null;
+  paintControls();
   if(restore&&trigger?.isConnected)trigger.focus({preventScroll:true});
 }
 function showDrawer(){
@@ -798,7 +825,7 @@ function showDrawer(){
       break;
     case 'settings':
       title='View settings';
-      body='<div id="preferences" data-slot="preferences"></div>'+link('info','','Reading workspace details')+link('sessions','','Switch workspace')+
+      body='<div class="preferences" data-slot="preferences"></div>'+link('info','','Workspace details')+link('sessions','','Switch workspace')+
         '<p class="quiet">The live updates switch pauses this view. Proof work continues in Propolis.</p>';
       break;
     case 'info':
@@ -809,35 +836,32 @@ function showDrawer(){
         '<p>Drag or scroll to pan. Hold Ctrl while scrolling to zoom. Press 0 to fit the map.</p>';
       break;
   }
+  if(type==='info')body='<div class="inspector-scroll"></div><details class="help"><summary>Help</summary>'+body+'</details>';
   const node=$('#detail');
   const scroll=node.querySelector('.pane-content')?.scrollTop||0;
   const html=`<div class="bar">${paneHistory.length?slot('back'):''}<h2 id="pane-title">${esc(title)}</h2>${slot('close')}</div><div class="pane-content">${body}</div>`;
   updateSection(node,html);
+  if(type==='info')inspector();
   node.querySelector('.pane-content').scrollTop=scroll;
 }
 
 
-document.addEventListener('pointerdown',e=>{
-  if(drawer&&sheet.classList.contains('floating')&&!sheet.contains(e.target)&&!e.target.closest(drawer.anchor))close(false);
-});
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');
   if(!b||!info||b.disabled)return;
   const {act,id=''}=b.dataset;
-  if(drawer&&!sheet.contains(b)){
-    const same=drawer.type===act&&drawer.id===id;
-    close(false);
-    if(same)return;
-  }
+  if(act==='home')return showHome();
+  if(drawer&&!sheet.contains(b))close(false);
   switch(act){
     case 'close':return close();
     case 'back':drawer=paneHistory.pop();return arrange();
     case 'prev':return travel(past,future);
     case 'next':return travel(future,past);
     case 'root':return switchRoot(id);
+    case 'export':return archive('export',info.selector);
     case 'choose':return navigate(id,'document',true,id);
     case 'inspect':{
-      if(state.mode!=='map'||drawer)return navigate(id);
+      if(state.mode!=='map'||drawer&&drawer.type!=='info')return navigate(id);
       if(index.route&&!['statement','proof'].includes(index.byId.get(id)?.kind)){
         if(index.route.steps.has(id))return selectStep(id);
         return navigate(id,'map',true,undefined,{mapMode:'links'});
@@ -883,7 +907,6 @@ document.addEventListener('click',async e=>{
       state.type=state.area=state.status='';state.agent=state.agent===id?'':id;
       return render();
     case 'left':
-    case 'right':
     case 'wrap':
     case 'reverse':{
       const key=act;
@@ -922,7 +945,8 @@ document.addEventListener('click',async e=>{
   }
 });
 
-document.addEventListener('keydown',e=>{
+function keydown(e){
+  if(home)return;
   if(!info)return;
   const key=e.key.toLowerCase();
   if(drawer&&key==='escape'){
@@ -930,7 +954,7 @@ document.addEventListener('keydown',e=>{
     if(paneHistory.length){drawer=paneHistory.pop();return arrange()}
     return close();
   }
-  if(e.ctrlKey&&key==='o'){
+  if((e.ctrlKey||e.metaKey)&&key==='o'){
     e.preventDefault();return show('sessions','',$('.project'));
   }
   if(['arrowup','arrowdown'].includes(key)&&(drawer?.type==='sessions'||!drawer&&e.target.matches('[data-act=root]'))){
@@ -944,7 +968,7 @@ document.addEventListener('keydown',e=>{
     return;
   }
   if(e.target.id==='find'){
-    if(key==='enter')$('#matches button')?.click();
+    if(key==='enter'&&!e.isComposing){e.preventDefault();$('#matches button')?.click()}
     if(key==='arrowdown'){e.preventDefault();$('#matches button')?.focus()}
     return;
   }
@@ -956,12 +980,16 @@ document.addEventListener('keydown',e=>{
   }
   if(e.altKey&&key==='arrowleft')return travel(past,future);
   if(e.altKey&&key==='arrowright')return travel(future,past);
-  if(key==='/'||e.ctrlKey&&key==='k'){e.preventDefault();return show('search','',$('[data-act=search]'))}
+  if(key==='/'||e.ctrlKey&&key==='k'){e.preventDefault();return show('search','',$(state.left?'[data-menu=search]':'.project'))}
   if(e.ctrlKey&&(key==='b'||key==='j')){
     e.preventDefault();
-    $('[data-act="'+(key==='b'?'left':'right')+'"]').click();
+    $(key==='b'?'[data-act=left]':'[data-menu=info]').click();
   }
-});
+}
+// A rich panel owns input, paging and Escape. Keep menu typeahead from
+// consuming search text and moving focus out of the field.
+sheet.addEventListener('keydown',e=>{e.stopPropagation();keydown(e)});
+document.addEventListener('keydown',keydown);
 let feedbackTimer;
 function feedback(message){
   const node=$('#feedback');
@@ -985,7 +1013,17 @@ function changesSince(previous){
 }
 let painted=false;
 function receive(snapshot){
+  if(snapshot.type==='home')return showHome();
+  if(snapshot.type==='transfer'){
+    if(!transferring&&!snapshot.message)return;
+    transferring=false;
+    transfer=snapshot.message;
+    paintControls();
+    if(!home&&transfer)feedback(transfer);
+    return;
+  }
   if(snapshot.type==='select')return switchRoot('');
+  if(home&&snapshot.type==='lookup')return;
   if(snapshot.type==='lookup'){
     if(documents.accept(snapshot)){
       render();
@@ -995,6 +1033,7 @@ function receive(snapshot){
   }
   if(snapshot.type==='sessions'){
     catalog=snapshot;
+    if(home)return followFeatured();
     if(info&&(drawer?.type==='sessions'||!data.root))render();
     return;
   }
@@ -1002,12 +1041,29 @@ function receive(snapshot){
     if(state.paused||snapshot.root!=null&&snapshot.root!==state.root)return;
     snapshot={...info,type:'state',root:state.root,data:null,connecting:false,unavailable:true};
   }
-  if(snapshot.type!=='state')return;
+  const root=home?home.featured?.selector:state.root;
+  if(snapshot.type!=='state'||(!home&&state.paused)||snapshot.root!==root)return;
+  if(snapshot.data?.document){
+    const merged=mergeDocument(home?home.frame:info,snapshot);
+    if(!merged){
+      host.postMessage({type:'observe',root});
+      return;
+    }
+    snapshot={...snapshot,data:merged};
+  }
+  if(home){
+    home.frame=snapshot;
+    home.preview=snapshot.data?.root&&snapshot.selector===root
+      ?homeMap(snapshot.data)
+      :null;
+    return paintControls();
+  }
   const transition=workspaceTransition(info,snapshot,state);
   if(!transition)return;
   info=snapshot;
   const previous=index;
   data=info.data||{root:null,records:[],events:[]};
+  if(data.root&&info.selector&&get('last-session')!==info.selector)set('last-session',info.selector);
   documents.refresh(transition.refresh,info.selector);
   if(transition.switched){
     feedback('');

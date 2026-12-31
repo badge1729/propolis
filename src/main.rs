@@ -77,8 +77,33 @@ enum Command {
     },
     /// Show example requests and workspace conventions.
     Guide,
+    /// Snapshot this project including private history and research output.
+    Pack {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Inspect a .prop archive without running code.
+    Inspect { archive: PathBuf },
+    /// Restore an archive into a new directory.
+    Restore {
+        archive: PathBuf,
+        destination: PathBuf,
+    },
+    /// Validate a project, archive or publication. No code runs by default.
+    Verify {
+        path: Option<PathBuf>,
+        /// Allow Lean and Lake to execute trusted project code with your privileges.
+        #[arg(long)]
+        trust: bool,
+        /// Require fresh resolution of this original objective. Implies no permission to execute.
+        #[arg(long, requires = "trust")]
+        require_resolved: Option<uuid::Uuid>,
+    },
     /// Report the selected Lean environment and project service.
     Doctor {
+        /// Display findings as text instead of JSON.
+        #[arg(long)]
+        human: bool,
         /// Replay an end-to-end proof in memory against this project.
         #[arg(long)]
         check: bool,
@@ -140,7 +165,7 @@ enum Command {
     Stop,
     /// Run a small end-to-end research investigation in memory.
     Demo,
-    /// Open the read-only Windows desktop.
+    /// Open the workspace viewer.
     Ui {
         /// Enable or disable opening the viewer on the first agent use per sign-in.
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -155,7 +180,7 @@ enum Command {
         /// Include projects under this trusted research directory.
         #[arg(long)]
         library: Option<PathBuf>,
-        /// Save an offscreen view to a PNG and exit.
+        /// Save an offscreen view to a PNG and exit (Windows x64).
         #[arg(long)]
         capture: Option<PathBuf>,
     },
@@ -260,31 +285,56 @@ fn in_memory_demo(project: &Path) -> Result<Value> {
     propolis::demo(&Workspace::open(&transport::project_path(project)?, true)?)
 }
 
-fn doctor(project: &Path, check: bool) -> Result<()> {
+fn doctor(project: &Path, check: bool, human: bool) -> Result<ExitCode> {
     let project = transport::project_path(project)?;
-    let toolchain = match fs::read_to_string(project.join("lean-toolchain")) {
-        Ok(pin) => pin,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            include_str!("../lean-toolchain").to_owned()
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let mut report = json!({
-        "propolis":env!("CARGO_PKG_VERSION"),
-        "project":json_path(&project)?,
-        "toolchain":toolchain.trim(),
-        "database":project.join(".propolis/workspace.sqlite3").is_file(),
-        "environment":propolis::lean::fingerprint(&project)?,
-        "runtimes":propolis::experiment::runtimes(),
-        "leanChecked":false
-    });
-    report["serviceRunning"] = json!(transport::service_running(&project)?);
+    let mut report = propolis::portable::diagnose(&project)?;
+    let mut code = ExitCode::SUCCESS;
     if check {
-        let mut result = in_memory_demo(&project)?;
-        report["verification"] = result["verification"].take();
-        report["leanChecked"] = json!(true);
+        match in_memory_demo(&project) {
+            Ok(mut result) => {
+                report["verification"] = result["verification"].take();
+                report["leanChecked"] = json!(true);
+            }
+            Err(err) => {
+                code = ExitCode::FAILURE;
+                let failure = propolis::diagnostic(err);
+                report["status"] = failure["status"].clone();
+                report["error"] = failure["error"].clone();
+                report["findings"].as_array_mut().context("Missing diagnostics")?.push(
+                    json!({"code":"replay","detail":failure["error"],"action":"Check the compiler and project dependencies before retrying."}));
+            }
+        }
     }
-    print_json(&report)
+    if human {
+        println!(
+            "Propolis {} at {}\nProject {}\nLean {} | Service {}",
+            env!("CARGO_PKG_VERSION"),
+            report["executable"].as_str().unwrap_or_default(),
+            project.display(),
+            report["toolchain"].as_str().unwrap_or_default(),
+            if report["catalogReadable"] == true {
+                "connected"
+            } else if report["serviceRunning"] == true {
+                "running, catalog unavailable"
+            } else {
+                "inactive"
+            }
+        );
+        if let Some(detail) = report["palomar"]["detail"].as_str() {
+            println!("Optional Palomar export  {detail}");
+        }
+        for f in report["findings"].as_array().unwrap() {
+            println!(
+                "{}  {} {}",
+                f["code"].as_str().unwrap_or_default(),
+                f["detail"].as_str().unwrap_or_default(),
+                f["action"].as_str().unwrap_or_default()
+            );
+        }
+    } else {
+        print_json(&report)?;
+    }
+    Ok(code)
 }
 
 fn json_lines(client: &Client) -> Result<()> {
@@ -294,14 +344,13 @@ fn json_lines(client: &Client) -> Result<()> {
             RequestLine::TooLarge => Err(anyhow::anyhow!("Request exceeds {MAX_REQUEST} bytes")),
             RequestLine::Invalid(err) => Err(err).context("Invalid JSON request"),
         };
-        let answer =
-            result.unwrap_or_else(|err| json!({"status":"error","error":format!("{err:#}")}));
+        let answer = result.unwrap_or_else(propolis::diagnostic);
         print_json(&answer)?;
     }
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<ExitCode> {
     if cli.memory {
         ensure!(
             !matches!(
@@ -315,6 +364,10 @@ fn run(cli: Cli) -> Result<()> {
                     | Command::Finalize { .. }
                     | Command::Setup { .. }
                     | Command::Update { .. }
+                    | Command::Pack { .. }
+                    | Command::Inspect { .. }
+                    | Command::Restore { .. }
+                    | Command::Verify { .. }
             ),
             "This command requires a persistent project"
         );
@@ -383,30 +436,75 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(root) = context["root"].as_str()
                 && !cli.memory
             {
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                let ui = json!(["ui", "--project", context["project"], "--root", root]);
-                context["agentArgs"] =
-                    json!(["agent", "--project", context["project"], "--root", root]);
+                let args =
+                    |command| json!([command, "--project", context["project"], "--root", root]);
+                let (agent, ui) = (args("agent"), args("ui"));
+                context["agentArgs"] = agent;
+                context["uiArgs"] = ui;
                 context["workspaceHint"] = json!(propolis::WORKSPACE_HINT);
                 context["writingHint"] = json!(propolis::WRITING_HINT);
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                {
-                    context["uiArgs"] = ui;
-                    context["executable"] = json_path(&env::current_exe()?)?;
-                }
+                context["executable"] = json_path(&env::current_exe()?)?;
             }
             print_json(&context)?;
             if stream {
                 let root = serde_json::from_value(context["root"].clone())?;
-                return json_lines(&client.with_root(Some(root)));
+                json_lines(&client.with_root(Some(root)))?;
             }
             Ok(())
         }
         Command::Setup { tool } => print_json(&setup::install(tool, &project)?),
-        Command::Update { version, rollback } => print_json(&setup::update(version, rollback)?),
+        Command::Update { version, rollback } => {
+            print_json(&setup::update(version, rollback, &project)?)
+        }
         Command::Sessions { recent } => print_json(&transport::sessions(recent)?),
         Command::Guide => print_json(&propolis::guide()),
-        Command::Doctor { check } => doctor(&project, check),
+        Command::Doctor { check, human } => return doctor(&project, check, human),
+        Command::Pack { output } => {
+            let base = fs::canonicalize(&project)?;
+            let name = base
+                .file_name()
+                .context("Choose a project directory")?
+                .to_string_lossy();
+            let out = output.unwrap_or_else(|| PathBuf::from(format!("{name}.prop")));
+            print_json(&propolis::portable::pack(&base, &out)?)
+        }
+        Command::Inspect { archive } => print_json(&propolis::portable::inspect(&archive)?),
+        Command::Restore {
+            archive,
+            destination,
+        } => print_json(&propolis::portable::restore(&archive, &destination)?),
+        Command::Verify {
+            path,
+            trust,
+            require_resolved,
+        } => {
+            ensure!(
+                !(explicit && path.is_some()),
+                "Specify path or --project, not both"
+            );
+            let mut report = propolis::portable::verify(&path.unwrap_or(project), trust)?;
+            if let Some(root) = require_resolved {
+                let id = root.to_string();
+                let passed = report["aborted"].is_null()
+                    && report["objectives"].as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|v| v["root"] == id && v["resolution"]["proof"].is_string())
+                    });
+                report["requiredObjective"] = json!({"root":id,"passed":passed});
+                print_json(&report)?;
+                return Ok(if passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            print_json(&report)?;
+            if report["replay"] == "failed" || report["replay"] == "no proofs" {
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(())
+        }
         Command::Schema => print_json(&propolis::schema()),
         Command::Config(session) => config(&project, cli.agent, cli.memory, session),
         #[cfg(all(windows, target_arch = "x86_64"))]
@@ -484,7 +582,8 @@ fn run(cli: Cli) -> Result<()> {
             let request = root.map_or(json!({}), |root| json!({"root":root}));
             print_json(&client()?.call(request)?)
         }
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(windows)]
@@ -576,10 +675,14 @@ fn main() -> ExitCode {
             | Command::Status { .. }
             | Command::Stop
             | Command::Doctor { .. }
+            | Command::Pack { .. }
+            | Command::Inspect { .. }
+            | Command::Restore { .. }
+            | Command::Verify { .. }
             | Command::Demo
     );
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             if startup {
                 let _ = writeln!(
@@ -588,7 +691,7 @@ fn main() -> ExitCode {
                     format!("{err:#}").chars().take(900).collect::<String>()
                 );
             } else if shell {
-                let _ = print_json(&json!({"status":"error","error":format!("{err:#}")}));
+                let _ = print_json(&propolis::diagnostic(err));
             } else {
                 let _ = writeln!(io::stderr(), "Propolis: {err:#}");
             }

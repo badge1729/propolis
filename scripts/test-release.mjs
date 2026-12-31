@@ -1,6 +1,6 @@
 // Exercise the staged download without the checkout, Lean, or a running project.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -35,6 +35,24 @@ try {
   try {
     const { root, agentArgs } = open();
     assert.ok(root, 'Opening a new investigation should return its root');
+    const archive = join(temp, 'example.prop');
+    const restored = join(temp, 'restored');
+    const cli = (...args) => JSON.parse(execFileSync(exe, args, options));
+    assert.deepEqual(run('pack', '-o', archive).roots, [root]);
+    assert.equal(cli('inspect', archive).verification, 'historical');
+    for (const flags of [[], ['--require-resolved', root]]) {
+      const empty = spawnSync(exe, ['verify', archive, '--trust', ...flags], options);
+      assert.equal(empty.status, 1, empty.stderr);
+      const report = JSON.parse(empty.stdout);
+      assert.equal(report.replay, 'no proofs');
+      if (flags.length) assert.deepEqual(report.requiredObjective, {root, passed:false});
+    }
+    assert.equal(cli('restore', archive, restored).roots[0], root);
+    assert.equal(cli('verify', restored).objectives[0].root, root);
+    const diagnostics = run('doctor');
+    assert.equal(diagnostics.serviceRunning, true);
+    assert.ok(Array.isArray(diagnostics.findings));
+    assert.match(execFileSync(exe, ['doctor', '--human', '--project', project], options), /Service connected/);
     const content = 'One of the consecutive factors n and n+1 is even.';
     const input = JSON.stringify({ op: 'write', kind: 'document', area: 'Parity', content }) + '\n';
     const { id, revision } = JSON.parse(execFileSync(exe, [...agentArgs, '--agent', 'planner'], {

@@ -220,7 +220,7 @@ fn only_replayed_theorems_can_supply_a_trace() -> Result<()> {
 fn verdict_is_derived_from_replay_and_obligations() -> Result<()> {
     let q = json!({"target":"True","definitions":[{"root":"r","id":"d","revision":1,"content":"def x := true"}]});
     let proof = Plan::new(&q, false)?;
-    assert_eq!(proof.pins[0]["root"], "r");
+    assert_eq!(proof.pins[0].root.as_deref(), Some("r"));
     let statement = Plan::new(&json!({"target":"True","statementOnly":true}), false)?;
     for error in [false, true] {
         for gap in [false, true] {
@@ -384,7 +384,7 @@ fn statement_plan_uses_only_the_target_context() -> Result<()> {
     assert!(plan.payload["challenge"].is_null());
     assert!(plan.payload["theorem"].is_null());
     assert_eq!(plan.payload["pieces"].as_array().unwrap().len(), 2);
-    assert_eq!(plan.pins, vec![json!({"id":"input","revision":3})]);
+    assert_eq!(json!(plan.pins), json!([{"id":"input","revision":3}]));
     assert!(plan.local.contains(": Prop := (\nClaim\n)"));
     assert!(!plan.local.contains("sorry"));
     assert!(Plan::new(&json!({"statementOnly":true,"source":"#check Nat"}), false).is_err());
@@ -588,6 +588,14 @@ fn live_lean() -> Result<()> {
         "{timeout:#}"
     );
     live_statements(&mut check)?;
+    // The final proof is valid. Its helper disagrees with its saved statement.
+    let mismatch = check(json!({
+        "target":"True","name":"lastProof","draft":"exact firstProof","mode":"certify",
+        "helpers":[{"id":"@2","revision":1,"content":"theorem firstProof : True := by trivial"}],
+        "references":[{"id":"@2","name":"firstProof","target":"False",
+                       "challenge":"theorem firstProof : False := by sorry"}]
+    }))?;
+    assert_eq!(mismatch["status"], "repair", "{mismatch}");
     let ok =
         check(json!({"target":"∀ n : Nat, n = n","draft":"intro n\nrfl","name":"N.identity"}))?;
     assert_eq!(ok["status"], "checked", "{ok}");

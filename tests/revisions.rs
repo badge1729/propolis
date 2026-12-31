@@ -5,7 +5,7 @@ use serde_json::json;
 use tempfile::tempdir;
 
 #[test]
-fn legacy_navigation_links_round_trip_without_losing_distinct_revisions() -> Result<()> {
+fn unsupported_stored_relationships_cannot_be_silently_rewritten_during_export() -> Result<()> {
     let dir = tempdir()?;
     let w = Workspace::open(dir.path(), false)?;
     w.handle(json!({"op":"open","objective":"Sources"}))?;
@@ -24,21 +24,9 @@ fn legacy_navigation_links_round_trip_without_losing_distinct_revisions() -> Res
         [links.to_string()],
     )?;
     drop(db);
-    let w = Workspace::open(dir.path(), false)?;
-    let read = w.handle(json!({"op":"read","id":"@2","detail":true}))?;
-    let expected = json!([
-        {"root":read["root"],"id":"@1","rel":"related","revision":1,"version":1},
-        {"root":read["root"],"id":"@1","rel":"related","revision":2,"version":2}
-    ]);
-    assert_eq!(read["links"], expected);
-    let edit = w.handle(
-        json!({"op":"write","id":"@2","revision":1,"append":"Conclusion",
-        "links":read["links"],"detail":true}),
-    )?;
-    assert_eq!(edit["links"], expected);
-    let changed = w.handle(json!({"op":"write","id":"@2","revision":2,
-        "removeLinks":[expected[1]],"detail":true}))?;
-    assert_eq!(changed["links"], json!([expected[0]]));
+    let archive = dir.path().join("invalid.prop");
+    assert!(propolis::portable::pack(dir.path(), &archive).is_err());
+    assert!(!archive.exists());
     Ok(())
 }
 
@@ -274,7 +262,7 @@ fn program_pages_survive_a_material_edit_and_restart() -> Result<()> {
 #[test]
 fn frozen_definitions_survive_restoring_their_original_prose() -> Result<()> {
     let dir = tempdir()?;
-    let w = Workspace::open(dir.path(), true)?;
+    let w = Workspace::open(dir.path(), false)?;
     w.handle(json!({"op":"open","objective":"Research"}))?;
     let note = w.handle(json!({"op":"write","content":"Define one"}))?;
     let root = &note["root"];
@@ -285,6 +273,9 @@ fn frozen_definitions_survive_restoring_their_original_prose() -> Result<()> {
     assert_eq!(goal["links"][0]["pinned"], true);
     assert_eq!(goal["links"][0]["revision"], 2);
     assert_eq!(goal["stale"], false);
+    let archive = dir.path().join("frozen.prop");
+    propolis::portable::pack(dir.path(), &archive)?;
+    propolis::portable::restore(&archive, &dir.path().join("copy"))?;
     Ok(())
 }
 

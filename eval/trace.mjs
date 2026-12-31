@@ -1,30 +1,49 @@
 // The trusted adapter observes tool dispatch and replies outside model access.
 // Seed, shutdown and grading run outside this trace.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+
+export class Contamination extends Error {}
 
 const research = new Set([
   'open', 'context', 'search', 'read', 'write', 'run', 'check', 'finalize',
   'export', 'history', 'restore', 'graph', 'events', 'job', 'jobs', 'snapshot',
 ]);
 
-export function activity({ root, trace, usage }, binary, agents) {
+export function activity({ root, trace, usage, answer }, binary, agents) {
   assert.ok(binary ? typeof root === 'string' && root.length : root === null, 'Wrong trial root');
   assert.ok(Array.isArray(trace), 'Missing trusted adapter trace');
   const started = new Set(), attempted = new Set(), reached = new Set();
-  let requests = 0, failures = 0;
+  let requests = 0, failures = 0, artifact = false;
+  const origin = binary ? 'propolis' : 'files';
   for (const event of trace) {
     const { agent, op, ok } = event;
     assert.ok(Number.isInteger(agent) && agent >= 1 && agent <= agents, 'Unknown agent slot');
+    assert.ok(!artifact, 'Events after artifact extraction');
+    if (event.location !== undefined) {
+      assert.ok(started.has(agent), 'Execution before agent start');
+      assert.ok(!Object.hasOwn(event, 'op') && Object.keys(event).length ===
+        (event.sha256 === undefined ? 3 : 4), 'Malformed execution trace');
+      if (event.location !== origin) throw new Contamination('Contaminated execution');
+      if (event.root !== root) throw new Contamination('Wrong investigation');
+      if (event.sha256 !== undefined) {
+        assert.ok(answer != null, 'Unexpected artifact');
+        const digest = createHash('sha256').update(JSON.stringify(answer)).digest('hex');
+        if (event.sha256 !== digest) throw new Contamination('Artifact mismatch');
+        artifact = true;
+      }
+      continue;
+    }
     if (!Object.hasOwn(event, 'op')) {
       assert.ok(Object.keys(event).length === 1 && !started.has(agent), 'Invalid agent start');
       started.add(agent);
       continue;
     }
-    assert.ok(binary, 'Propolis request in files trial');
+    if (!binary) throw new Contamination('Propolis request in files trial');
     assert.ok(started.has(agent), 'Request before agent start');
     assert.ok(typeof op === 'string' && op && typeof ok === 'boolean' &&
       Object.keys(event).length === 4 && Object.hasOwn(event, 'root'), 'Malformed tool trace');
-    assert.ok(event.root === null || event.root === root, 'Wrong investigation');
+    if (event.root !== null && event.root !== root) throw new Contamination('Wrong investigation');
     requests++;
     if (!ok) failures++;
     if (!research.has(op)) continue;
@@ -37,5 +56,5 @@ export function activity({ root, trace, usage }, binary, agents) {
     assert.equal(attempted.size, agents, 'Missing Propolis activity for a treatment agent');
     if (usage) assert.ok(usage.toolCalls > 0, 'Trace contradicts zero tool calls');
   }
-  return { requests, failures, reached: reached.size, complete: !binary || reached.size === agents };
+  return { requests, failures, reached: reached.size, complete: artifact && (!binary || reached.size === agents) };
 }

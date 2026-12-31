@@ -33,10 +33,12 @@
 #![recursion_limit = "256"]
 mod compat;
 pub mod desktop;
+mod evidence;
 pub mod experiment;
 pub mod lean;
 mod model;
 mod plan;
+pub mod portable;
 mod process;
 mod protocol;
 mod publication;
@@ -46,7 +48,7 @@ pub mod transport;
 mod views;
 mod workspace;
 
-pub use model::{Kind, Link, Record};
+pub use model::{Body, Kind, Link, Record, Statement};
 pub use protocol::{demo, guide, schema};
 pub use workspace::Workspace;
 
@@ -55,6 +57,11 @@ pub const WORKSPACE_HINT: &str = "Work entirely in Propolis. Share one project a
 
 /// Optional presentation guidance for agents starting an investigation.
 pub const WRITING_HINT: &str = "Use descriptive titles, Markdown, `$x$` and `$$x$$`. Revise existing documents and reuse work areas. Nest with `Area / Subarea`.";
+
+/// The command line, JSON Lines and MCP return the same actionable error chain.
+pub fn diagnostic(error: anyhow::Error) -> serde_json::Value {
+    serde_json::json!({"status":"error","error":format!("{error:#}")})
+}
 
 /// Content addresses and execution receipts use the same lowercase SHA-256 encoding.
 fn digest(bytes: impl AsRef<[u8]>) -> String {

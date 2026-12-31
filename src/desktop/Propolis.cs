@@ -155,6 +155,38 @@ sealed class Propolis : Form
         catch (Exception error) { Fail(error.Message); }
     }
 
+    // Paths never come from the page. Windows filenames cannot contain tabs.
+    string PickArchive(string request)
+    {
+        if (request == "@import")
+        {
+            using (var open = new OpenFileDialog { Filter = "Propolis archive|*.prop", Title = "Import project", RestoreDirectory = true })
+            {
+                if (open.ShowDialog(this) != DialogResult.OK) return "";
+                var name = Path.GetFileNameWithoutExtension(open.FileName);
+                if (String.IsNullOrWhiteSpace(name) || name == "." || name == "..") name = "Imported project";
+                using (var folder = new FolderBrowserDialog { Description = "Choose a parent folder. Propolis will create a new project folder named " + name + "." })
+                {
+                    if (folder.ShowDialog(this) != DialogResult.OK) return "";
+                    return open.FileName + "\t" + Path.Combine(folder.SelectedPath, name);
+                }
+            }
+        }
+        using (var save = new SaveFileDialog {
+            Filter = "Propolis archive|*.prop", DefaultExt = "prop", RestoreDirectory = true,
+            Title = "Export entire project including all investigations and project sources",
+            FileName = request.Substring("@export\t".Length) + ".prop", OverwritePrompt = false
+        })
+        {
+            while (save.ShowDialog(this) == DialogResult.OK)
+            {
+                if (!File.Exists(save.FileName)) return save.FileName;
+                MessageBox.Show(this, "Choose a new archive name. Existing files are preserved.", "Propolis");
+            }
+            return "";
+        }
+    }
+
     async void ReadPipe()
     {
         try
@@ -165,6 +197,14 @@ sealed class Propolis : Form
                 while ((line = await input.ReadLineAsync()) != null)
                 {
                     if (IsDisposed) return;
+                    if (line == "@import" || line.StartsWith("@export\t", StringComparison.Ordinal))
+                    {
+                        string paths = "";
+                        try { paths = PickArchive(line); }
+                        catch (Exception error) { MessageBox.Show(this, error.Message, "Propolis"); }
+                        output.WriteLine("@picked\t" + paths);
+                        continue;
+                    }
                     if (line == "@activate")
                     {
                         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;

@@ -22,11 +22,13 @@ For the default suite, install rustfmt, Clippy, Python 3 and Node.js 24. Run the
 ./scripts/check.ps1
 ```
 
-The script checks formatting, Clippy, rustdoc, release-mode Rust tests, JavaScript syntax and renderer tests. [CI](.github/workflows/ci.yml) also tests the standalone executable and installer on Linux and Windows. Linux adds live Lean checks, the [evaluation fixtures](eval/README.md), the research example and a desktop asset comparison.
+The script checks formatting, debug tests, JavaScript syntax and renderer tests. Use `-Filter NAME` for a focused Rust library test. CI and `-Full` include Clippy and rustdoc. `-Full` runs release tests with Lean. [CI](.github/workflows/ci.yml) also tests the standalone executable and installer on Linux and Windows. Linux adds live Lean checks, the [evaluation fixtures](eval/README.md), the research example and a desktop asset comparison.
 
 Use disposable projects for tests. Lean and experiments run with your local privileges, even in memory mode.
 
-For storage or installer changes, run `node scripts/test-migration.mjs PATH_TO_0.3.0 PATH_TO_CANDIDATE` with actual release executables. It checks migration, refusal to reopen an upgraded database with the old release, and recovery from the untouched backup.
+Workspace compatibility starts at v0.5.0. Change the creation schema and append an upgrade step together. Exercise failed upgrades and recovery with `cargo test --locked --lib store::schema`.
+
+Keep the [archive fixtures](tests/fixtures) immutable. Add a fixture when the [portable format](docs/prop-format.md) changes. Run `cargo test --locked --test portable` to check historical import, continued editing and round trips. A database migration alone should leave the archive version unchanged.
 
 ### Live Lean checks
 

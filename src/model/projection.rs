@@ -1,20 +1,434 @@
 //! One projection of a saved revision and the evidence that may speak for it.
-use super::{Graph, Kind, Record, Verdict};
-use crate::lean::ProofIdentity;
-use crate::store::{Job, Phase, Store};
+use super::{Graph, Kind, Record};
+use crate::evidence::WorkerResult;
+use crate::evidence::{Conclusion, Conclusions, Resolution};
+use crate::protocol::{Op, Query};
+use crate::store::{Job, Outcome, Phase, Store};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-/// A receipt belongs only to the named subject. Related proofs contribute
-/// verdicts without borrowing that receipt or displacing the selected row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Stale,
+    Active,
+    Replayed,
+    Refuted,
+    Checked,
+    Finished,
+    Saved,
+    NeedsAttention,
+    Open,
+    Conditional,
+    Other,
+}
+
+impl State {
+    pub fn resolved(self) -> bool {
+        matches!(self, Self::Replayed | Self::Refuted)
+    }
+
+    pub fn complete(self) -> bool {
+        self.resolved() || matches!(self, Self::Checked | Self::Finished | Self::Saved)
+    }
+}
+
+impl From<super::Verdict> for State {
+    fn from(verdict: super::Verdict) -> Self {
+        match verdict {
+            super::Verdict::Replayed => Self::Replayed,
+            super::Verdict::Refuted => Self::Refuted,
+            super::Verdict::Conditional => Self::Conditional,
+        }
+    }
+}
+impl From<Outcome> for State {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Checked => Self::Checked,
+            Outcome::Finished => Self::Finished,
+            Outcome::Valid => Self::Other,
+            Outcome::Open => Self::Open,
+            Outcome::Repair
+            | Outcome::Failed
+            | Outcome::Cancelled
+            | Outcome::Superseded
+            | Outcome::Interrupted => Self::NeedsAttention,
+        }
+    }
+}
+
+// Query indexes use typed facts. The wire payload is only for rendering
+// fields selected by the reader, including opaque worker diagnostics.
+#[derive(Clone, PartialEq, serde::Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub(crate) struct ViewPin {
+    pub id: String,
+    pub rel: String,
+    pub revision: Option<i64>,
+    pub version: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+}
+
+#[derive(Default)]
+#[cfg_attr(
+    test,
+    derive(serde::Deserialize),
+    serde(default, rename_all = "camelCase")
+)]
+pub(crate) struct Facts {
+    #[cfg_attr(test, serde(skip))]
+    pub finish: Option<Finish>,
+    pub id: String,
+    pub root: String,
+    pub revision: Option<i64>,
+    pub version: Option<i64>,
+    pub links: Vec<ViewPin>,
+    pub proofs: Vec<String>,
+    #[cfg_attr(test, serde(skip))]
+    pub job: Option<Box<Job>>,
+    pub area: String,
+    pub agent: String,
+    pub tag: String,
+    pub scope: String,
+    pub previously_checked: Option<bool>,
+    pub certified: Option<bool>,
+    pub revised: bool,
+    pub preview: bool,
+    pub signature_truncated: bool,
+    pub has_witness: bool,
+    pub warning: bool,
+    pub validation_failed: bool,
+}
+pub(crate) struct ViewRecord {
+    pub kind: Kind,
+    pub state: State,
+    pub facts: Facts,
+    pub fields: Fields,
+}
+
+// This is the part of a projection needed only for presentation. It has no
+// independent identity, pins or authority to decide how an agent should finish.
+#[derive(Default)]
+pub(crate) struct Fields {
+    pub body: super::Body,
+    title: String,
+    pub content: String,
+    updated: String,
+    pub result: Option<Box<WorkerResult>>,
+    check: Option<Value>,
+    trace: Option<Value>,
+    pub signature: Option<String>,
+    pinned: Option<bool>,
+    status: Option<String>,
+    validation: Option<Outcome>,
+    changed: Vec<crate::store::JobLink>,
+    #[cfg(test)]
+    pub fixture: Option<Value>,
+}
+
 enum Load {
-    Record(Option<Value>),
-    Snapshot { preview: bool },
-    Context { preview: bool },
-    Summary { preview: bool },
-    Verdict,
+    Record(Option<Box<Job>>),
+    Snapshot { traces: bool },
+    Context,
+    Summary,
+}
+
+// Values here are opaque presentation payloads. Only typed states can
+// resolve a statement or authorize a finish suggestion.
+enum Progress<'a> {
+    Draft,
+    Stale(Vec<super::ScopedLink<'a>>),
+    Active(Phase),
+    Completed(Outcome),
+    Proof(Conclusion<'a>),
+}
+
+pub(crate) struct Projected<'a> {
+    pub record: &'a Record,
+    pub preview: bool,
+    progress: Progress<'a>,
+    resolution: Resolution<'a>,
+    pinned: Option<bool>,
+    revised: bool,
+    finish: Option<Finish>,
+    signature: Option<Option<String>>,
+    job: Option<Box<Job>>,
+    result: Option<Box<WorkerResult>>,
+    check: Option<Value>,
+    historical: Option<bool>,
+    trace: Option<Value>,
+    certified: Option<bool>,
+}
+
+impl<'a> Projected<'a> {
+    fn new(record: &'a Record) -> Self {
+        Self {
+            record,
+            preview: false,
+            progress: Progress::Draft,
+            resolution: Resolution::Open,
+            pinned: None,
+            revised: false,
+            finish: None,
+            signature: None,
+            job: None,
+            result: None,
+            check: None,
+            historical: None,
+            trace: None,
+            certified: None,
+        }
+    }
+
+    fn resolve(&mut self, solved: &Conclusions<'a>) {
+        self.resolution = solved.resolve(self.record, self.revised);
+    }
+
+    pub fn render(self) -> Result<Value> {
+        self.into_view()?.render()
+    }
+
+    pub(crate) fn into_view(self) -> Result<ViewRecord> {
+        let kind = self.record.kind();
+        let mut state = match kind {
+            Kind::Statement | Kind::Problem => State::Open,
+            Kind::Definition | Kind::Proof => State::Other,
+            _ => State::Saved,
+        };
+        let r = self.record;
+        let mut facts = Facts {
+            id: r.id.clone(),
+            root: r.root.clone(),
+            revision: Some(r.revision),
+            version: Some(r.version),
+            area: r.area.clone(),
+            agent: r.agent.clone(),
+            tag: r.tag.clone(),
+            scope: r.scope.clone(),
+            links: r
+                .links
+                .iter()
+                .map(|l| ViewPin {
+                    id: l.id.clone(),
+                    rel: l.rel.clone(),
+                    revision: Some(l.revision),
+                    version: Some(l.version),
+                    pinned: r.frozen_input(l),
+                })
+                .collect(),
+            finish: self.finish,
+            previously_checked: self.historical,
+            certified: self.certified,
+            revised: self.revised,
+            job: self.job,
+            preview: self.preview,
+            signature_truncated: matches!(self.signature, Some(None)),
+            has_witness: r.witness().is_some(),
+            ..Default::default()
+        };
+        let mut fields = Fields {
+            body: r.body.clone(),
+            title: r.title.clone(),
+            content: r.content.clone(),
+            updated: r.updated.clone(),
+            signature: self.signature.flatten(),
+            pinned: self.pinned,
+            check: self.check,
+            trace: self.trace,
+            ..Default::default()
+        };
+        if let super::Body::Proof { name, .. } = &mut fields.body {
+            *name = r.lean_name();
+        }
+        if let Some(result) = &self.result {
+            facts.warning = result
+                .diagnostics
+                .get("warning")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        }
+        fields.result = self.result;
+        match self.progress {
+            Progress::Draft => {}
+            Progress::Stale(inputs) => {
+                state = State::Stale;
+                fields.status = Some("stale".into());
+                fields.changed = inputs
+                    .into_iter()
+                    .map(|i| crate::store::JobLink {
+                        root: i.root.into(),
+                        link: i.link.clone(),
+                    })
+                    .collect();
+            }
+            Progress::Active(phase) => {
+                state = State::Active;
+                fields.status = Some(
+                    if phase == Phase::Queued {
+                        "pending"
+                    } else {
+                        phase.name()
+                    }
+                    .into(),
+                );
+            }
+            Progress::Completed(outcome) if self.record.is_goal() => {
+                facts.validation_failed = State::from(outcome) == State::NeedsAttention;
+                fields.validation = Some(outcome)
+            }
+            Progress::Completed(outcome) => {
+                state = outcome.into();
+                fields.status = Some(outcome.name().into());
+            }
+            Progress::Proof(outcome) => {
+                state = outcome.verdict.into();
+                fields.status = Some(outcome.verdict.name().into());
+            }
+        }
+        match self.resolution {
+            Resolution::Open => {}
+            Resolution::Conflict => {
+                state = State::NeedsAttention;
+                fields.status = Some("conflict".into());
+            }
+            Resolution::Resolved(primary, proofs) => {
+                state = primary.verdict.into();
+                fields.status = Some(primary.verdict.name().into());
+                facts.proofs = proofs.into_iter().map(str::to_owned).collect();
+            }
+        }
+        Ok(ViewRecord {
+            kind,
+            state,
+            facts,
+            fields,
+        })
+    }
+}
+
+impl ViewRecord {
+    pub fn render(&self) -> Result<Value> {
+        let f = &self.facts;
+        let d = &self.fields;
+        #[cfg(test)]
+        if let Some(value) = &d.fixture {
+            return Ok(value.clone());
+        }
+        let mut row = serde_json::to_value(&d.body)?;
+        for (key, value) in [
+            ("root", &f.root),
+            ("id", &f.id),
+            ("area", &f.area),
+            ("agent", &f.agent),
+            ("tag", &f.tag),
+            ("scope", &f.scope),
+            ("updated", &d.updated),
+            ("content", &d.content),
+            ("title", &d.title),
+        ] {
+            row[key] = value.clone().into();
+        }
+        row["revision"] = json!(f.revision);
+        row["version"] = json!(f.version);
+        let mut links = serde_json::to_value(&f.links)?;
+        for link in links.as_array_mut().context("Missing links")? {
+            link["root"] = f.root.clone().into();
+        }
+        row["links"] = links;
+        row["stale"] = (self.state == State::Stale).into();
+        row["status"] = d
+            .status
+            .as_deref()
+            .unwrap_or(self.kind.initial_status())
+            .into();
+        for (key, value) in [
+            ("preview", f.preview),
+            ("revised", f.revised),
+            ("signatureTruncated", f.signature_truncated),
+        ] {
+            if value {
+                row[key] = true.into();
+            }
+        }
+        for (key, value) in [
+            ("pinned", d.pinned),
+            ("previouslyChecked", f.previously_checked),
+            ("certified", f.certified),
+        ] {
+            if let Some(flag) = value {
+                row[key] = flag.into();
+            }
+        }
+        if !f.proofs.is_empty() {
+            row["proofs"] = json!(f.proofs);
+        }
+        if !d.changed.is_empty() {
+            row["changedInputs"] = json!(d.changed);
+        }
+        if let Some(validation) = d.validation {
+            row["validation"] = json!(validation);
+        }
+        if let Some(text) = &d.signature {
+            row["signature"] = text.clone().into();
+        }
+        if let Some(job) = &f.job {
+            row["job"] = serde_json::to_value(job)?;
+        }
+        for (key, value) in [
+            ("check", d.check.as_ref()),
+            ("proofTrace", d.trace.as_ref()),
+        ] {
+            if let Some(value) = value {
+                row[key] = value.clone();
+            }
+        }
+        if let Some(receipt) = &d.result {
+            row["result"] = serde_json::to_value(receipt)?;
+        }
+        if let Some(finish) = f.finish {
+            if let Some(message) = finish.message() {
+                row["completion"] = message.into();
+            }
+            if let Some(request) = f.finish_request() {
+                row["finishRequest"] = request;
+            }
+        }
+        Ok(row)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Finish {
+    Review,
+    Finalize,
+    Check,
+}
+impl Finish {
+    pub fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Review => Some(
+                "Review the changed Lean target against the opening question. Only if it is faithful, check the root at its current revision with pin:true before finishing.",
+            ),
+            Self::Finalize => Some(crate::protocol::COMPLETION),
+            Self::Check => None,
+        }
+    }
+}
+impl Facts {
+    pub fn finish_request(&self) -> Option<Value> {
+        let op = match self.finish? {
+            Finish::Review => return None,
+            Finish::Finalize => "finalize",
+            Finish::Check => "check",
+        };
+        let mut request = json!({"op":op,"root":self.root,"id":self.id,"revision":self.revision});
+        if op == "check" {
+            request["certify"] = true.into();
+        }
+        Some(request)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -36,9 +450,9 @@ impl Graph {
     /// into a type, nor load its full attachment just to build a preview.
     fn signature(&self, proof: &Record) -> Result<Option<String>> {
         const LIMIT: usize = 2048;
-        let mut size = proof.name.len();
+        let mut size = proof.name().len();
         for link in proof.links.iter().filter(|l| l.is_claim()) {
-            let formal = &self.current_input(link)?.formal;
+            let formal = self.current_input(link)?.formal();
             size += formal.len();
             if formal == "…" || formal.is_empty() || size > LIMIT {
                 return Ok(None);
@@ -49,32 +463,12 @@ impl Graph {
         Ok((signature.len() <= LIMIT).then_some(signature))
     }
 
-    pub(crate) fn snapshot_rows(
-        &self,
-        db: &Store,
-        session: Option<Live<'_>>,
-        previews: &HashSet<String>,
-    ) -> Result<Vec<Value>> {
-        self.project(
-            db,
-            session,
-            self.records.iter().map(|r| {
-                (
-                    r,
-                    Load::Snapshot {
-                        preview: previews.contains(&r.id),
-                    },
-                )
-            }),
-        )
-    }
-
     pub(crate) fn focus_row(
         &self,
         db: &Store,
         session: Option<(&str, &str)>,
         id: &str,
-    ) -> Result<Value> {
+    ) -> Result<ViewRecord> {
         self.subject_row(db, session, self.get(id)?, None)
     }
 
@@ -83,10 +477,10 @@ impl Graph {
         db: &Store,
         session: Option<(&str, &str)>,
         subject: &Record,
-        receipt: Option<Value>,
-    ) -> Result<Value> {
+        receipt: Option<Job>,
+    ) -> Result<ViewRecord> {
         if let Some(receipt) = &receipt {
-            let job = Job::read(receipt)?;
+            let job = receipt;
             ensure!(
                 !job.scratch
                     && job.root == subject.root
@@ -96,191 +490,143 @@ impl Graph {
                 "Receipt does not belong to this submission"
             );
         }
-        let proofs = self
-            .records
-            .iter()
-            .filter(|r| {
-                subject.is_goal()
-                    && r.kind == Kind::Proof
-                    && r.target().is_some_and(|l| l.id == subject.id)
-                    && !self.stale.contains(&r.id)
-            })
-            .map(|r| (r, Load::Verdict));
-        let selected = std::iter::once((subject, Load::Record(receipt)));
         let resolve = || session.map_or("", |(_, env)| env);
         let live = session.map(|(epoch, _)| Live {
             epoch,
             environment: &resolve,
         });
-        self.project(db, live, selected.chain(proofs))?
-            .pop()
-            .context("Missing record")
+        let mut solved = Conclusions::default();
+        if subject.is_goal()
+            && let Some((epoch, env)) = session
+        {
+            for r in &self.records {
+                if r.kind() == Kind::Proof
+                    && r.target().is_some_and(|l| l.id == subject.id)
+                    && !self.stale.contains(&r.id)
+                    && let Some(outcome) = r.live_proof(db, epoch, env)?
+                {
+                    solved.add(outcome);
+                }
+            }
+        }
+        let mut row = self.project(
+            db,
+            live,
+            subject,
+            Load::Record(receipt.map(Box::new)),
+            &mut None,
+            &mut solved,
+        )?;
+        row.resolve(&solved);
+        row.into_view()
     }
 
-    pub(crate) fn view(
-        &self,
+    pub(crate) fn view<'a>(
+        &'a self,
         db: &Store,
         session: Option<Live<'_>>,
         previews: Option<&HashSet<String>>,
-        focus: Option<&str>,
-    ) -> Result<Vec<Value>> {
-        self.project(
-            db,
-            session,
-            self.records.iter().map(|r| {
-                let load = match (previews, focus) {
-                    (Some(p), None) => Load::Summary {
-                        preview: p.contains(&r.id),
-                    },
-                    (Some(p), Some(id)) if id != r.id => Load::Context {
-                        preview: p.contains(&r.id),
-                    },
-                    _ => Load::Record(None),
-                };
-                (r, load)
-            }),
-        )
+        q: &Query,
+    ) -> Result<Vec<Projected<'a>>> {
+        let mut rows = Vec::with_capacity(self.records.len());
+        let mut objective = None;
+        let mut solved = Conclusions::default();
+        for r in &self.records {
+            let load = match q.op {
+                _ if previews.is_none() => Load::Record(None),
+                Op::Snapshot => Load::Snapshot { traces: !q.compact },
+                Op::Context if q.id.as_deref().unwrap_or(&r.root) == r.id => Load::Record(None),
+                Op::Context => Load::Context,
+                _ => Load::Summary,
+            };
+            let mut row = self.project(db, session, r, load, &mut objective, &mut solved)?;
+            if previews.is_some_and(|p| p.contains(&r.id)) {
+                row.preview = true;
+            }
+            rows.push(row);
+        }
+        for row in &mut rows {
+            row.resolve(&solved);
+        }
+        Ok(rows)
     }
 
     fn project<'a>(
         &self,
         db: &Store,
         session: Option<Live<'_>>,
-        selected: impl IntoIterator<Item = (&'a Record, Load)>,
-    ) -> Result<Vec<Value>> {
-        let mut rows = Vec::new();
-        // Approval belongs to the objective. Read its history at most once
-        // per projection, even if many agents have proposed proofs.
-        let mut objective = None;
-        let mut solved: HashMap<&str, Vec<(&str, Verdict, bool)>> = HashMap::new();
-        for (r, mut load) in selected {
-            let mut v = if matches!(load, Load::Verdict) {
-                json!({})
+        r: &'a Record,
+        mut load: Load,
+        objective: &mut Option<(i64, Objective)>,
+        solved: &mut Conclusions<'a>,
+    ) -> Result<Projected<'a>> {
+        let mut row = Projected::new(r);
+        let detailed = matches!(load, Load::Record(_) | Load::Context);
+        if r.kind() == Kind::Problem {
+            row.pinned = Some(db.sealed(r)?);
+            if detailed {
+                row.offer_finish(db, objective)?;
             } else {
-                r.unchecked()?
-            };
-            if matches!(
-                load,
-                Load::Summary { preview: true }
-                    | Load::Context { preview: true }
-                    | Load::Snapshot { preview: true }
-            ) {
-                v["preview"] = json!(true);
-            }
-            if let Some(result) = &r.legacy_result {
-                v["result"] = result.clone();
-                v["status"] = result["status"].clone();
-            }
-            if r.kind == Kind::Problem {
-                v["pinned"] = json!(db.sealed(r)?);
-                if matches!(load, Load::Record(_) | Load::Context { .. }) {
-                    r.suggest_finish(db, &mut v, &mut objective)?;
-                } else if !db.matches_opening(&r.root, r.version)? {
-                    v["revised"] = json!(true);
-                }
-            }
-            if self.stale.contains(&r.id) {
-                v["stale"] = json!(true);
-                v["status"] = json!("stale");
-                v["changedInputs"] = json!(
-                    r.live_inputs()
-                        .filter(|l| self.stale.contains(&l.id)
-                            || !self.get(&l.id).is_ok_and(|n| n.version == l.version))
-                        .map(|link| r.scoped(link))
-                        .collect::<Vec<_>>()
-                );
-                if matches!(load, Load::Record(_) | Load::Context { .. })
-                    && r.objective_target().is_some()
-                    && self.refresh_order(db, r, None).is_ok()
-                {
-                    r.suggest_finish(db, &mut v, &mut objective)?;
-                }
-                rows.push(v);
-                continue;
-            }
-            if r.kind == Kind::Proof && !matches!(load, Load::Snapshot { .. } | Load::Verdict) {
-                if let Some(signature) = self.signature(r)? {
-                    v["signature"] = signature.into();
-                } else {
-                    v["signatureTruncated"] = json!(true);
-                }
-            }
-            if r.is_lean() || r.kind == Kind::Program {
-                let job = match &mut load {
-                    Load::Record(Some(exact)) => Some(exact.take()),
-                    _ => db.latest(r)?,
-                };
-                if let Some(job) = job {
-                    let current = session
-                        .filter(|s| r.is_lean() && job["epoch"] == s.epoch)
-                        .map(|s| (s.epoch, (s.environment)()));
-                    r.apply_job(db, current, &load, &mut v, job)?;
-                }
-            }
-            if r.kind == Kind::Proof && v["check"]["status"] == "checked" {
-                let (link, verdict) = r.verdict(&mut v["check"]["verification"])?;
-                if verdict != Verdict::Conditional {
-                    solved.entry(&link.id).or_default().push((
-                        &r.id,
-                        verdict,
-                        v["certified"] == true,
-                    ));
-                }
-                v["status"] = json!(verdict);
-            }
-            if !matches!(load, Load::Verdict) {
-                if r.kind == Kind::Proof && matches!(load, Load::Record(_) | Load::Context { .. }) {
-                    r.suggest_finish(db, &mut v, &mut objective)?;
-                }
-                rows.push(v)
+                row.revised = !db.matches_opening(&r.root, r.version)?;
             }
         }
-        for v in &mut rows {
-            let id = v["id"].as_str().context("Missing record ID")?;
-            let Some(proofs) = solved.get(id) else {
-                continue;
-            };
-            let verdict = proofs[0].1;
-            if proofs.iter().any(|(_, other, _)| *other != verdict) {
-                v["status"] = json!("conflict");
-                continue;
+        if self.stale.contains(&r.id) {
+            row.progress = Progress::Stale(
+                r.live_inputs()
+                    .filter(|l| {
+                        self.stale.contains(&l.id)
+                            || !self.get(&l.id).is_ok_and(|n| n.version == l.version)
+                    })
+                    .map(|link| r.scoped(link))
+                    .collect(),
+            );
+            if detailed && r.objective_target().is_some() && self.refresh_order(db, r, None).is_ok()
+            {
+                row.offer_finish(db, objective)?;
             }
-            // Development checks settle local statements. Only a current
-            // certificate for the original question can settle an investigation.
-            let root = v["root"] == id;
-            let ids: Vec<_> = proofs
-                .iter()
-                .filter_map(|&(id, _, certified)| (!root || certified).then_some(id))
-                .collect();
-            if !ids.is_empty() && v["revised"] != true {
-                v["status"] = json!(verdict);
-                v["proofs"] = json!(ids);
+            return Ok(row);
+        }
+        if r.kind() == Kind::Proof && !matches!(load, Load::Snapshot { .. }) {
+            row.signature = Some(self.signature(r)?);
+        }
+        if r.is_lean() || r.kind() == Kind::Program {
+            let job = match &mut load {
+                Load::Record(slot) if slot.is_some() => slot.take().map(|job| *job),
+                _ => db.latest(r)?,
+            };
+            if let Some(job) = job {
+                row.apply_job(db, session, &load, job)?;
             }
         }
-        Ok(rows)
+        if let Progress::Proof(outcome) = row.progress {
+            solved.add(outcome);
+        }
+        if detailed && r.kind() == Kind::Proof {
+            row.offer_finish(db, objective)?;
+        }
+        Ok(row)
     }
 }
-impl Record {
-    /// A saved draft can go straight to certification. Never suggest it for a
-    /// helper, an implication, or a different formal question.
-    pub(crate) fn offer_finish(&self, db: &Store, row: &mut Value) -> Result<()> {
-        self.suggest_finish(db, row, &mut None)
-    }
 
-    fn suggest_finish(
-        &self,
-        db: &Store,
-        row: &mut Value,
-        cached: &mut Option<(i64, Objective)>,
-    ) -> Result<()> {
-        let version = if self.kind == Kind::Problem {
-            self.version
-        } else if let Some(target) = self.objective_target()
-            && matches!(
-                row["status"].as_str(),
-                Some("unchecked" | "replayed" | "refuted" | "stale")
-            )
-            && row["certified"] != true
+impl Record {
+    pub(crate) fn draft_reply(&self, db: &Store) -> Result<Value> {
+        let mut row = Projected::new(self);
+        row.offer_finish(db, &mut None)?;
+        row.render()
+    }
+}
+
+impl Projected<'_> {
+    fn offer_finish(&mut self, db: &Store, cached: &mut Option<(i64, Objective)>) -> Result<()> {
+        let r = self.record;
+        let version = if r.kind() == Kind::Problem {
+            r.version
+        } else if let Some(target) = r.objective_target()
+            && match self.progress {
+                Progress::Draft | Progress::Stale(_) => true,
+                Progress::Proof(proof) => !proof.certified,
+                _ => false,
+            }
         {
             target.version
         } else {
@@ -289,10 +635,10 @@ impl Record {
         let decision = match *cached {
             Some((v, decision)) if v == version => decision,
             _ => {
-                let decision = if !db.matches_opening(&self.root, version)? {
+                let decision = if !db.matches_opening(&r.root, version)? {
                     Objective::Different
-                } else if (self.kind == Kind::Proof || !self.formal.is_empty())
-                    && db.accepted_objective(&self.root, version)?.is_none()
+                } else if (r.kind() == Kind::Proof || !r.formal().is_empty())
+                    && db.accepted_objective(&r.root, version)?.is_none()
                 {
                     Objective::NeedsReview
                 } else {
@@ -303,22 +649,14 @@ impl Record {
             }
         };
         match decision {
-            Objective::Different if self.kind == Kind::Problem => row["revised"] = json!(true),
-            Objective::NeedsReview => {
-                row["completion"] = json!(
-                    "Review the changed Lean target against the opening question. Only if it is faithful, check the root at its current revision with pin:true before finishing."
-                );
-            }
-            Objective::Accepted if self.kind == Kind::Proof => {
-                let mut request =
-                    json!({"op":"finalize","root":self.root,"id":self.id,"revision":self.revision});
-                if !db.persistent() {
-                    request["op"] = json!("check");
-                    request["certify"] = json!(true);
+            Objective::Different if r.kind() == Kind::Problem => self.revised = true,
+            Objective::NeedsReview => self.finish = Some(Finish::Review),
+            Objective::Accepted if r.kind() == Kind::Proof => {
+                self.finish = Some(if db.persistent() {
+                    Finish::Finalize
                 } else {
-                    row["completion"] = json!(crate::protocol::COMPLETION);
-                }
-                row["finishRequest"] = request;
+                    Finish::Check
+                })
             }
             _ => {}
         }
@@ -326,211 +664,126 @@ impl Record {
     }
 
     fn apply_job(
-        &self,
+        &mut self,
         db: &Store,
-        session: Option<(&str, &str)>,
+        session: Option<Live<'_>>,
         load: &Load,
-        v: &mut Value,
-        mut j: Value,
+        mut raw: Job,
     ) -> Result<()> {
-        let program = self.kind == Kind::Program;
-        if !program
-            && session.is_none_or(|(epoch, env)| {
-                env.is_empty() || j["epoch"] != epoch || j["environment"] != env
-            })
-        {
-            v["previouslyChecked"] = json!(j["outcome"] == "checked");
-            // A saved project can explain a past proof without granting
-            // it a live verdict in a different compiler environment.
-            if matches!(load, Load::Snapshot { .. })
-                && self.kind == Kind::Proof
-                && v["previouslyChecked"] == true
-                && let Ok(Some(job)) = db.latest_result(self)
-                && let Some(trace) = job["result"].get("proofTrace")
-                && let Some(env) = job["environment"].as_str()
-                && ProofIdentity::checked(self, &job["result"], env).is_ok()
+        let r = self.record;
+        let output = raw.result.take();
+        let job = &raw;
+        let program = r.kind() == Kind::Program;
+        let current = session
+            .filter(|s| !program && job.epoch.as_deref() == Some(s.epoch))
+            .map(|s| (s.epoch, (s.environment)()))
+            .filter(|(epoch, env)| job.current(epoch, env));
+        if !program && current.is_none() {
+            self.historical = Some(job.checked());
+            if matches!(load, Load::Snapshot { traces: true } | Load::Record(_))
+                && r.kind() == Kind::Proof
+                && job.checked()
+                && let Ok(Some(mut old)) = db.latest_result(r)
+                && let Some(env) = job.environment.as_deref()
+                && let Ok(check) = old.take_result()
+                && let Some(mode) = job.mode
+                && check.validated(r, env, mode).is_ok()
+                && let Some(mut trace) = check.proof_trace
             {
-                v["proofTrace"] = trace.clone();
-                v["proofTrace"]["historical"] = json!(true);
+                trace["historical"] = true.into();
+                self.trace = Some(trace);
             }
             return Ok(());
         }
-        let output = j.as_object_mut().and_then(|fields| fields.remove("result"));
-        v["job"] = j;
-        let j = &v["job"];
-        let status = Job::read(j)?.status;
-        if status.active() {
-            v["status"] = if status == Phase::Queued {
-                json!("pending")
-            } else {
-                json!(status)
-            };
-            return Ok(());
-        }
-        // Unfocused browser rows only need program outcome. Retrieve the
-        // full payload for read/search and whenever evaluating Lean evidence.
-        if !matches!(load, Load::Record(_)) && program && j["outcome"].is_string() {
-            let outcome = j["outcome"].clone();
-            v["status"] = outcome.clone();
-            v["result"] = json!({"status":outcome});
-            v["preview"] = json!(true);
-            return Ok(());
-        }
-        let mut result = match output {
-            Some(result) => result,
-            None => db.job(j["id"].as_str().context("Missing job ID")?, false)?["result"].take(),
-        };
-        if self.is_goal() {
-            // A valid proposition can still be false.
-            v["validation"] = result["status"].clone();
+        let full = matches!(load, Load::Record(_));
+        if job.status.active() {
+            self.progress = Progress::Active(job.status);
+        } else if !full
+            && program
+            && let Some(outcome) = job.outcome
+        {
+            self.progress = Progress::Completed(outcome);
+            self.result = Some(Box::new(WorkerResult::terminal(outcome, None)));
+            self.preview = true;
         } else {
-            v["status"] = result["status"].clone();
-        }
-        if program {
-            v["result"] = result;
-            return Ok(());
-        }
-        if self.kind == Kind::Proof && result["status"] == "checked" {
-            let (epoch, env) = session.context("Missing verifier session")?;
-            let identity = ProofIdentity::checked(self, &result, env)?;
-            let fresh = result["verification"]["freshReplay"] == true;
-            ensure!(
-                fresh == (v["job"]["mode"] == "certify"),
-                "Verification mode mismatch"
-            );
-            if self.objective_target().is_some()
-                || !matches!(load, Load::Summary { .. } | Load::Verdict)
-            {
-                if !fresh
-                    && let Some(mut cert) = self.verified_certificate(db, epoch, env)?
-                    && identity == ProofIdentity::deserialize(&cert["result"]["verification"])?
-                {
-                    result["verification"] = cert["result"]["verification"].take();
-                    if matches!(load, Load::Snapshot { .. })
-                        && let Some(trace) = cert["result"].get_mut("proofTrace")
-                    {
-                        result["proofTrace"] = trace.take();
-                    }
-                    result["certificateJob"] = cert["id"].take();
-                }
-                v["certified"] = json!(result["verification"]["freshReplay"] == true);
-                if v["certified"] == true
-                    && let Some(link) = self.objective_target()
-                {
-                    db.require_accepted_objective(&self.root, link.version)?;
-                    db.verify_objective(
-                        &self.root,
-                        link.version,
-                        result["verification"]["objectiveHash"]
-                            .as_str()
-                            .context("Missing certified objective")?,
+            let result = match output {
+                Some(result) => *result,
+                None => db.job(&job.id, false)?.take_result()?,
+            };
+            if program {
+                self.progress = Progress::Completed(result.status);
+                self.result = Some(Box::new(result));
+            } else {
+                let mut check = result;
+                self.progress = Progress::Completed(check.status);
+                if r.kind() == Kind::Proof && check.status == Outcome::Checked {
+                    let (epoch, env) = current.context("Missing verifier session")?;
+                    let detail = r.objective_target().is_some() || !matches!(load, Load::Summary);
+                    let evidence = r.evaluate(
+                        db,
+                        epoch,
+                        env,
+                        job.mode.context("Missing Lean mode")?,
+                        &mut check,
+                        detail,
                     )?;
+                    if detail {
+                        self.certified = Some(evidence.certified);
+                    }
+                    if matches!(load, Load::Snapshot { traces: true }) {
+                        self.trace = check.proof_trace.take();
+                    }
+                    self.progress = Progress::Proof(evidence);
                 }
-                if matches!(load, Load::Snapshot { .. })
-                    && let Some(trace) = result.get_mut("proofTrace")
-                {
-                    v["proofTrace"] = trace.take();
-                }
+                self.preview = !full;
+                let claim = if let Progress::Proof(proof) = self.progress {
+                    Some(proof.claim())
+                } else {
+                    None
+                };
+                self.check = Some(check.render(load, claim)?);
             }
         }
-        if !matches!(load, Load::Record(_))
-            && let Some(fields) = result.as_object_mut()
-        {
-            // Summaries still validate the payload before conferring status.
-            // Keep only the diagnostics needed by search and context.
-            fields.retain(|key, _| {
-                matches!(
-                    key.as_str(),
-                    "status" | "error" | "errors" | "goals" | "gaps"
-                ) || match load {
-                    Load::Summary { .. } => matches!(key.as_str(), "exports" | "warnings" | "info"),
-                    Load::Context { .. } => matches!(key.as_str(), "verification" | "delta"),
-                    Load::Snapshot { .. } | Load::Verdict => false,
-                    Load::Record(_) => unreachable!(),
-                }
-            });
-            v["preview"] = json!(true);
-        }
-        v["check"] = result;
+        self.job = Some(Box::new(raw));
         Ok(())
     }
 }
 
-impl<'a> ProofIdentity<'a> {
-    fn checked(proof: &Record, check: &'a Value, env: &str) -> Result<Self> {
-        let receipt = &check["verification"];
-        let identity = Self::deserialize(receipt).context("Missing theorem identity")?;
-        let source = check["source"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .context("Missing proof source")?;
-        ensure!(
-            proof.kind == Kind::Proof
-                && check["status"] == "checked"
-                && receipt["kernelReplay"] == true
-                && identity.environment == env
-                && identity.theorem == proof.lean_name()
-                && !identity.target_hash.is_empty()
-                && identity.source_hash == crate::digest(source)
-                && identity.objective_hash.is_some() == proof.objective_target().is_some(),
-            "Verification mismatch. Certify again."
-        );
-        Ok(identity)
+impl WorkerResult {
+    fn render(mut self, load: &Load, mut claim: Option<crate::evidence::Claim>) -> Result<Value> {
+        let detailed = matches!(load, Load::Record(_) | Load::Context);
+        if let Some(v) = self.verification.as_mut()
+            && detailed
+        {
+            v.claim = claim.take();
+        } else if !detailed {
+            self.verification = None;
+        }
+        if matches!(load, Load::Record(_)) {
+            return Ok(serde_json::to_value(self)?);
+        }
+        // A list should never serialize the full proof source or job inputs.
+        let mut result = json!({"status":self.status});
+        if let Some(error) = self.error {
+            result["error"] = error.into();
+        }
+        for (key, value) in self.diagnostics {
+            if matches!(key.as_str(), "error" | "errors" | "goals" | "gaps")
+                || match load {
+                    Load::Summary => matches!(key.as_str(), "exports" | "warnings" | "info"),
+                    Load::Context => key == "delta",
+                    _ => false,
+                }
+            {
+                result[key] = value;
+            }
+        }
+        if let Some(receipt) = self.verification {
+            result["verification"] = serde_json::to_value(receipt)?;
+        }
+        if !detailed && let Some(claim) = claim {
+            result["verification"] = json!(claim);
+        }
+        Ok(result)
     }
-}
-
-impl Record {
-    /// Publication and inheritance of a stronger certificate share a single
-    /// check, including the theorem name, kernel replay and exact source.
-    pub(crate) fn verified_certificate(
-        &self,
-        db: &Store,
-        epoch: &str,
-        env: &str,
-    ) -> Result<Option<Value>> {
-        let Some(cert) = db.certificate(self, epoch, env)? else {
-            return Ok(None);
-        };
-        ProofIdentity::checked(self, &cert["result"], env)?;
-        ensure!(
-            cert["result"]["verification"]["freshReplay"] == true,
-            "Missing fresh replay"
-        );
-        Ok(Some(cert))
-    }
-}
-
-#[test]
-fn theorem_identity_is_independent_of_diagnostic_metadata() -> Result<()> {
-    let proof = Record {
-        kind: Kind::Proof,
-        name: "exampleProof".into(),
-        ..Default::default()
-    };
-    let source = "theorem exampleProof : True := by trivial";
-    let checked = json!({"source":source,"status":"checked","verification":{
-        "kernelReplay":true, "environment":"e", "theorem":"exampleProof",
-        "targetHash":"goal", "sourceHash":crate::digest(source)
-    }});
-    let key = ProofIdentity::checked(&proof, &checked, "e")?;
-    for (field, value) in [
-        ("/source", json!("theorem other : True := by trivial")),
-        ("/status", json!("repair")),
-        ("/verification/kernelReplay", json!(false)),
-        ("/verification/environment", json!("other")),
-        ("/verification/theorem", json!("other")),
-        ("/verification/sourceHash", json!("other")),
-        ("/verification/targetHash", json!("other")),
-    ] {
-        let mut changed = checked.clone();
-        *changed.pointer_mut(field).unwrap() = value;
-        assert!(
-            !ProofIdentity::checked(&proof, &changed, "e").is_ok_and(|v| v == key),
-            "{field}"
-        );
-    }
-    let mut same = checked.clone();
-    same["elapsedMs"] = json!(97);
-    assert!(ProofIdentity::checked(&proof, &same, "e")? == key);
-    Ok(())
 }

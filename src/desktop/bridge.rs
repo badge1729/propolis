@@ -26,6 +26,8 @@ fn project_name(path: &Path) -> String {
 #[derive(Clone, Copy, Debug)]
 struct Cursor {
     sequence: u64,
+    guard: Option<[u8; 32]>,
+    refresh: bool,
     live: bool,
 }
 
@@ -34,6 +36,10 @@ impl Cursor {
         Some(Self {
             sequence: frame["events"].as_array()?.last()?["seq"].as_u64()?,
             live: frame["saved"] != true,
+            guard: frame["pageGuard"]
+                .as_str()
+                .and_then(|s| hex::decode(s).ok()?.try_into().ok()),
+            refresh: false,
         })
     }
 }
@@ -49,7 +55,7 @@ struct Target {
 impl Target {
     fn read(&self, cursor: Option<Cursor>) -> Result<Option<Value>> {
         if self.live
-            && let Ok(frame) = self.live_frame(cursor.filter(|c| c.live).map(|c| c.sequence))
+            && let Ok(frame) = self.live_frame(cursor.filter(|c| c.live))
         {
             return Ok(frame);
         }
@@ -58,25 +64,35 @@ impl Target {
         let mut frame = Store::observed_snapshot(&self.project, &self.root, since)?;
         if let Some(data) = &mut frame {
             data["saved"] = json!(true);
+            data["liveUnavailable"] = json!(self.live);
         }
         Ok(frame)
     }
 
-    fn live_frame(&self, cursor: Option<u64>) -> Result<Option<Value>> {
-        // Avoid serializing the entire investigation and rescanning its
-        // Lean project on every tick. A periodic full read also notices
-        // source edits made outside Propolis, which have no event.
-        if let Some(since) = cursor {
-            let delta = transport::observe(
-                &self.project,
-                json!({"op":"events", "root":self.root, "since":since, "limit":1, "waitMs":1500}),
-            )?;
-            if delta["events"].as_array().is_some_and(Vec::is_empty) {
-                return Ok(None);
+    fn live_frame(&self, cursor: Option<Cursor>) -> Result<Option<Value>> {
+        let mut request = json!({"op":"snapshot","root":self.root,"compact":true});
+        if let Some(c) = cursor {
+            if !c.refresh {
+                let delta = transport::observe(
+                    &self.project,
+                    json!({"op":"events", "root":self.root, "since":c.sequence, "limit":1, "waitMs":1500}),
+                )?;
+                if delta["events"].as_array().is_some_and(Vec::is_empty) {
+                    return Ok(None);
+                }
+            }
+            if let Some(guard) = c.guard {
+                request["pageGuard"] = hex::encode(guard).into();
+                request["since"] = c.sequence.into();
             }
         }
-        let request = json!({"op":"snapshot","root":self.root});
         let mut data = transport::observe(&self.project, request)?;
+        if data["unchanged"] == true {
+            return Ok(None);
+        }
+        if data["document"].is_object() {
+            return Ok(Some(data));
+        }
         ensure!(
             data["root"] == self.root && data["records"].is_array(),
             "Requested investigation unavailable"
@@ -108,9 +124,6 @@ enum Lookup {
 // Do not forward generated Lean source, project paths or the job spec.
 // Keep only the fields used to render the selected document and its evidence.
 fn document(mut row: Value) -> Value {
-    if !row["result"].is_object() && row["legacy_result"].is_object() {
-        row["result"] = row["legacy_result"].take();
-    }
     let mut keep = |path: &str, fields: &str| {
         if let Some(object) = row.pointer_mut(path).and_then(Value::as_object_mut) {
             object.retain(|key, _| {
@@ -123,12 +136,12 @@ fn document(mut row: Value) -> Value {
     keep(
         "",
         "id revision job status content formal modules proposition scope witness result check \
-         title kind tag agent area language updated links",
+         title kind tag agent area language updated links objectiveReview previouslyChecked proofTrace",
     );
     keep("/job", "id status");
     keep(
         "/check",
-        "revision error errors gaps goals warnings info reason exports elapsedMs verification",
+        "revision error errors gaps goals warnings info reason exports elapsedMs verification proofTrace",
     );
     keep(
         "/result",
@@ -232,7 +245,8 @@ impl Catalog {
             };
             let summary = json!({
                 "selector":target.selector, "project":label,
-                "title":row["title"], "agent":row["agent"], "updated":row["updated"]
+                "title":row["title"], "agent":row["agent"], "updated":row["updated"],
+                "files":row["files"]
             });
             group.push(Entry { target, summary });
         }
@@ -364,6 +378,10 @@ fn discover(base: &Path, paths: &mut BTreeSet<PathBuf>) {
 }
 
 enum Message {
+    Export(String),
+    Import,
+    Picked(String),
+    Transferred(Result<String>),
     Observe(String),
     Pause,
     Sessions,
@@ -376,6 +394,13 @@ enum Message {
 
 fn receive(input: impl Read, send: Sender<Message>) {
     for line in BufReader::new(input).lines().map_while(Result::ok) {
+        // Native dialog replies are outside the WebView JSON protocol.
+        if let Some(paths) = line.strip_prefix("@picked\t") {
+            if send.send(Message::Picked(paths.into())).is_err() {
+                return;
+            }
+            continue;
+        }
         if line.len() > 8192 {
             continue;
         }
@@ -383,6 +408,8 @@ fn receive(input: impl Read, send: Sender<Message>) {
             continue;
         };
         let message = match (q["type"].as_str(), q["root"].as_str()) {
+            (Some("export"), Some(key)) => Message::Export(key.into()),
+            (Some("import"), _) => Message::Import,
             (Some("observe"), Some(root)) => Message::Observe(root.into()),
             (Some("pause"), _) => Message::Pause,
             (Some("sessions"), _) => Message::Sessions,
@@ -424,6 +451,40 @@ pub(super) fn mark_shown(activation: &Path) -> Result<()> {
     transport::publish(&activation.with_extension("shown"), b"")
 }
 
+enum Transfer {
+    Export(PathBuf),
+    Import,
+}
+
+impl Transfer {
+    fn run(self, paths: &str) -> Result<String> {
+        match self {
+            Self::Export(project) => {
+                crate::portable::pack(&project, Path::new(paths))?;
+                Ok("Project exported.".into())
+            }
+            Self::Import => {
+                let (file, dest) = paths
+                    .split_once('\t')
+                    .ok_or_else(|| anyhow::anyhow!("Missing destination"))?;
+                let dest = Path::new(dest);
+                crate::portable::restore(Path::new(file), dest)?;
+                if std::env::current_exe()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|exe| transport::catalog::remember(&exe, dest))
+                    .is_err()
+                {
+                    return Ok(format!(
+                        "Restored {}. Open the project manually because the recent list could not be updated.",
+                        project_name(dest)
+                    ));
+                }
+                Ok(format!("Imported {}.", project_name(dest)))
+            }
+        }
+    }
+}
+
 pub(super) fn monitor(
     mut project: PathBuf,
     mut library: Option<PathBuf>,
@@ -436,7 +497,7 @@ pub(super) fn monitor(
     let reader = send.clone();
     thread::spawn(move || receive(input, reader));
 
-    let (mut root, mut last) = (String::new(), String::new());
+    let (mut root, mut last) = (String::new(), Value::Null);
     let (mut paused, mut generation, mut need_sessions) = (true, 0u64, false);
     let (mut scanning, mut fetching) = (false, false);
     let (mut next_scan, mut next_frame) = (Instant::now(), Instant::now());
@@ -450,6 +511,8 @@ pub(super) fn monitor(
     // frame arrives. Until then all clicks still belong to the old frame.
     let mut displayed: Option<(Target, bool)> = None;
     let mut ready = activation;
+    let mut dialog = None;
+    let mut transferring = false;
     let mut busy = false;
     let mut pending: [Option<Lookup>; 2] = [None, None];
     loop {
@@ -470,7 +533,7 @@ pub(super) fn monitor(
                 fetching = false;
                 pending = [None, None];
                 root.clear();
-                last.clear();
+                last = Value::Null;
                 paused = false;
                 next_frame = now;
                 next_scan = now;
@@ -494,11 +557,15 @@ pub(super) fn monitor(
                 let _ = channel.send(Message::Catalog(catalog, index));
             });
         }
-        if !paused && !fetching && now >= next_frame && catalog.is_some() {
+        if !paused && root != "home" && !fetching && now >= next_frame && catalog.is_some() {
             fetching = true;
             if let Some(current) = target.clone() {
                 let channel = send.clone();
-                let since = if now < recheck { cursor } else { None };
+                let refresh = now >= recheck;
+                if refresh {
+                    recheck = now + Duration::from_secs(6);
+                }
+                let since = cursor.map(|c| Cursor { refresh, ..c });
                 thread::spawn(move || {
                     let _ = channel.send(Message::Frame(generation, current.read(since)));
                 });
@@ -527,7 +594,7 @@ pub(super) fn monitor(
             if !scanning {
                 delay = delay.min(next_scan.saturating_duration_since(now));
             }
-            if !fetching && catalog.is_some() {
+            if root != "home" && !fetching && catalog.is_some() {
                 delay = delay.min(next_frame.saturating_duration_since(now));
             }
         }
@@ -541,30 +608,80 @@ pub(super) fn monitor(
                 generation += 1;
                 fetching = false;
             }
-            Message::Observe(selected) => {
+            Message::Observe(mut selected) => {
                 // The first observe is the renderer's startup handshake.
                 // Failed extraction, process creation and WebView2 startup
                 // must leave a later automatic launch free to retry.
                 if let Some(path) = ready.take() {
                     mark_shown(path)?;
+                    if !launch.0 && launch.1.is_none() && library.is_none() && selected.is_empty() {
+                        selected = "home".into();
+                        writeln!(output, "{{\"type\":\"home\"}}")?;
+                        output.flush()?;
+                    }
                 }
                 if root != selected {
                     target = None;
-                    cursor = None;
                     pending = [None, None];
                 }
+                cursor = None;
                 root = selected;
                 target = catalog
                     .as_ref()
                     .and_then(|c| c.select(&project, launch, &root, target.as_ref()));
                 generation += 1;
-                last.clear();
+                last = Value::Null;
                 next_frame = Instant::now();
                 recheck = next_frame;
                 paused = false;
                 fetching = false;
             }
             Message::Sessions => need_sessions = true,
+            Message::Export(_) | Message::Import if transferring || dialog.is_some() => continue,
+            Message::Export(key) => {
+                let Some(entry) = catalog.as_ref().and_then(|c| {
+                    c.sessions
+                        .iter()
+                        .chain(&c.saved)
+                        .find(|e| e.target.selector == key)
+                }) else {
+                    writeln!(
+                        output,
+                        "{{\"type\":\"transfer\",\"message\":\"Session unavailable. Refresh and retry.\"}}"
+                    )?;
+                    output.flush()?;
+                    continue;
+                };
+                let path = &entry.target.project;
+                writeln!(output, "@export\t{}", project_name(path))?;
+                output.flush()?;
+                dialog = Some(Transfer::Export(path.clone()));
+            }
+            Message::Import => {
+                writeln!(output, "@import")?;
+                output.flush()?;
+                dialog = Some(Transfer::Import);
+            }
+            Message::Picked(paths) => {
+                let Some(job) = dialog.take() else { continue };
+                transferring = true;
+                let channel = send.clone();
+                thread::spawn(move || {
+                    let result = if paths.is_empty() {
+                        Ok(String::new())
+                    } else {
+                        job.run(&paths)
+                    };
+                    let _ = channel.send(Message::Transferred(result));
+                });
+            }
+            Message::Transferred(result) => {
+                transferring = false;
+                need_sessions = true;
+                let message = result.unwrap_or_else(|err| format!("{err:#}"));
+                writeln!(output, "{}", json!({"type":"transfer","message":message}))?;
+                output.flush()?;
+            }
             Message::Lookup(query) => {
                 let slot = usize::from(matches!(query, Lookup::Search { .. }));
                 pending[slot] = Some(query);
@@ -623,7 +740,14 @@ pub(super) fn monitor(
                 let c = catalog.as_ref().expect("frames use a ready catalog");
                 let unavailable =
                     result.is_err() || target.is_none() && (!root.is_empty() || c.local_error);
-                let data = result.ok().flatten().unwrap_or(Value::Null);
+                let mut data = result.ok().flatten().unwrap_or(Value::Null);
+                if data["document"].is_object() {
+                    let Some(guard) = cursor.and_then(|c| c.guard) else {
+                        cursor = None;
+                        continue;
+                    };
+                    data["baseGuard"] = hex::encode(guard).into();
+                }
                 cursor = Cursor::from_frame(&data);
                 recheck = Instant::now() + Duration::from_secs(6);
                 let observed = target
@@ -634,12 +758,11 @@ pub(super) fn monitor(
                     "selector":target.as_ref().map(|t| &t.selector),
                     "observedProject":observed,"unavailable":unavailable});
                 message["data"] = data;
-                let frame = message.to_string();
-                if frame != last {
-                    writeln!(output, "{frame}")?;
+                if message != last {
+                    writeln!(output, "{message}")?;
                     output.flush()?;
                     displayed = target.clone().map(|t| (t, cursor.is_some_and(|c| c.live)));
-                    last = frame;
+                    last = message;
                 }
             }
             Message::Frame(..) => {}
@@ -705,7 +828,7 @@ mod tests {
                     revision: 1,
                     version: 1,
                     title: project_name(path),
-                    kind: "problem".into(),
+                    body: crate::Body::from(crate::Kind::from("problem")),
                     updated: "2026-01-01".into(),
                     ..Default::default()
                 },
@@ -719,7 +842,7 @@ mod tests {
             revision: 1,
             version: 1,
             title: "update".into(),
-            kind: "note".into(),
+            body: crate::Body::from(crate::Kind::from("note")),
             updated: "2026-01-02".into(),
             ..Default::default()
         };
@@ -728,6 +851,7 @@ mod tests {
             Inventory::default().inspect(p, true)
         });
         assert_eq!(catalog.saved.len(), 2);
+        assert_eq!(catalog.saved[0].summary["files"], 2);
         let target = catalog.select(&local, (false, None), "", None).unwrap();
         assert_eq!(target.project, latest);
         let other = &catalog.saved[1].summary["selector"];
@@ -806,7 +930,25 @@ mod tests {
             .unwrap();
         assert_eq!(target.project, project);
         assert_eq!(target.root, opened["root"]);
-        let live = Cursor::from_frame(&target.read(None)?.unwrap()).unwrap();
+        let mut frame = target.read(None)?.unwrap();
+        for request in [
+            json!({"op":"write","root":target.root,"content":"First"}),
+            json!({"op":"write","root":target.root,"content":"Second","id":"@1","revision":1}),
+        ] {
+            let mut c = Cursor::from_frame(&frame).unwrap();
+            c.refresh = true;
+            assert!(target.read(Some(c))?.is_none());
+            transport::request(&project, request)?;
+            let delta = target.read(Some(c))?.unwrap();
+            assert_eq!(delta["since"], c.sequence);
+            frame = target.read(None)?.unwrap();
+            assert_eq!(
+                delta["document"],
+                *frame["records"].as_array().unwrap().last().unwrap()
+            );
+            assert_eq!(delta["pageGuard"], frame["pageGuard"]);
+        }
+        let live = Cursor::from_frame(&frame).unwrap();
         assert!(live.live);
         transport::stop(&project)?;
         server.join().unwrap()?;
@@ -911,7 +1053,7 @@ mod tests {
                     version: 1,
                     revision: 1,
                     title: "Shared title".into(),
-                    kind: "problem".into(),
+                    body: crate::Body::from(crate::Kind::from("problem")),
                     ..Default::default()
                 },
                 "start",
@@ -950,7 +1092,7 @@ mod tests {
         let data = document(json!({
             "content":"exact h", "job":{"id":"one","status":"finished","project":"private"},
             "check":{"source":"generated", "localSource":"combined", "goals":["P"]},
-            "legacy_result":{"output":"case","environment":{"os":"Windows","executable":"private","project":"private"}}
+            "result":{"output":"case","environment":{"os":"Windows","executable":"private","project":"private"}}
         }));
         assert_eq!(
             data,
@@ -975,6 +1117,25 @@ mod tests {
             serde_json::from_value::<Lookup>(request).unwrap().request(),
             2
         );
+    }
+
+    #[test]
+    fn only_native_dialog_replies_supply_archive_paths() {
+        let (send, events) = channel();
+        let input = concat!(
+            "{\"type\":\"export\",\"root\":\"key:id\",\"path\":\"ignored.prop\"}\n",
+            "{\"type\":\"picked\",\"path\":\"ignored.prop\"}\n",
+            "\"@picked\\tignored.prop\"\n",
+            "@picked\tchosen.prop\n",
+            "{\"type\":\"import\"}\n",
+            "@picked\t\n",
+        );
+        receive(input.as_bytes(), send);
+        assert!(matches!(events.recv(),Ok(Message::Export(s)) if s=="key:id"));
+        assert!(matches!(events.recv(),Ok(Message::Picked(s)) if s=="chosen.prop"));
+        assert!(matches!(events.recv(), Ok(Message::Import)));
+        assert!(matches!(events.recv(),Ok(Message::Picked(s)) if s.is_empty()));
+        assert!(matches!(events.recv(), Ok(Message::Closed)));
     }
 
     #[test]

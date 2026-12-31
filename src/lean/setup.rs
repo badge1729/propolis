@@ -115,11 +115,28 @@ pub fn setup(project: &Path) -> Result<Value> {
     if command(&pin, true).is_err() {
         install_elan(&deadline)?;
     }
-    let mut cmd = command(&pin, true)?;
+    version(project, pin, true, &deadline)
+}
+
+/// Check the selected compiler without installing anything.
+pub fn probe(project: &Path) -> Result<Value> {
+    version(
+        project,
+        toolchain(project)?,
+        false,
+        &Deadline {
+            phase: crate::process::Phase::Setup,
+            cancel: &AtomicBool::new(false),
+            end: Instant::now() + Duration::from_secs(10),
+        },
+    )
+}
+fn version(project: &Path, pin: String, install: bool, deadline: &Deadline) -> Result<Value> {
+    let mut cmd = command(&pin, install)?;
     cmd.current_dir(project)
         .env("ELAN_TOOLCHAIN", &pin)
         .arg("--version");
-    let output = capture(cmd, &deadline).with_context(|| format!("Preparing {pin}"))?;
+    let output = capture(cmd, deadline).with_context(|| format!("Preparing {pin}"))?;
     let version = output
         .split_once("Lean (version ")
         .and_then(|(_, tail)| tail.split([',', ')']).next())

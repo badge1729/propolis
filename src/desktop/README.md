@@ -1,4 +1,14 @@
-# Windows desktop
+# Workspace viewer
+
+Run `propolis ui` to open Home or `propolis ui --project DIR` to follow a project.
+
+## macOS and Linux
+
+Keep the command running while you use the browser tab. If the browser doesn't open, use the private link printed in the terminal. The viewer listens on loopback and exits after two minutes without a connected page. Press **Ctrl+C** to stop it immediately. The project service runs independently.
+
+Archive dialogs use Finder's system dialogs on macOS and Zenity or KDialog on Linux. Automatic opening and offscreen PNG capture are Windows features.
+
+## Windows desktop
 
 Follow an investigation while agents work. The read-only viewer ships in `propolis.exe` for Windows x64. Only the viewer needs the Microsoft Edge WebView2 Runtime.
 
@@ -6,7 +16,9 @@ The first agent to open or use a persistent investigation after you sign in to W
 
 Close the window to keep it closed until your next Windows sign-in. To turn off automatic opening across sign-ins, run `propolis ui --auto off`. Use `propolis ui --auto on` to enable it for the next agent request. These commands set a preference for this installation and [session directory](../../docs/operations.md#share-a-project-service). They leave any open window alone. If startup fails, agents retry at most once per minute. You can still launch the viewer manually at any time.
 
-Double-click the same `propolis.exe` your agent uses or run `propolis ui` to open or restore the viewer anytime. A manual launch with a project or root switches the existing window to that selection. The viewer can read saved work without a service.
+Double-click `propolis.exe` or run `propolis ui` to open Home or bring the existing window forward. Select the Propolis logo in a workspace to return Home. Search active and saved investigations by title, project or agent. An explicit project or root opens directly. The viewer can read saved work without a service.
+
+Select **.prop** beside a session to export its entire project, including all investigations, history and eligible files. Choose a new filename. **Import .prop** restores a separate copy in a new folder named after the archive under the parent folder you select. Existing files and projects are preserved. Imported verification results are historical until rechecked.
 
 Set `PROPOLIS_NO_UI=1` in an agent's environment to suppress automatic opening just for that process and its children. CI and in-memory runs skip automatic opening. If the agent runs in a host that restricts desktop access or terminates child processes, open the viewer manually.
 
@@ -30,7 +42,7 @@ Large investigations open with the selected path expanded. Search or follow a li
 | Ctrl+O | Refresh the workspace list and switch investigations |
 | Ctrl+K or / | Search titles, notation, source and output in the current investigation |
 | Alt+Left / Alt+Right | Go back or forward, restoring reading positions |
-| Ctrl+B / Ctrl+J | Toggle the sidebar or Details pane |
+| Ctrl+B / Ctrl+J | Toggle the sidebar or the Info menu with workspace details |
 | Esc | Go back in a menu or close it |
 
 Drag a divider to resize a pane or focus it and use the left and right arrow keys. Double-click or press **Enter** to reset its width.

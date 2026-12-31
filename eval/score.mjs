@@ -72,8 +72,12 @@ export function score(output) {
   for (const row of rows) {
     assert.ok(arms.includes(row.arm) && tasks.includes(row.task) &&
       Number.isInteger(row.repeat) && row.repeat > 0 && row.repeat <= repeats);
+    if (['invalid-trace', 'contaminated', 'timeout'].includes(row.verdict)) {
+      row.activity = { requests: 0, failures: 0, reached: 0, complete: false };
+      continue;
+    }
     row.activity = activity(row, binaries[row.arm], settings.agents);
-    assert.ok(row.activity.complete || ['workspace-failed', 'timeout', 'over-budget'].includes(row.verdict),
+    assert.ok(row.activity.complete || ['workspace-failed', 'incomplete', 'unsolved', 'over-budget'].includes(row.verdict),
       'A treatment agent never reached the investigation');
     if (row.verdict === 'review') {
       row.verdict = review.get(row.id);

@@ -57,6 +57,8 @@ pub(crate) struct Query {
     pub wait_ms: Option<u64>,
     pub project_files: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub detail: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
@@ -81,6 +83,18 @@ impl Query {
             next.as_object_mut().unwrap().remove("root");
         }
         next
+    }
+    pub fn restart_if_changed(&self, guard: &str) -> Option<Value> {
+        self.page_guard
+            .as_deref()
+            .filter(|old| *old != guard)
+            .map(|_| {
+                let mut restart = self.request();
+                let fields = restart.as_object_mut().unwrap();
+                fields.remove("offset");
+                fields.remove("pageGuard");
+                serde_json::json!({"status":"changed","restartRequest":restart})
+            })
     }
     pub fn next_page(&self, offset: usize) -> Value {
         let mut next = self.request();

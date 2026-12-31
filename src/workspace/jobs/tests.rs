@@ -4,7 +4,7 @@ fn sample(kind: &str) -> Record {
     Record {
         id: "@1".into(),
         root: "root".into(),
-        kind: kind.into(),
+        body: crate::Body::from(crate::Kind::from(kind)),
         version: 1,
         revision: 1,
         ..Default::default()
@@ -16,16 +16,17 @@ fn only_the_claimed_job_can_commit_a_lane_appropriate_result() -> Result<()> {
     let base = tempfile::tempdir()?;
     let db = Store::open(base.path(), true)?;
     for (lane, verdict) in [("lean", "checked"), ("program", "finished")] {
-        let mut job = json!({"id":lane,"root":"root","subject":"@1","version":1,
+        let job = json!({"id":lane,"root":"root","subject":"@1","version":1,
             "revision":1,"lane":lane,"status":"queued","scratch":true,"pins":[],
             "environment":"original"});
+        let mut job = Job::from_metadata(serde_json::from_value(job)?, "root")?;
         db.submit(&mut job, &json!({}))?;
         let result = json!({"status":verdict});
         assert!(db.mark_running(&mut job).is_err());
-        assert!(db.finish_job(&mut job, &result).is_err());
+        assert!(db.finish_fixture(&mut job, &result).is_err());
         let (mut worker, _) = db.pick(lane)?.unwrap();
         if lane == "lean" {
-            assert!(db.finish_job(&mut worker, &result).is_err());
+            assert!(db.finish_fixture(&mut worker, &result).is_err());
             db.mark_running(&mut worker)?;
         }
         assert!(db.mark_running(&mut worker).is_err());
@@ -34,11 +35,15 @@ fn only_the_claimed_job_can_commit_a_lane_appropriate_result() -> Result<()> {
             ("environment", json!("replacement")),
             ("agent", json!("unrelated")),
             ("objectiveVersion", json!(1)),
-            ("pins", json!([{"id":"@2","version":1}])),
+            (
+                "pins",
+                json!([{"id":"@2","root":"root","version":1,"revision":1,"rel":"uses"}]),
+            ),
         ] {
-            let mut changed = worker.clone();
+            let mut changed = json!(worker);
             changed[field] = forged;
-            assert!(db.finish_job(&mut changed, &result).is_err(), "{field}");
+            let mut changed = serde_json::from_value(changed)?;
+            assert!(db.finish_fixture(&mut changed, &result).is_err(), "{field}");
         }
         for invalid in [
             "running",
@@ -50,37 +55,37 @@ fn only_the_claimed_job_can_commit_a_lane_appropriate_result() -> Result<()> {
             },
         ] {
             assert!(
-                db.finish_job(&mut worker, &json!({"status":invalid}))
+                db.finish_fixture(&mut worker, &json!({"status":invalid}))
                     .is_err()
             );
         }
         assert_eq!(db.job_summary(lane)?, worker);
-        db.finish_job(&mut worker, &result)?;
+        db.finish_fixture(&mut worker, &result)?;
         assert!(
-            db.finish_job(&mut worker, &json!({"status":"failed"}))
+            db.finish_fixture(&mut worker, &json!({"status":"failed"}))
                 .is_err()
         );
-        assert_eq!(db.job(lane, false)?["result"], result);
+        assert_eq!(db.job(lane, false)?.take_result()?.into_wire(), result);
     }
     Ok(())
 }
 
 #[test]
-fn legacy_references_are_bound_once_and_cross_root_receipts_fail_closed() -> Result<()> {
+fn missing_and_cross_root_job_references_fail_closed() -> Result<()> {
     let base = tempfile::tempdir()?;
     let db = Store::open(base.path(), true)?;
-    let pin = json!({"id":"@1","revision":1,"version":1,"rel":"uses"});
-    let mut job = json!({"id":"check","root":"root","subject":"@2","version":1,
+    let pin = json!({"root":"root","id":"@1","revision":1,"version":1,"rel":"uses"});
+    let job = json!({"id":"check","root":"root","subject":"@2","version":1,
         "revision":1,"lane":"lean","status":"queued","pins":[pin],"target":pin,"requires":[pin]});
+    let mut job = Job::from_metadata(serde_json::from_value(job)?, "root")?;
     db.submit(&mut job, &json!({}))?;
     db.claim_for_test(&mut job)?;
-    db.finish_job(&mut job, &json!({"status":"checked","reused":[pin]}))?;
+    db.finish_fixture(&mut job, &json!({"status":"checked","reused":[pin]}))?;
     let tx = db.transaction()?;
     tx.execute("UPDATE jobs SET metadata=json_remove(metadata,'$.target.root','$.requires[0].root','$.pins[0].root')",[])?;
-    let receipt = db.job("check", true)?;
-    for path in ["/target", "/requires/0", "/pins/0", "/result/reused/0"] {
-        assert_eq!(receipt.pointer(path).unwrap()["root"], "root");
-    }
+    assert!(db.job("check", true).is_err());
+    tx.rollback()?;
+    let tx = db.transaction()?;
     tx.execute(
         "UPDATE jobs SET metadata=json_set(metadata,'$.pins[0].root','other')",
         [],
@@ -132,7 +137,9 @@ fn each_event_refers_to_its_own_job_even_at_the_same_revision() -> Result<()> {
             )?;
             let mut job = state.db.job_summary(&id)?;
             state.db.claim_for_test(&mut job)?;
-            state.db.finish_job(&mut job, &json!({"status":status}))?;
+            state
+                .db
+                .finish_fixture(&mut job, &json!({"status":status}))?;
             Ok(id)
         };
         let first = finish("valid")?;
@@ -163,7 +170,7 @@ fn active_job_continuations_preserve_the_requested_page() -> Result<()> {
             "op":"job", "job":"first", "field":"output", "offset":4,
             "limit":2, "budget":1024,"waitMs":1,"detail":detail
         }))?;
-        let waiting = render_job(job.clone(), &q)?;
+        let waiting = render_job(serde_json::from_value(job.clone())?, &q)?;
         assert_eq!(waiting["next"]["root"], "root");
         assert_eq!(waiting["next"]["wait"], true);
         let next: Query = serde_json::from_value(waiting["next"].clone())?;
@@ -172,7 +179,7 @@ fn active_job_continuations_preserve_the_requested_page() -> Result<()> {
         let mut finished = job.clone();
         finished["status"] = json!("finished");
         finished["result"] = json!({"status":"finished","output":"0123456789"});
-        let page = render_job(finished, &next)?;
+        let page = render_job(serde_json::from_value(finished)?, &next)?;
         assert_eq!(page["text"], "45");
         assert_eq!(page["pageRequest"]["job"], "first");
         assert_eq!(page["pageRequest"]["offset"], 6);
@@ -201,10 +208,13 @@ fn changed_queue_payload_is_rejected_before_launch() -> Result<()> {
     };
     ws.shared.ready.notify_all();
     let job = ws.wait(None, &id, Some(5000), false, &|| false)?;
-    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job.status, Phase::Failed, "{job:?}");
     assert!(
-        job["result"]["error"]
-            .as_str()
+        job.attempt
+            .result
+            .unwrap()
+            .error
+            .as_deref()
             .is_some_and(|s| s.contains("input hash"))
     );
     assert!(!project.path().join("launched").exists());
@@ -226,13 +236,14 @@ fn job_completion_distinguishes_supersession_from_storage_failure() -> Result<()
     tx.execute("DELETE FROM attachments", [])?;
     tx.commit()?;
     let job = json!({"id":"test","root":"root","subject":"@1","version":1,"revision":1,"lane":"program","status":"running"});
+    let job = serde_json::from_value(job)?;
     let result = || Ok(json!({"status":"finished"}));
-    assert_eq!(s.outcome(&job, result(), false)?["status"], "finished");
-    assert_eq!(s.outcome(&job, result(), true)?["status"], "cancelled");
+    assert_eq!(s.outcome(&job, result(), false)?.status.name(), "finished");
+    assert_eq!(s.outcome(&job, result(), true)?.status.name(), "cancelled");
     subject.version = 2;
     subject.revision = 2;
     s.db.append(&subject, "edited")?;
-    assert_eq!(s.outcome(&job, result(), true)?["status"], "superseded");
+    assert_eq!(s.outcome(&job, result(), true)?.status.name(), "superseded");
     subject.content = "y".repeat(10000);
     subject.revision = 3;
     s.db.append(&subject, "edited")?;
@@ -267,16 +278,19 @@ fn scratch_follows_only_material_input_changes() -> Result<()> {
     data.title = "A new label".into();
     s.db.append(&data, "edit")?;
     s.withdraw("root", "@2", &[])?;
-    assert_eq!(s.db.job(&id, false)?["status"], "queued");
-    assert_eq!(s.outcome(&job, result(), false)?["status"], "finished");
+    assert_eq!(s.db.job(&id, false)?.status.name(), "queued");
+    assert_eq!(s.outcome(&job, result(), false)?.status.name(), "finished");
 
     data.revision += 1;
     data.version = data.revision;
     data.content = "New input".into();
     s.db.append(&data, "edit")?;
-    assert_eq!(s.outcome(&job, result(), false)?["status"], "superseded");
+    assert_eq!(
+        s.outcome(&job, result(), false)?.status.name(),
+        "superseded"
+    );
     s.withdraw("root", &data.id, &[])?;
-    assert_eq!(s.db.job(&id, false)?["status"], "superseded");
+    assert_eq!(s.db.job(&id, false)?.status.name(), "superseded");
     Ok(())
 }
 
@@ -310,7 +324,7 @@ fn scoped_edits_withdraw_only_affected_work_and_respect_rollback() -> Result<()>
     let different_root = submit("other", "@1", None)?;
     for id in [&active, &unrelated] {
         let (job, _) = s.db.pick("program")?.unwrap();
-        assert_eq!(job["id"], id.as_str());
+        assert_eq!(job.id, id.as_str());
         s.running
             .insert(id.clone(), Arc::new(AtomicBool::new(false)));
     }
@@ -320,17 +334,17 @@ fn scoped_edits_withdraw_only_affected_work_and_respect_rollback() -> Result<()>
     assert!(Arc::ptr_eq(&flags[0], &s.running[&active]));
     assert!(s.running.values().all(|flag| !flag.load(Ordering::Acquire)));
     for id in [&changed, &stale, &dependent] {
-        assert_eq!(s.db.job(id, false)?["status"], "superseded");
+        assert_eq!(s.db.job(id, false)?.status.name(), "superseded");
     }
     for id in [&independent, &different_root] {
-        assert_eq!(s.db.job(id, false)?["status"], "queued");
+        assert_eq!(s.db.job(id, false)?.status.name(), "queued");
     }
     tx.rollback()?;
     assert_eq!(s.db.pending_jobs(None)?.len(), 7);
     for id in [active, unrelated] {
         s.running.remove(&id);
         let mut job = s.db.job(&id, false)?;
-        s.db.finish_job(&mut job, &json!({"status":"cancelled"}))?;
+        s.db.finish_fixture(&mut job, &json!({"status":"cancelled"}))?;
     }
     s.db.cancel_queued()?;
     Ok(())
@@ -343,7 +357,7 @@ fn scratch_checks_never_seal_the_objective_and_compare_like_targets_only() -> Re
     let s = ws.shared.lock();
     let mut root = sample("problem");
     root.id = root.root.clone();
-    root.formal = "True".into();
+    root.statement_mut().formal = "True".into();
     s.db.append(&root, "start")?;
     let mut proof = sample("proof");
     proof.id = "scratch-proof".into();
@@ -357,9 +371,9 @@ fn scratch_checks_never_seal_the_objective_and_compare_like_targets_only() -> Re
     let enqueue = |r: &Record, env: &str, q: &Value| ws.enqueue(&s.db, r, env, "agent", q);
     let first = enqueue(&proof, "env", &req)?;
     let mut job = s.db.job(&first, false)?;
-    assert!(job["objectiveVersion"].is_null());
+    assert!(job.objective_version.is_none());
     s.db.claim_for_test(&mut job)?;
-    s.db.finish_job(&mut job, &json!({"status":"checked","environment":"env"}))?;
+    s.db.finish_fixture(&mut job, &json!({"status":"checked","environment":"env"}))?;
     assert!(!s.db.sealed(&root)?);
     assert_eq!(s.db.events("root", None, 10)?.len(), 1);
     assert!(s.db.latest(&proof)?.is_none());
@@ -410,8 +424,12 @@ fn lost_worker_receipts_reconcile_without_rerunning_the_program() -> Result<()> 
         let tx = s.db.transaction()?;
         tx.execute_batch("CREATE TEMP TRIGGER offline BEFORE UPDATE ON jobs BEGIN SELECT RAISE(FAIL,'full'); END;")?;
         assert!(
-            s.finish(&mut j, json!({"status":"finished"}), Instant::now())
-                .is_err()
+            s.finish(
+                &mut j,
+                WorkerResult::terminal(Outcome::Finished, None),
+                Instant::now()
+            )
+            .is_err()
         );
         assert!(s.busy().is_err());
         tx.rollback()?;
@@ -439,7 +457,7 @@ fn ordinary_checks_do_not_restore_a_certificate_after_failed_replay() -> Result<
     // Feed worker outcomes in a fixed order, under the scheduler lock. No
     // compiler is needed and this test doesn't depend on timing out a replay.
     let complete = |mode: &str, success: bool| -> Result<Value> {
-        let req = json!({"mode":mode,"target":"True","draft":"trivial"});
+        let req = json!({"mode":mode,"target":"True","draft":proof.content,"name":proof.lean_name(),"objective":"proves"});
         let id = ws.enqueue(&s.db, proof, "env", "agent", &req)?;
         let mut job = s.db.job(&id, false)?;
         let result = if success {
@@ -452,27 +470,33 @@ fn ordinary_checks_do_not_restore_a_certificate_after_failed_replay() -> Result<
         };
         s.db.claim_for_test(&mut job)?;
         s.db.finish_job(&mut job, &result)?;
-        graph.focus_row(&s.db, Some((&ws.shared.epoch, "env")), &proof.id)
+        graph
+            .focus_row(&s.db, Some((&ws.shared.epoch, "env")), &proof.id)
+            .and_then(|v| v.render())
     };
     let objective = || graph.focus_row(&s.db, Some((&ws.shared.epoch, "env")), root);
     assert_eq!(complete("check", true)?["certified"], false);
-    assert_eq!(objective()?["status"], "open");
+    assert_eq!(objective()?.render()?["status"], "open");
     assert_eq!(complete("certify", true)?["certified"], true);
-    assert_eq!(objective()?["proofs"], json!(["@1"]));
+    assert_eq!(objective()?.render()?["proofs"], json!(["@1"]));
     assert_eq!(complete("check", true)?["certified"], true);
-    assert_eq!(objective()?["status"], "replayed");
+    assert_eq!(objective()?.render()?["status"], "replayed");
     assert_eq!(
-        graph.focus_row(&s.db, Some(("other", "env")), root)?["status"],
+        graph
+            .focus_row(&s.db, Some(("other", "env")), root)?
+            .render()?["status"],
         "open"
     );
     assert_eq!(
-        graph.focus_row(&s.db, Some((&ws.shared.epoch, "changed")), root)?["status"],
+        graph
+            .focus_row(&s.db, Some((&ws.shared.epoch, "changed")), root)?
+            .render()?["status"],
         "open"
     );
     assert_eq!(complete("certify", false)?["status"], "failed");
     let retried = complete("check", true)?;
     assert_eq!(retried["certified"], false);
     assert!(retried["check"].get("certificateJob").is_none());
-    assert_eq!(objective()?["status"], "open");
+    assert_eq!(objective()?.render()?["status"], "open");
     Ok(())
 }

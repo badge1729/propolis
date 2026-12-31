@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; font-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Propolis Workspace</title>
 <link rel="icon" href="mark.svg" type="image/svg+xml">
@@ -10,21 +10,21 @@
 <script type="module" src="app.js"></script>
 </head>
 <body>
+<div id="home" hidden></div>
 <div id="app">
+  <div class="header-glass" data-slot="header" aria-hidden="true"></div>
   <aside id="explorer" aria-label="Workspace files"></aside>
   <header>
     <div id="navigation" data-slot="navigation"></div>
     <div id="controls"></div>
-    <div id="panels" data-slot="panels"></div>
+    <div id="panels" data-slot="info"></div>
   </header>
   <div class="divider" data-divider="left" role="separator" aria-label="Resize workspace" aria-orientation="vertical" aria-controls="explorer" tabindex="0"></div>
   <main>
     <div id="notice" role="status">Opening Propolis…</div>
     <div id="document"></div>
   </main>
-  <div class="divider" data-divider="right" role="separator" aria-label="Resize details" aria-orientation="vertical" aria-controls="inspector" tabindex="0"></div>
-  <aside id="inspector" aria-label="Workspace details"></aside>
-  <section id="sheet" data-slot="sheet" hidden aria-labelledby="pane-title"></section>
+  <div id="menu-dock" hidden><section id="sheet" aria-labelledby="pane-title"><div id="detail"></div></section></div>
 </div>
 <div id="hint" role="tooltip" hidden></div>
 <div id="feedback" role="status"></div>

@@ -1,13 +1,59 @@
 //! Only the service has a write handle. Records, jobs and objects commit together.
+mod audit;
+pub(crate) use audit::Audit;
+
+// Extra historical fields survive export but never participate in navigation
+// or scheduling. The v2 adapter defines the portable event envelope.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    #[serde(flatten)]
+    pub data: Activity,
+}
+
+impl std::ops::Deref for Event {
+    type Target = Activity;
+    fn deref(&self) -> &Activity {
+        &self.data
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Activity {
+    pub agent: Option<String>,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    pub kind: String,
+    pub revision: i64,
+    pub root: String,
+    pub status: String,
+    pub title: Option<String>,
+    pub updated: Option<String>,
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, Value>,
+}
+impl Event {
+    pub fn read_request(&self) -> Value {
+        if let Some(job) = &self.job {
+            return json!({"op":"job","root":self.root,"job":job});
+        }
+        json!({"op":"read","root":self.root,"id":self.id,"revision":self.revision})
+    }
+}
+
 mod catalog;
 pub(crate) use catalog::Investigation;
 mod jobs;
-pub(crate) use jobs::{Job, Lane, Phase, job_active, scope_job_links};
+pub(crate) use jobs::{Attempt, Job, JobLink, Lane, Outcome, Phase, WorkerResult};
 mod objective;
 mod objects;
 mod observe;
 mod projection;
+mod research;
 mod schema;
+pub(crate) use schema::{BASELINE, SCHEMA_VERSION};
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +64,7 @@ use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 const FOCUS: &str = "
@@ -40,7 +86,7 @@ const CHANGE: &str = "
         SELECT ?2
         UNION
         SELECT i.subject FROM affected a CROSS JOIN head_inputs i
-          ON i.root=?1 AND i.input=a.id
+          ON i.root=?1 AND i.input=a.id AND i.verdict>=0
     )
     SELECT id FROM affected
     UNION SELECT value FROM json_each(?3)";
@@ -53,7 +99,7 @@ fn dependency_sql(seed: &str, links: &str) -> String {
                {seed}
                UNION
                SELECT i.input FROM selected s CROSS JOIN head_inputs i
-                 WHERE i.root=?1 AND i.subject=s.id
+                 WHERE i.root=?1 AND i.subject=s.id AND i.verdict>=0
              )
              SELECT r.root, r.id, r.revision, r.version, r.data
              FROM (SELECT id FROM selected {links}) s
@@ -65,14 +111,13 @@ fn dependency_sql(seed: &str, links: &str) -> String {
 
 pub(crate) struct Store {
     db: Connection,
-    legacy_objects: Option<PathBuf>,
     _lock: Option<File>,
 }
 
 impl Store {
     pub fn open(project: &Path, memory: bool) -> Result<Self> {
-        let (db, legacy_objects, lock) = if memory {
-            (Connection::open_in_memory()?, None, None)
+        let (db, lock) = if memory {
+            (Connection::open_in_memory()?, None)
         } else {
             let dir = project.join(".propolis");
             fs::create_dir_all(&dir)?;
@@ -92,17 +137,9 @@ impl Store {
                 .open(dir.join("writer.lock"))?;
             lock.try_lock_exclusive()
                 .context("Workspace already open. Connect to the running service.")?;
-            (
-                Connection::open(dir.join("workspace.sqlite3"))?,
-                Some(dir.join("objects")),
-                Some(lock),
-            )
+            (Connection::open(dir.join("workspace.sqlite3"))?, Some(lock))
         };
-        let store = Self {
-            db,
-            legacy_objects,
-            _lock: lock,
-        };
+        let store = Self { db, _lock: lock };
         store.initialize()?;
         Ok(store)
     }
@@ -123,22 +160,21 @@ impl Store {
         Ok(value)
     }
 
-    fn seal(&self, root: &str, version: i64, hash: &str, explicit_pin: bool) -> Result<()> {
+    fn seal(&self, root: &str, version: i64, hash: &str) -> Result<()> {
         ensure!(
             hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
             "Invalid Lean objective identity"
         );
         self.db.execute(
             "INSERT INTO sealed(root,version,objective_hash) VALUES(?1,?2,?3)
-             ON CONFLICT(root,version) DO UPDATE SET objective_hash=excluded.objective_hash
-             WHERE sealed.objective_hash IS NULL AND ?4",
-            params![root, version, hash, explicit_pin],
+             ON CONFLICT(root,version) DO NOTHING",
+            params![root, version, hash],
         )?;
         self.verify_objective(root, version, hash)
     }
 
     pub fn verify_objective(&self, root: &str, version: i64, hash: &str) -> Result<()> {
-        let sealed: Option<String> = self
+        let expected: String = self
             .db
             .query_row(
                 "SELECT objective_hash FROM sealed WHERE root=?1 AND version=?2",
@@ -146,9 +182,6 @@ impl Store {
                 |row| row.get(0),
             )
             .context("Missing objective seal")?;
-        let expected = sealed.context(
-            "This older seal lacks a Lean objective hash. Review the statement and its imports, then check the root with pin:true.",
-        )?;
         ensure!(
             expected == hash,
             "The Lean objective or one of its definitions changed. Restore the original imports or start a new investigation."
@@ -171,17 +204,31 @@ impl Store {
             r.id
         );
         self.atomic(|| {
-            let data = self.packed(r)?;
-            self.db.execute(
-                "INSERT INTO records(root,id,revision,version,data) VALUES(?1,?2,?3,?4,?5)",
-                params![r.root, r.id, r.revision, r.version, data],
-            )?;
-            self.advance_head(r, &data)?;
-            self.index_inputs(r)?;
-            self.event(&r.root, &r.id, r.revision, json!({
-                "agent":r.agent, "status":action, "kind":r.kind, "title":r.title, "updated":r.updated,
-            }))
+            self.insert_revision(r)?;
+            self.event(Activity {
+                root: r.root.clone(),
+                id: r.id.clone(),
+                revision: r.revision,
+                agent: Some(r.agent.clone()),
+                status: action.into(),
+                kind: r.kind().storage_name().into(),
+                title: Some(r.title.clone()),
+                updated: Some(r.updated.clone()),
+                job: None,
+                extra: Default::default(),
+            })
         })
+    }
+
+    // Imports preserve the original event stream instead of emitting new edits.
+    fn insert_revision(&self, r: &Record) -> Result<()> {
+        let data = self.packed(r)?;
+        self.db.execute(
+            "INSERT INTO records(root,id,revision,version,data) VALUES(?1,?2,?3,?4,?5)",
+            params![r.root, r.id, r.revision, r.version, data],
+        )?;
+        self.advance_head(r, &data)?;
+        self.index_inputs(r)
     }
 
     fn advance_head(&self, r: &Record, data: &str) -> Result<()> {
@@ -189,14 +236,22 @@ impl Store {
         let objective = (r.id == r.root).then(|| r.title.trim());
         if r.revision == 1 {
             self.db.execute(
-                "INSERT INTO heads(root,id,revision,area,preview,objective) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![r.root, r.id, r.revision, r.area, preview, objective],
+                "INSERT INTO heads(root,id,revision,area,preview,objective,kind) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![r.root, r.id, r.revision, r.area, preview, objective, r.kind().as_str()],
             )?;
         } else {
             let changed = self.db.execute(
-                "UPDATE heads SET revision=?3, area=?4, preview=?5, objective=?6
+                "UPDATE heads SET revision=?3, area=?4, preview=?5, objective=?6, kind=?7
                  WHERE root=?1 AND id=?2 AND revision=?3-1",
-                params![r.root, r.id, r.revision, r.area, preview, objective],
+                params![
+                    r.root,
+                    r.id,
+                    r.revision,
+                    r.area,
+                    preview,
+                    objective,
+                    r.kind().as_str()
+                ],
             )?;
             ensure!(changed == 1, "Missing previous revision for {}", r.id);
             self.db.execute(
@@ -211,25 +266,26 @@ impl Store {
         let mut insert = self.db.prepare_cached(
             "INSERT OR IGNORE INTO head_inputs(root,subject,input,verdict) VALUES(?1,?2,?3,?4)",
         )?;
-        for link in r.live_inputs() {
-            let verdict = r.kind == Kind::Proof && link.is_conclusion();
+        for (link, verdict) in r.indexed_links() {
             insert.execute(params![r.root, r.id, link.id, verdict])?;
         }
         Ok(())
     }
 
-    fn event(&self, root: &str, id: &str, revision: i64, mut event: Value) -> Result<()> {
-        event["id"] = json!(id);
-        event["root"] = json!(root);
-        event["revision"] = json!(revision);
+    fn event(&self, event: Activity) -> Result<()> {
         self.db.execute(
             "INSERT INTO events(root,id,revision,data) VALUES(?1,?2,?3,?4)",
-            params![root, id, revision, event.to_string()],
+            params![
+                event.root,
+                event.id,
+                event.revision,
+                serde_json::to_string(&event)?
+            ],
         )?;
         Ok(())
     }
 
-    pub fn events(&self, root: &str, after: Option<i64>, limit: i64) -> Result<Vec<Value>> {
+    pub fn events(&self, root: &str, after: Option<i64>, limit: i64) -> Result<Vec<Event>> {
         let order = if after.is_some() { "ASC" } else { "DESC" };
         let mut st = self.db.prepare_cached(&format!(
             "SELECT seq,id,revision,data FROM events
@@ -239,16 +295,19 @@ impl Store {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let seq: i64 = row.get(0)?;
-            let mut v: Value = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+            let mut v: Activity = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
             ensure!(
-                v["root"] == root
-                    && v["id"] == row.get_ref(1)?.as_str()?
-                    && v["revision"] == row.get::<_, i64>(2)?,
+                v.root == root
+                    && v.id == row.get_ref(1)?.as_str()?
+                    && v.revision == row.get::<_, i64>(2)?
+                    && seq > 0,
                 "Event identity mismatch at sequence {seq}"
             );
-            crate::model::present_kind(&mut v);
-            v["seq"] = json!(seq);
-            out.push(v);
+            v.kind = crate::model::primitive(&v.kind).to_owned();
+            out.push(Event {
+                seq: Some(seq),
+                data: v,
+            });
         }
         if after.is_none() {
             out.reverse()

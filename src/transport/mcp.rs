@@ -117,7 +117,7 @@ impl Pending {
                 }));
                 let answer = match run {
                     Ok(Ok(answer)) => answer,
-                    Ok(Err(e)) => json!({"status":"error","error":format!("{e:#}")}),
+                    Ok(Err(e)) => crate::diagnostic(e),
                     Err(_) => json!({"status":"error","error":"Workspace call failed"}),
                 };
                 pending.finish(&request_id, ticket, answer);

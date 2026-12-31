@@ -1,6 +1,5 @@
 //! WAL snapshots for service queries and the read-only desktop fallback.
 use super::{Store, schema::SCHEMA_VERSION};
-#[cfg(any(all(windows, target_arch = "x86_64"), test))]
 use crate::{
     protocol::{MAX_SEARCH_HITS, Op, Query},
     views,
@@ -23,14 +22,10 @@ impl Store {
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            (2..=SCHEMA_VERSION).contains(&version),
+            version == SCHEMA_VERSION,
             "Use the project service to open schema version {version}"
         );
-        Ok(Self {
-            db,
-            legacy_objects: Some(home.join("objects")),
-            _lock: None,
-        })
+        Ok(Self { db, _lock: None })
     }
 }
 
@@ -43,17 +38,21 @@ impl Store {
             let last = reader.events(&root.id, None, 1)?.pop();
             let updated = last
                 .as_ref()
-                .and_then(|event| event["updated"].as_str())
+                .and_then(|event| event.updated.as_deref())
                 .unwrap_or(&root.updated);
+            let files: i64 = reader.db.query_row(
+                "SELECT count(*) FROM heads WHERE root=?1",
+                [&root.id],
+                |row| row.get(0),
+            )?;
             roots.push(json!({
-                "id":root.id, "title":root.title, "agent":root.agent, "updated":updated
+                "id":root.id, "title":root.title, "agent":root.agent, "updated":updated, "files":files
             }));
         }
         Ok(roots)
     }
 }
 
-#[cfg(any(all(windows, target_arch = "x86_64"), test))]
 impl Store {
     pub(crate) fn observed_snapshot(
         project: &Path,
@@ -76,6 +75,7 @@ impl Store {
         // Only the running verifier knows its epoch and Lean environment.
         let request = Query {
             op: Op::Snapshot,
+            compact: true,
             root: Some(root.into()),
             ..Default::default()
         };
@@ -132,7 +132,7 @@ mod tests {
         Record {
             id: "r".into(),
             root: "r".into(),
-            kind: "problem".into(),
+            body: crate::Body::from(crate::Kind::from("problem")),
             title: "Question".into(),
             version: 1,
             revision: 1,
@@ -148,10 +148,10 @@ mod tests {
         let writer = Store::open(project, false)?;
         writer.append(&root(), "start")?;
         writer.submit(
-            &mut json!({
+            &mut serde_json::from_value(json!({
                 "id":"wait", "root":"r", "subject":"r", "revision":1, "version":1,
                 "status":"queued", "lane":"lean", "updated":"2026-01-02"
-            }),
+            }))?,
             &json!({}),
         )?;
         let first = Store::observed_snapshot(project, "r", None)?.unwrap();
@@ -160,7 +160,7 @@ mod tests {
         let tx = writer.db.unchecked_transaction()?;
         let note = Record {
             id: "@1".into(),
-            kind: "note".into(),
+            body: crate::Body::from(crate::Kind::from("note")),
             title: "Note".into(),
             content: format!("{}needle", "α".repeat(9000)),
             updated: "2026-01-03".into(),
@@ -178,7 +178,7 @@ mod tests {
         let search = Store::observed_search(project, "r", "needle")?;
         assert_eq!(search["hits"][0]["id"], note.id);
         assert_eq!(Store::observed_roots(project)?[0]["updated"], note.updated);
-        assert_eq!(writer.job("wait", false)?["status"], "queued");
+        assert_eq!(writer.job("wait", false)?.status.name(), "queued");
         Ok(())
     }
 
@@ -188,64 +188,19 @@ mod tests {
         let project = dir.path();
         let writer = Store::open(project, false)?;
         writer.append(&root(), "start")?;
-        let mut job = json!({
+        let job = json!({
             "id":"done", "root":"r", "subject":"r", "revision":1, "version":1,
             "status":"queued", "lane":"lean", "epoch":"old", "environment":"old"
         });
+        let mut job = serde_json::from_value(job)?;
         writer.submit(&mut job, &json!({}))?;
         writer.claim_for_test(&mut job)?;
-        writer.finish_job(&mut job, &json!({"status":"checked"}))?;
+        writer.finish_fixture(&mut job, &json!({"status":"checked"}))?;
         let frame = Store::observed_snapshot(project, "r", None)?.unwrap();
         let goal = &frame["records"][0];
         assert_eq!(goal["previouslyChecked"], true);
         assert_eq!(goal["status"], "open");
         assert!(goal.get("check").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn schema_two_is_readable_before_writer_upgrades_and_indexes_its_heads() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let project = dir.path();
-        let writer = Store::open(project, false)?;
-        let mut goal = root();
-        goal.formal = "True".into();
-        writer.append(&goal, "start")?;
-        let proof = Record {
-            id: "@1".into(),
-            kind: "proof".into(),
-            content: "x".repeat(9000),
-            links: vec![crate::Link {
-                id: "r".into(),
-                rel: "proves".into(),
-                version: 1,
-                revision: 1,
-            }],
-            ..root()
-        };
-        writer.append(&proof, "write")?;
-        writer.db.execute_batch(
-            "DROP INDEX heads_by_area; DROP INDEX lean_runs;
-             ALTER TABLE heads DROP COLUMN area; ALTER TABLE heads DROP COLUMN preview;
-             ALTER TABLE sealed DROP COLUMN objective_hash;
-             PRAGMA user_version=2;",
-        )?;
-        let old = Store::observed_snapshot(project, "r", None)?.unwrap();
-        let detail = Store::observed_read(project, "r", "@1", 1, None)?;
-        assert_eq!(detail["proposition"], "True");
-        assert_eq!(detail["content"], proof.content);
-        assert!(writer.db.prepare("SELECT preview FROM heads").is_err());
-        drop(writer);
-        let writer = Store::open(project, false)?;
-        assert_eq!(writer.record("r", "@1", 1)?.content, proof.content);
-        let q = Query {
-            op: Op::Snapshot,
-            ..Default::default()
-        };
-        let rows = writer.view_rows("r", &q, None)?;
-        assert_eq!(rows[1]["preview"], true);
-        let new = Store::observed_snapshot(project, "r", None)?.unwrap();
-        assert_eq!(old["records"][1]["id"], new["records"][1]["id"]);
         Ok(())
     }
 

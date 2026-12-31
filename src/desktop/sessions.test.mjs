@@ -1,10 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {workspaceSections,workspaceTransition} from '../ui/sessions.js';
+import {homeSessions,mergeDocument,workspaceSections,workspaceTransition} from '../ui/sessions.js';
 import {reader} from '../ui/reader.js';
 import {referenceButton,prose} from '../ui/content.js';
 
 const auto={root:''};
+test('home returns project-specific matches across active and saved sessions in update order',()=>{
+  const catalog={sessions:[{selector:'a:r',project:'first',title:'Parity',updated:'2026-01-01'}],
+    saved:[{selector:'b:r',agent:'Ada',title:'Parity',updated:'2026-01-02'}]};
+  assert.deepEqual(homeSessions(catalog,' PARITY ').map(r=>r.selector),['b:r','a:r']);
+  assert.equal(homeSessions(catalog,'ada')[0].selector,'b:r');
+  assert.equal(homeSessions(catalog,'first')[0].active,true);
+  assert.equal(homeSessions(catalog,'',true)[0].selector,'a:r');
+  assert.equal(catalog.sessions[0].active,undefined);
+});
+
+test('returning from home retries pending detail and ignores the old reply',()=>{
+  const calls=[],doc=reader(q=>calls.push(q)),item={id:'@1',revision:1};
+  doc.open(item);
+  doc.refresh(true);
+  doc.open(item);
+  assert.equal(calls.length,2);
+  assert.equal(doc.accept({...calls[0],data:item}),false);
+  assert.equal(doc.accept({...calls[1],data:item}),true);
+});
 const frame=(project,saved=false)=>({
   type:'state',root:'',selector:project+':goal',data:{root:'goal',saved}
 });
@@ -136,4 +155,19 @@ test('late frames cannot override a manual selection or a paused view',()=>{
   assert.equal(workspaceTransition(first,second,{root:first.selector}),undefined);
   assert.equal(workspaceTransition(first,second,{root:'',paused:true}),undefined);
   assert.deepEqual(workspaceTransition(first,second,auto),{switched:true,refresh:true});
+});
+
+test('document deltas require the exact live project, cursor and verifier',()=>{
+  const base=frame('a'),next=frame('a');
+  Object.assign(base.data,{records:[{id:'a',updated:'3'},{id:'b',updated:'1'}],events:[{seq:5}],pageGuard:'old'});
+  Object.assign(next.data,{document:{id:'a',updated:'2'},events:[{seq:6}],since:5,baseGuard:'old',pageGuard:'new'});
+  const data=mergeDocument(base,next);
+  assert.deepEqual(data.records,[base.data.records[1],next.data.document]);
+  assert.equal(data.updated,'2');
+  assert.equal(data.pageGuard,'new');
+  assert.equal(base.data.records[0].updated,'3');
+  assert.equal(mergeDocument({...base,selector:'other'},next),undefined);
+  for(const change of [{saved:true},{pageGuard:'other'},{events:[{seq:4}]}]){
+    assert.equal(mergeDocument({...base,data:{...base.data,...change}},next),undefined);
+  }
 });

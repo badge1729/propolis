@@ -1,35 +1,25 @@
 //! Stored records and dependency tracking. A version advances only when
 //! downstream consumers must review their inputs again.
 pub(crate) mod area;
+mod body;
+pub use body::{Body, Statement};
 mod edit;
 pub(crate) use edit::{Draft, Pin};
 mod projection;
-pub(crate) use projection::Live;
+#[cfg(test)]
+pub(crate) use projection::Fields;
+pub(crate) use projection::{Facts, Live, State, ViewPin, ViewRecord};
 mod refresh;
 mod validation;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+pub(crate) use validation::History;
 
 /// Record kinds exposed to agents and the desktop.
 pub const PRIMITIVES: &[&str] = &["document", "statement", "definition", "proof", "program"];
 pub const RELS: &[&str] = &["proves", "refutes", "requires", "uses", "input", "related"];
-
-pub(crate) fn archived(row: &Value) -> bool {
-    row["legacy_result"].is_object() && !row["job"].is_object()
-}
-
-/// Independent review withholds verdicts, so it cannot safely present a
-/// failed or interrupted run's partial stdout as if it were complete.
-pub(crate) fn review_output(row: &Value) -> Option<&str> {
-    let result = row.get("result")?;
-    let status = result.get("status").unwrap_or(&row["status"]);
-    if status != "finished" || row["archived"] == true || archived(row) || row["stale"] == true {
-        return None;
-    }
-    result["output"].as_str()
-}
 
 /// Typed storage identity. The root is a statement and a prose argument is a document.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +48,24 @@ pub enum Kind {
 }
 
 impl Kind {
+    fn initial_status(self) -> &'static str {
+        match self {
+            Self::Statement | Self::Problem => "open",
+            Self::Definition | Self::Proof => "unchecked",
+            _ => "saved",
+        }
+    }
+    pub fn storage_name(self) -> &'static str {
+        match self {
+            Self::Problem => "problem",
+            Self::Statement => "statement",
+            Self::Document => "note",
+            Self::Definition => "definition",
+            Self::Proof => "proof",
+            Self::Argument => "argument",
+            Self::Program => "experiment",
+        }
+    }
     /// Name exposed to agents. Serde retains the original storage names.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -104,7 +112,6 @@ pub(crate) fn is_material(rel: &str) -> bool {
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Link {
     pub id: String,
-    #[serde(deserialize_with = "crate::compat::relation")]
     pub rel: String,
     pub revision: i64,
     pub version: i64,
@@ -120,7 +127,7 @@ impl Link {
         is_material(&self.rel)
     }
 }
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// A stored revision with its exact input pins.
 #[serde(default)]
 pub struct Record {
@@ -128,7 +135,8 @@ pub struct Record {
     pub root: String,
     pub revision: i64,
     pub version: i64,
-    pub kind: Kind,
+    #[serde(flatten)]
+    pub body: Body,
     pub title: String,
     /// Older revisions did not distinguish generated and authored titles.
     /// Preserve those labels until the author explicitly changes them.
@@ -138,28 +146,9 @@ pub struct Record {
     pub area: String,
     pub agent: String,
     pub updated: String,
-    pub language: String,
-    pub modules: Vec<String>,
-    #[serde(deserialize_with = "proposition")]
-    pub formal: String,
     pub scope: String,
     pub tag: String,
-    #[serde(deserialize_with = "crate::compat::links")]
     pub links: Vec<Link>,
-    /// A reproducible test case for the first input of a scoped experiment.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub witness: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub legacy_result: Option<Value>,
-    pub name: String,
-}
-fn proposition<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let text = String::deserialize(d)?;
-    Ok(if text.trim().is_empty() {
-        String::new()
-    } else {
-        text
-    })
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -167,6 +156,16 @@ pub(crate) enum Verdict {
     Replayed,
     Refuted,
     Conditional,
+}
+
+impl Verdict {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Replayed => "replayed",
+            Self::Refuted => "refuted",
+            Self::Conditional => "conditional",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -177,35 +176,20 @@ pub(crate) struct ScopedLink<'a> {
 }
 
 impl Record {
+    pub(crate) fn objective_version(&self, pin: bool) -> Option<i64> {
+        if self.kind() == Kind::Problem && pin {
+            Some(self.version)
+        } else {
+            self.objective_target().map(|link| link.version)
+        }
+    }
     pub(crate) fn objective_target(&self) -> Option<&Link> {
         self.target().filter(|link| {
-            self.kind == Kind::Proof
+            self.kind() == Kind::Proof
                 && link.id == self.root
                 && self.refs("requires").next().is_none()
         })
     }
-    // Both the browser and the publisher label a checked theorem from its
-    // direction and premises. Only the latter decides which job can publish.
-    pub(crate) fn verdict(&self, receipt: &mut Value) -> Result<(&Link, Verdict)> {
-        let link = self.target().context("Proof without target")?;
-        let conditional = self.refs("requires").next().is_some();
-        let status = if conditional {
-            Verdict::Conditional
-        } else if link.rel == "refutes" {
-            Verdict::Refuted
-        } else {
-            Verdict::Replayed
-        };
-        ensure!(
-            receipt.is_object() || receipt.is_null(),
-            "Malformed verification"
-        );
-        receipt["root"] = json!(self.objective_target().is_some());
-        receipt["target"] = json!(link.id);
-        receipt["direction"] = json!(link.rel);
-        Ok((link, status))
-    }
-
     pub fn target(&self) -> Option<&Link> {
         self.links.iter().find(|link| link.is_conclusion())
     }
@@ -213,10 +197,10 @@ impl Record {
         self.links.iter().filter(move |l| l.rel == rel)
     }
     pub fn is_goal(&self) -> bool {
-        matches!(self.kind, Kind::Problem | Kind::Statement)
+        matches!(self.kind(), Kind::Problem | Kind::Statement)
     }
     pub(crate) fn title_is_claim(&self) -> bool {
-        self.formal.trim().is_empty() && self.content.trim().is_empty()
+        self.formal().trim().is_empty() && self.content.trim().is_empty()
     }
     pub(crate) fn effective_content(&self) -> &str {
         if self.title_is_claim() {
@@ -226,7 +210,7 @@ impl Record {
         }
     }
     pub(crate) fn is_lean(&self) -> bool {
-        self.is_goal() || matches!(self.kind, Kind::Proof | Kind::Definition)
+        self.is_goal() || matches!(self.kind(), Kind::Proof | Kind::Definition)
     }
 
     pub(crate) fn next_revision(&self) -> Result<i64> {
@@ -236,7 +220,7 @@ impl Record {
     }
 
     pub(crate) fn frozen_input(&self, l: &Link) -> bool {
-        self.kind == Kind::Problem && !self.formal.trim().is_empty() && l.rel == "uses"
+        self.kind() == Kind::Problem && !self.formal().trim().is_empty() && l.rel == "uses"
     }
     /// Only these edges follow mutable heads. Formal objectives read the
     /// exact definition snapshots stored with the original proposition.
@@ -244,6 +228,17 @@ impl Record {
         self.links
             .iter()
             .filter(|l| l.hard() && !self.frozen_input(l))
+    }
+    // Negative roles are navigational only. Keep them out of the mathematical closure.
+    pub(crate) fn indexed_links(&self) -> impl Iterator<Item = (&Link, i64)> {
+        self.links.iter().map(|link| {
+            let role = if !link.hard() || self.frozen_input(link) {
+                -1
+            } else {
+                i64::from(self.kind() == Kind::Proof && link.is_conclusion())
+            };
+            (link, role)
+        })
     }
     pub(crate) fn scoped<'a>(&'a self, link: &'a Link) -> ScopedLink<'a> {
         ScopedLink {
@@ -273,15 +268,11 @@ impl Record {
     pub fn unchecked(&self) -> Result<Value> {
         let mut row = self.wire()?;
         row["stale"] = json!(false);
-        row["status"] = json!(match self.kind {
-            Kind::Statement | Kind::Problem => "open",
-            Kind::Proof | Kind::Definition => "unchecked",
-            _ => "saved",
-        });
-        if self.kind == Kind::Proof {
+        row["status"] = json!(self.kind().initial_status());
+        if self.kind() == Kind::Proof {
             row["name"] = json!(self.lean_name())
         }
-        if self.kind == Kind::Problem {
+        if self.kind() == Kind::Problem {
             for (idx, l) in self.links.iter().enumerate() {
                 if self.frozen_input(l) {
                     row["links"][idx]["pinned"] = json!(true);
@@ -295,34 +286,35 @@ impl Record {
     fn material_links(&self) -> impl Iterator<Item = (&str, &str, i64, Option<i64>)> {
         self.links.iter().filter(|link| link.hard()).map(|link| {
             let revision =
-                (self.kind == Kind::Program && link.rel == "input").then_some(link.revision);
+                (self.kind() == Kind::Program && link.rel == "input").then_some(link.revision);
             (link.rel.as_str(), link.id.as_str(), link.version, revision)
         })
     }
 
     pub fn same_inputs(&self, old: &Record) -> bool {
-        self.kind.as_str() == old.kind.as_str()
-            && self.witness == old.witness
-            && self.formal == old.formal
-            && self.modules == old.modules
-            && self.name == old.name
+        self.kind().as_str() == old.kind().as_str()
+            && self.witness() == old.witness()
+            && self.formal() == old.formal()
+            && self.modules() == old.modules()
+            && self.name() == old.name()
             // Lean declarations and proofs may spell their language explicitly
             // or leave it implicit. Only programs can change interpreters.
-            && (self.kind != Kind::Program || self.language == old.language)
-            && (self.scope == old.scope || !self.formal.trim().is_empty())
-            && (self.content == old.content || (self.is_goal() && !self.formal.trim().is_empty()))
+            && (self.kind() != Kind::Program || self.language() == old.language())
+            && (self.scope == old.scope || !self.formal().trim().is_empty())
+            && (self.content == old.content || (self.is_goal() && !self.formal().trim().is_empty()))
             // A title can be the complete mathematical statement.
             && (!self.title_is_claim() || self.title == old.title)
             && self.material_links().eq(old.material_links())
     }
     pub fn lean_name(&self) -> String {
-        if self.name.is_empty() {
+        if self.name().is_empty() {
             format!("Propolis_{}", self.id.replace('@', "p").replace('-', ""))
         } else {
-            self.name.clone()
+            self.name().to_owned()
         }
     }
 }
+#[derive(Default)]
 pub(crate) struct Graph {
     pub records: Vec<Record>,
     ids: HashMap<String, usize>,

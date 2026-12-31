@@ -26,39 +26,21 @@ const FILES: &[(&str, &[u8])] = &[
         "Microsoft.Web.WebView2.WinForms.dll",
         include_bytes!("webview2/Microsoft.Web.WebView2.WinForms.dll"),
     ),
-    ("ui/index.html", include_bytes!("../ui/index.html")),
-    ("ui/mark.svg", include_bytes!("../ui/mark.svg")),
-    ("ui/style.css", include_bytes!("../ui/style.css")),
-    ("ui/controls.js", include_bytes!("../ui/controls.js")),
-    ("ui/app.js", include_bytes!("../ui/app.js")),
-    ("ui/graph.js", include_bytes!("../ui/graph.js")),
-    ("ui/reader.js", include_bytes!("../ui/reader.js")),
-    ("ui/sessions.js", include_bytes!("../ui/sessions.js")),
-    (
-        "ui/organization.js",
-        include_bytes!("../ui/organization.js"),
-    ),
-    ("ui/map.js", include_bytes!("../ui/map.js")),
-    ("ui/proof.js", include_bytes!("../ui/proof.js")),
-    ("ui/viewport.js", include_bytes!("../ui/viewport.js")),
-    ("ui/content.js", include_bytes!("../ui/content.js")),
-    ("ui/typeset.js", include_bytes!("../ui/typeset.js")),
-    ("ui/panels.js", include_bytes!("../ui/panels.js")),
-    (
-        "ui/third-party.txt",
-        include_bytes!("../ui/third-party.txt"),
-    ),
 ];
 
+fn files() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
+    FILES.iter().chain(super::UI)
+}
+
 fn current(dir: &Path) -> bool {
-    FILES.iter().all(|(name, contents)| {
+    files().all(|(name, contents)| {
         fs::read(dir.join(name)).is_ok_and(|bytes| bytes.as_slice() == *contents)
     })
 }
 
 fn unpack_host(cache: &Path) -> Result<PathBuf> {
     let mut hash = Sha256::new();
-    for (name, bytes) in FILES {
+    for (name, bytes) in files() {
         hash.update(name);
         hash.update(Sha256::digest(bytes));
     }
@@ -77,7 +59,7 @@ fn unpack_host(cache: &Path) -> Result<PathBuf> {
     fs::create_dir_all(cache)?;
     let stage = tempfile::tempdir_in(cache)?;
     fs::create_dir(stage.path().join("ui"))?;
-    for (name, contents) in FILES {
+    for (name, contents) in files() {
         fs::write(stage.path().join(name), contents)?;
     }
     // Publish a complete host in one rename. Another launcher may have won.

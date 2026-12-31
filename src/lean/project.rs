@@ -17,7 +17,7 @@ use super::{
 
 const PIN: &str = include_str!("../../lean-toolchain");
 
-pub(crate) fn toolchain(project: &Path) -> Result<String> {
+pub fn toolchain(project: &Path) -> Result<String> {
     let name = project.join("lean-toolchain");
     let pin = if name.try_exists()? {
         fs::read_to_string(name)?
@@ -30,6 +30,42 @@ pub(crate) fn toolchain(project: &Path) -> Result<String> {
         "Invalid lean-toolchain"
     );
     Ok(pin.to_owned())
+}
+
+pub(crate) fn dependencies(project: &Path, check_checkout: bool) -> Result<()> {
+    let path = project.join("lake-manifest.json");
+    if !path.exists() {
+        ensure!(
+            !project.join("lakefile.toml").is_file() && !project.join("lakefile.lean").is_file(),
+            "Missing lake-manifest.json"
+        );
+        return Ok(());
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    for package in manifest["packages"]
+        .as_array()
+        .context("Missing Lake packages")?
+    {
+        let name = package["name"].as_str().context("Missing package name")?;
+        ensure!(
+            name.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && !matches!(name, "" | "." | ".."),
+            "Invalid dependency name"
+        );
+        ensure!(
+            package["type"] == "git"
+                && package["rev"]
+                    .as_str()
+                    .is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Missing portable Git pin for {name}"
+        );
+        ensure!(
+            !check_checkout || project.join(".lake/packages").join(name).is_dir(),
+            "Missing Lake checkout for {name}"
+        );
+    }
+    Ok(())
 }
 
 fn empty_manifest(content: &[u8]) -> bool {
@@ -179,6 +215,7 @@ pub(super) fn fingerprint_with(
 pub(crate) struct Compiler {
     pub toolchain: String,
     binary: PathBuf,
+    pub compiler_sha256: String,
     pub(super) cwd: PathBuf,
     lake: Option<PathBuf>,
     lean_path: std::ffi::OsString,
@@ -200,6 +237,10 @@ pub(super) fn check_version(toolchain: &str, actual: &str) -> Result<()> {
 }
 
 impl Compiler {
+    pub fn unchanged(&self) -> bool {
+        fs::read(&self.binary).is_ok_and(|bytes| crate::digest(bytes) == self.compiler_sha256)
+    }
+
     pub fn resolve(project: &Path, deadline: &Deadline) -> Result<Self> {
         let pin = toolchain(project)?;
         let mut probe = super::setup::command(&pin, false)?;
@@ -233,6 +274,7 @@ impl Compiler {
         paths.push(std::path::absolute(project)?);
         Ok(Self {
             toolchain: pin,
+            compiler_sha256: crate::digest(fs::read(&binary)?),
             binary,
             cwd: project.to_owned(),
             lake,

@@ -31,6 +31,7 @@ export function reader(send){
     const {content,formal,modules,scope,witness}=row;
     const check=current&&(row.check?.revision==null||row.check.revision===revision)?row.check:undefined;
     return {...item,content,formal,modules,scope,witness,check,changed,
+      proofTrace:current?(row.proofTrace??check?.proofTrace):undefined,
       proposition:current?row.proposition:undefined,
       result:current?row.result:undefined};
   }

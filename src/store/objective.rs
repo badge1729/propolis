@@ -4,7 +4,53 @@ use super::Store;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
+use serde_json::{Value, json};
+
 impl Store {
+    // Report source changes, never infer logical equivalence from text.
+    pub(crate) fn objective_review(&self, root: &str) -> Result<Value> {
+        let opening = self.record(root, root, 1)?;
+        let current = self.record(root, root, self.head_revision(root, root)?)?;
+        let accepted = self
+            .accepted_objective(root, current.version)?
+            .filter(|_| !current.formal().is_empty());
+        let mut changes = Vec::new();
+        let mut previous = None::<crate::Record>;
+        let mut stmt=self.db.prepare("SELECT root,id,revision,version,data FROM records WHERE root=?1 AND id=?1 AND revision=version ORDER BY revision")?;
+        let mut rows = stmt.query([root])?;
+        while let Some(row) = rows.next()? {
+            let next = self.decode_record(row)?;
+            if let Some(old) = previous {
+                let mut review = Vec::new();
+                if next.formal() != old.formal() {
+                    review.push("statement (check domains, quantifiers and hypotheses)");
+                }
+                if next.modules() != old.modules() {
+                    review.push("imports");
+                }
+                let inputs = |r: &crate::Record| {
+                    r.refs("uses")
+                        .map(|l| (l.id.clone(), l.version))
+                        .collect::<Vec<_>>()
+                };
+                if inputs(&next) != inputs(&old) {
+                    review.push("definition pins");
+                }
+                if !review.is_empty() {
+                    changes.push(json!({"from":old.revision,"to":next.revision,"previous":old.formal(),"formal":next.formal(),"review":review}));
+                }
+            }
+            previous = Some(next);
+        }
+        Ok(
+            json!({"root":root,"opening":{"title":opening.title,"text":opening.content,"formal":opening.formal()},
+         "current":current.formal(),"modules":current.modules(),"inputs":current.references(),
+         "acceptedRevision":accepted.map(|a|a.1),"acceptedFormal":accepted.map(|_|current.formal()),
+         "matchesOpening":self.matches_opening(root,current.version)?,"changes":changes,
+         "correspondence":"Human review required. Lean checks the formal theorem only."}),
+        )
+    }
+
     /// Lean can bind a supplied formal question exactly. For an opening in
     /// prose, fidelity of the accepted translation remains the author's job.
     /// Compare full records, never potentially abbreviated browser previews.
@@ -13,7 +59,10 @@ impl Store {
             return Ok(true);
         }
         let original = self.record(root, root, 1)?;
-        Ok(original.formal.is_empty() || original.same_inputs(&self.record(root, root, version)?))
+        Ok(
+            original.formal().is_empty()
+                || original.same_inputs(&self.record(root, root, version)?),
+        )
     }
 
     pub(crate) fn require_opening(&self, root: &str, version: i64) -> Result<()> {
@@ -58,7 +107,7 @@ impl Store {
         )?;
         let mut rows = earlier.query(params![root, version])?;
         while let Some(row) = rows.next()? {
-            if self.decode_record(row)?.formal.trim().is_empty() {
+            if self.decode_record(row)?.formal().trim().is_empty() {
                 continue;
             }
             // Only a successful explicit pin of the root carries both

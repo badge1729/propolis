@@ -584,6 +584,14 @@ fn finalize_certifies_the_exact_file_with_transitive_lean_inputs() {
             .clone()
     };
     p.request(json!({"op":"write","root":root,"id":"@1","revision":1,"title":"New label"}));
+    let compact = p.request(json!({"op":"snapshot","root":root,"compact":true}));
+    assert!(
+        compact["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("proofTrace").is_none())
+    );
     let checked = proof();
     assert_eq!(checked["certified"], true);
     assert_eq!(checked["proofTrace"]["edges"], trace["edges"]);
@@ -595,6 +603,10 @@ fn finalize_certifies_the_exact_file_with_transitive_lean_inputs() {
     assert_ne!(historical["certified"], true);
     assert_eq!(historical["proofTrace"]["historical"], true);
     assert_eq!(historical["proofTrace"]["edges"], trace["edges"]);
+    let detail = p.request(
+        json!({"op":"read","root":root,"id":"@5","detail":true,"revision":historical["revision"]}),
+    );
+    assert_eq!(detail["proofTrace"], historical["proofTrace"]);
     p.request(json!({"op":"write","root":root,"id":"@1","revision":2,"lean":"def step (n : Nat) := n + 1"}));
     let stale = proof();
     assert_eq!(stale["stale"], true);
@@ -834,7 +846,9 @@ fn concurrent_shell_clients_share_a_single_daemon_and_stop_is_idempotent() {
     }
     let instance = p.instance();
     assert_eq!(p.run(&["list"])["investigations"], json!([]));
-    assert_eq!(p.run(&["doctor"])["serviceRunning"], true);
+    let health = p.run(&["doctor"]);
+    assert_eq!(health["serviceRunning"], true);
+    assert_eq!(health["catalogReadable"], true);
     assert_eq!(p.instance(), instance);
     assert_eq!(p.run(&["stop"])["status"], "stopped");
     p.assert_no_channels();
@@ -1082,7 +1096,16 @@ fn doctor_reports_the_service_even_when_a_catalog_record_is_unreadable() {
     db.execute("UPDATE heads SET preview='{}' WHERE id=root", [])
         .unwrap();
     assert!(!p.cli().arg("list").output().unwrap().status.success());
-    assert_eq!(p.run(&["doctor"])["serviceRunning"], true);
+    let health = p.run(&["doctor"]);
+    assert_eq!(health["serviceRunning"], true);
+    assert_eq!(health["catalogReadable"], false);
+    assert!(
+        health["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "catalog")
+    );
 }
 
 #[test]

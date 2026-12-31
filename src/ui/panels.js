@@ -21,93 +21,53 @@ export async function transitionFolders(root,ids,open,content){
 }
 
 // Preferred widths survive smaller windows. Only an explicit resize updates them.
-const sides=['left','right'];
-const minimum={left:190,right:246};
 const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
 
-export function panelSizes(width,visible,preferred,priority){
-  const compact=width<=1020,small=width<=1200;
-  const defaults={
-    left:compact?190:small?211:clamp(Math.round(width*.18),228,292),
-    right:compact?246:small?290:clamp(Math.round(width*.24),316,390)
-  };
-  const size={};
-  for(const side of sides){
-    const wanted=preferred[side]||defaults[side];
-    size[side]=clamp(wanted,minimum[side],Math.max(minimum[side],Math.floor(width*.42)));
-  }
-  // Keep the toolbar and text usable with both panels open.
-  const available=Math.max(minimum.left+minimum.right,width-440);
-  if(visible.left&&visible.right&&size.left+size.right>available){
-    const extra=available-minimum.left-minimum.right;
-    const leftShare=(size.left-minimum.left)/(size.left+size.right-minimum.left-minimum.right);
-    // During a drag, use the requested pixel width even if both stored
-    // widths came from a much larger window.
-    size.left=priority==='left'?Math.min(size.left,available-minimum.right):
-      priority==='right'?Math.max(minimum.left,available-size.right):
-      minimum.left+Math.round(extra*leftShare);
-    size.right=available-size.left;
-  }
-  const max={};
-  for(const side of sides){
-    const other=side==='left'?'right':'left';
-    max[side]=Math.min(Math.floor(width*.42),available-(visible[other]?size[other]:0));
-  }
-  return {size,max};
-}
-
-export function setupPanels(app,state,get,set){
-  const preferred={},handles={};
-  let drag,priority;
+export function setupSidebar(app,state,get,set){
+  const handle=app.querySelector('.divider');
+  let drag,preferred=Number(get('left-width'))||0;
   function apply(){
-    const {size,max}=panelSizes(app.clientWidth,state,preferred,priority);
-    for(const side of sides){
-      const handle=handles[side];
-      app.style.setProperty('--'+side,size[side]+'px');
-      handle.hidden=!state[side];
-      handle.setAttribute('aria-valuenow',size[side]);
-      handle.setAttribute('aria-valuemax',max[side]);
-    }
+    const width=app.clientWidth;
+    const max=Math.max(190,Math.min(Math.floor(width*.42),width-440));
+    const fallback=width<=1020?190:width<=1200?211:clamp(Math.round(width*.18),228,292);
+    const size=clamp(preferred||fallback,190,max);
+    app.style.setProperty('--left',size+'px');
+    handle.hidden=!state.left;
+    handle.setAttribute('aria-valuenow',size);
+    handle.setAttribute('aria-valuemin',190);
+    handle.setAttribute('aria-valuemax',max);
   }
-  function change(side,value){
-    const max=Number(handles[side].getAttribute('aria-valuemax'));
-    priority=value===null?undefined:side;
-    preferred[side]=value===null?0:clamp(Math.round(value),minimum[side],max);
+  const current=()=>Number(handle.getAttribute('aria-valuenow'));
+  function change(value){
+    preferred=value===null?0:clamp(value,190,Number(handle.getAttribute('aria-valuemax')));
     apply();
   }
-  const persist=side=>set(side+'-width',String(preferred[side]));
-  for(const side of sides){
-    const handle=handles[side]=app.querySelector('[data-divider='+side+']');
-    const direction=side==='left'?1:-1;
-    preferred[side]=Number(get(side+'-width'))||0;
-    handle.setAttribute('aria-valuemin',minimum[side]);
-    handle.addEventListener('pointerdown',e=>{
-      if(drag||e.button!==0||!e.isPrimary)return;
-      handle.setPointerCapture(e.pointerId);
-      drag={pointer:e.pointerId,x:e.clientX,width:Number(handle.getAttribute('aria-valuenow'))};
-      app.classList.add('resizing');
-    });
-    handle.addEventListener('pointermove',e=>{
-      if(e.pointerId===drag?.pointer)change(side,drag.width+direction*(e.clientX-drag.x));
-    });
-    handle.addEventListener('lostpointercapture',e=>{
-      if(e.pointerId!==drag?.pointer)return;
-      drag=null;
-      app.classList.remove('resizing');
-      persist(side);
-    });
-    handle.addEventListener('dblclick',()=>{change(side,null);persist(side)});
-    handle.addEventListener('keydown',e=>{
-      if(e.altKey||e.metaKey||e.ctrlKey)return;
-      if(!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(e.key))return;
-      e.preventDefault();
-      const current=Number(handle.getAttribute('aria-valuenow'));
-      const step=direction*(e.shiftKey?32:8)*(e.key==='ArrowRight'?1:-1);
-      change(side,e.key==='Enter'?null:e.key==='Home'?minimum[side]:e.key==='End'?Infinity:current+step);
-      persist(side);
-    });
-  }
-  window.addEventListener('resize',()=>{priority=undefined;apply()});
+  function persist(){set('left-width',String(preferred))}
+  handle.addEventListener('pointerdown',e=>{
+    if(drag||e.button!==0||!e.isPrimary)return;
+    handle.setPointerCapture(e.pointerId);
+    drag={pointer:e.pointerId,x:e.clientX,width:current()};
+    app.classList.add('resizing');
+  });
+  handle.addEventListener('pointermove',e=>{
+    if(e.pointerId===drag?.pointer)change(drag.width+e.clientX-drag.x);
+  });
+  handle.addEventListener('lostpointercapture',e=>{
+    if(e.pointerId!==drag?.pointer)return;
+    drag=null;
+    app.classList.remove('resizing');
+    persist();
+  });
+  handle.addEventListener('dblclick',()=>{change(null);persist()});
+  handle.addEventListener('keydown',e=>{
+    if(e.altKey||e.metaKey||e.ctrlKey)return;
+    if(!['ArrowLeft','ArrowRight','Home','End','Enter'].includes(e.key))return;
+    e.preventDefault();
+    const step=(e.shiftKey?32:8)*(e.key==='ArrowRight'?1:-1);
+    change(e.key==='Enter'?null:e.key==='Home'?190:e.key==='End'?Infinity:current()+step);
+    persist();
+  });
+  window.addEventListener('resize',apply);
   apply();
   return apply;
 }

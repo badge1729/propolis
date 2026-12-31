@@ -9,6 +9,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use palomar::metadata_schema;
+pub(crate) fn palomar_support(pin: &str) -> Result<()> {
+    palomar::toolchain(pin)
+}
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -17,6 +20,32 @@ use std::{
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
+
+/// The inventory is shared by the publisher, archiver and offline verifier.
+pub(crate) fn artifacts(palomar: bool) -> impl Iterator<Item = &'static str> {
+    let modules: &[&str] = if palomar {
+        &[
+            "Solution.lean",
+            "Challenge.lean",
+            "formalization.yaml",
+            "comparator.json",
+            "LICENSE",
+        ]
+    } else {
+        &["Proof.lean"]
+    };
+    [
+        "Paper.pdf",
+        "paper/Paper.md",
+        "paper/Paper.tex",
+        "README.md",
+        "lakefile.toml",
+        "lake-manifest.json",
+        "lean-toolchain",
+    ]
+    .into_iter()
+    .chain(modules.iter().copied())
+}
 
 pub(crate) fn parent(project: &Path) -> Result<PathBuf> {
     let mut parent = project.to_path_buf();
@@ -85,7 +114,7 @@ impl Request {
         let graph = Graph::new(db.focused(root, &self.paper)?);
         let record = graph.current(&self.paper)?;
         ensure!(
-            matches!(record.kind, Kind::Document | Kind::Argument),
+            matches!(record.kind(), Kind::Document | Kind::Argument),
             "The manuscript must be a saved document"
         );
         if let Some(rev) = self.paper_revision {
@@ -142,43 +171,116 @@ fn write(dir: &Path, files: &Files) -> Result<()> {
     Ok(())
 }
 impl Package {
-    pub fn commit(&self, project: &Path) -> Result<PathBuf> {
-        let dir = parent(project)?.join(&self.name);
-        if let Err(e) = fs::rename(self.staged.path(), &dir) {
-            if !dir.try_exists()? {
-                return Err(e).context("Publishing proof package");
-            }
-            let mut count = 0;
-            for entry in walkdir::WalkDir::new(&dir).follow_root_links(false) {
-                let entry = entry?;
-                let file = entry
-                    .path()
-                    .strip_prefix(&dir)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if entry.file_type().is_dir()
-                    && (file.is_empty()
-                        || self
-                            .files
-                            .keys()
-                            .any(|k| k.starts_with(&format!("{file}/"))))
-                {
-                    continue;
-                }
-                ensure!(
-                    entry.file_type().is_file()
-                        && self.files.get(&file) == Some(&fs::read(entry.path())?),
-                    "Existing publication changed at {}. Preserve or move it before retrying.",
-                    entry.path().display()
-                );
-                count += 1;
-            }
-            ensure!(
-                count == self.files.len(),
-                "Existing publication is incomplete"
-            );
+    fn stage(
+        project: &Path,
+        name: String,
+        files: Files,
+        proof: &'static str,
+        format: &'static str,
+        comparator: &'static str,
+    ) -> Result<Self> {
+        let staged = tempfile::tempdir_in(parent(project)?)?;
+        write(staged.path(), &files)?;
+        Ok(Self {
+            proof,
+            format,
+            comparator,
+            name,
+            files,
+            staged,
+        })
+    }
+
+    pub fn build(
+        project: &Path,
+        cert: &crate::workspace::Certificate,
+        paper: Option<&Manuscript>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let theorem = &cert.receipt.verification.identity.theorem;
+        ensure!(lean::identifier(theorem), "Missing Lean theorem name");
+        ensure!(
+            cert.receipt.verification.identity.source_hash == digest(&cert.source),
+            "Certified source mismatch"
+        );
+        if let Some(paper) = paper {
+            return paper.build(project, cert, cancelled);
+        }
+        Self::plain(
+            project,
+            theorem,
+            &cert.source,
+            &serde_json::to_value(&cert.receipt)?,
+        )
+    }
+
+    fn plain(project: &Path, theorem: &str, source: &str, receipt: &Value) -> Result<Self> {
+        let metadata = pretty(receipt)?;
+        let name = format!(
+            "{}-{}",
+            theorem.chars().take(40).collect::<String>(),
+            &digest(&metadata)[..16]
+        );
+        let files = Files::from([
+            ("Proof.lean".into(), source.as_bytes().to_vec()),
+            ("Proof.json".into(), metadata),
+        ]);
+        Self::stage(project, name, files, "Proof.lean", "lean", "not applicable")
+    }
+
+    #[cfg(test)]
+    fn commit(&self, project: &Path) -> Result<PathBuf> {
+        let (dir, created) = self.publish(project)?;
+        if !created {
+            self.compare(&dir, &|| false)?;
         }
         Ok(dir)
+    }
+
+    pub fn publish(&self, project: &Path) -> Result<(PathBuf, bool)> {
+        let dir = parent(project)?.join(&self.name);
+        if !dir.try_exists()? {
+            match fs::rename(self.staged.path(), &dir) {
+                Ok(()) => return Ok((dir, true)),
+                Err(e) if !dir.try_exists()? => return Err(e).context("Publishing proof package"),
+                Err(_) => {}
+            }
+        }
+        Ok((dir, false))
+    }
+
+    pub fn compare(&self, dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let mut count = 0;
+        for entry in walkdir::WalkDir::new(dir).follow_root_links(false) {
+            ensure!(!cancelled(), "Publication cancelled");
+            let entry = entry?;
+            let file = entry
+                .path()
+                .strip_prefix(dir)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if entry.file_type().is_dir()
+                && (file.is_empty()
+                    || self
+                        .files
+                        .keys()
+                        .any(|k| k.starts_with(&format!("{file}/"))))
+            {
+                continue;
+            }
+            ensure!(
+                entry.file_type().is_file()
+                    && self.files.get(&file) == Some(&fs::read(entry.path())?),
+                "Existing publication changed at {}. Preserve or move it before retrying.",
+                entry.path().display()
+            );
+            count += 1;
+        }
+        ensure!(
+            count == self.files.len(),
+            "Existing publication is incomplete"
+        );
+        Ok(())
     }
 }
 
@@ -199,22 +301,17 @@ impl Manuscript {
         let graph = Graph::new(db.focused(root, &self.document.id)?);
         require_revision(self.document.revision, graph.current(&self.document.id)?)
     }
-    pub fn build(
+    fn build(
         &self,
         project: &Path,
-        source: &str,
-        challenge: Option<&str>,
-        export: &Value,
+        cert: &crate::workspace::Certificate,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Package> {
-        let verification = &export["verification"];
-        let theorem = verification["theorem"]
-            .as_str()
-            .filter(|s| lean::identifier(s))
-            .context("Missing theorem")?;
-        ensure!(
-            verification["sourceHash"] == digest(source),
-            "Certified source mismatch"
-        );
+        let export = &cert.receipt;
+        let verification = &export.verification;
+        let source = cert.source.as_str();
+        let theorem = verification.identity.theorem.as_str();
+        let challenge = cert.challenge.as_deref();
         let (format, proof) = if self.palomar {
             ("palomar", "Solution.lean")
         } else {
@@ -225,18 +322,18 @@ impl Manuscript {
         if self.palomar {
             let challenge = challenge.context("Missing Palomar challenge")?;
             ensure!(
-                verification["targetHash"] == digest(challenge),
+                verification.identity.target_hash == digest(challenge),
                 "Certified challenge mismatch"
             );
             palomar::files(self, challenge, source, theorem, &mut files)?;
         }
         let deadline = Deadline {
-            phase: Phase::Publication,
+            phase: Phase::Publication(cancelled),
             cancel: &AtomicBool::new(false),
             end: Instant::now() + Duration::from_secs(600),
         };
         ensure!(
-            verification["toolchain"] == self.pin,
+            verification.toolchain.as_deref() == Some(self.pin.as_str()),
             "Certified Lean toolchain changed"
         );
         let tex = paper::render(self, theorem)?;
@@ -264,12 +361,17 @@ impl Manuscript {
         }
         readme.push_str("## Typesetting\n\nRun `tectonic --untrusted paper/Paper.tex --outdir .` to rebuild the PDF.\n");
         files.insert("README.md".into(), readme.into_bytes());
+        ensure!(
+            artifacts(self.palomar).all(|name| files.contains_key(name))
+                && files.len() == artifacts(self.palomar).count(),
+            "Unexpected publication inventory"
+        );
         let hashes: BTreeMap<_, _> = files
             .iter()
             .map(|(name, data)| (name, digest(data)))
             .collect();
         let receipt = pretty(
-            &json!({"format":format,"paper":self.pin(),"verification":verification,"status":export["status"],"id":export["id"],"revision":export["revision"],"root":export["root"],"lakeBuild":"passed","comparator":comparator,"sha256":hashes}),
+            &json!({"format":format,"paper":self.pin(),"verification":verification,"status":export.status,"id":export.id,"revision":export.revision,"root":export.root,"lakeBuild":"passed","comparator":comparator,"sha256":hashes}),
         )?;
         let name = format!(
             "{}-{format}-{}",
@@ -277,16 +379,7 @@ impl Manuscript {
             &digest(&receipt)[..16]
         );
         files.insert("verification/Receipt.json".into(), receipt);
-        let staged = tempfile::tempdir_in(parent(project)?)?;
-        write(staged.path(), &files)?;
-        Ok(Package {
-            format,
-            proof,
-            name,
-            files,
-            staged,
-            comparator,
-        })
+        Package::stage(project, name, files, proof, format, comparator)
     }
 
     fn rebuild(
@@ -357,24 +450,7 @@ impl Manuscript {
         );
         let tmp = tempfile::tempdir()?;
         write(tmp.path(), files)?;
-        let compiler = lean::Compiler::resolve(project, deadline)?;
-        let run = |task: &str| {
-            let mut cmd = compiler.build_command(tmp.path());
-            cmd.arg(task);
-            crate::process::capture(cmd, deadline)
-        };
-        run("build").context("Standalone lake build failed. Include local definitions as workspace dependencies and pin external packages.")?;
-        let status = if !self.palomar {
-            "not applicable"
-        } else if cfg!(target_os = "linux")
-            && std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .any(|p| p.join("bwrap").is_file())
-        {
-            run("comparator").context("Palomar Comparator failed")?;
-            "passed"
-        } else {
-            "unavailable"
-        };
+        let status = rebuild(project, tmp.path(), self.palomar, deadline)?;
         for (name, bytes) in files.iter() {
             ensure!(
                 fs::read(tmp.path().join(name))? == *bytes,
@@ -389,6 +465,33 @@ impl Manuscript {
         }
         Ok(status)
     }
+}
+
+pub(crate) fn rebuild(
+    project: &Path,
+    dir: &Path,
+    palomar: bool,
+    deadline: &Deadline,
+) -> Result<&'static str> {
+    let compiler = lean::Compiler::resolve(project, deadline)?;
+    let run = |task: &str| {
+        let mut cmd = compiler.build_command(dir);
+        cmd.arg(task);
+        crate::process::capture(cmd, deadline)
+    };
+    run("build").context("Standalone lake build failed. Include local definitions as workspace dependencies and pin external packages.")?;
+    let status = if !palomar {
+        "not applicable"
+    } else if cfg!(target_os = "linux")
+        && std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|p| p.join("bwrap").is_file())
+    {
+        run("comparator").context("Palomar Comparator failed")?;
+        "passed"
+    } else {
+        "unavailable"
+    };
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -433,17 +536,15 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let project = tmp.path();
         let publish = || -> Result<PathBuf> {
-            let staged = tempfile::tempdir_in(parent(project)?)?;
             let files = Files::from([("paper/Paper.tex".into(), b"original".to_vec())]);
-            write(staged.path(), &files)?;
-            Package {
-                proof: "Proof.lean",
-                format: "paper",
-                comparator: "not applicable",
-                name: "example".into(),
+            Package::stage(
+                project,
+                "example".into(),
                 files,
-                staged,
-            }
+                "Proof.lean",
+                "paper",
+                "not applicable",
+            )?
             .commit(project)
         };
         let dir = publish()?;
@@ -452,6 +553,29 @@ mod tests {
         fs::write(&file, "edited")?;
         assert!(publish().is_err());
         assert_eq!(fs::read_to_string(file)?, "edited");
+        Ok(())
+    }
+    #[test]
+    fn repeated_publication_preserves_local_edits_and_separates_receipts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let project = tmp.path();
+        let publish = |project: &Path, receipt: &Value, source: &str| {
+            Package::plain(project, "Parity.odd", source, receipt)?.commit(project)
+        };
+        let receipt = json!({"verification":{"theorem":"Parity.odd"},"revision":1});
+        let source = "theorem Parity.odd : True := by\n  trivial\n";
+        let before = lean::fingerprint(project)?;
+        let dir = publish(project, &receipt, source)?;
+        assert_eq!(lean::fingerprint(project)?, before);
+        assert_eq!(publish(project, &receipt, source)?, dir);
+        let proof = dir.join("Proof.lean");
+        assert_eq!(fs::read_to_string(&proof)?, source);
+        fs::write(&proof, "local edit")?;
+        assert!(publish(project, &receipt, source).is_err());
+        let mut next = receipt;
+        next["revision"] = json!(2);
+        assert_ne!(publish(project, &next, source)?, dir);
+        assert_eq!(fs::read_to_string(proof)?, "local edit");
         Ok(())
     }
 }

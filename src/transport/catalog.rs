@@ -129,7 +129,7 @@ fn registrations(index: &Path, updating: bool) -> Result<Vec<PathBuf>> {
 
 /// Advisory history belongs to the attaching installation, including when
 /// another compatible installation started this project's service.
-pub(super) fn remember(exe: &Path, project: &Path) -> Result<()> {
+pub(crate) fn remember(exe: &Path, project: &Path) -> Result<()> {
     let index = catalog(exe)?;
     let guard = gate(&index, "recent.lock")?;
     fs2::FileExt::lock_exclusive(&guard)?;
@@ -261,8 +261,29 @@ pub fn sessions(include_recent: bool) -> Result<Value> {
 
 pub struct UpdateGuard {
     _gate: File,
-    _image: File,
-    pub drained: Vec<PathBuf>,
+    _image: Option<File>,
+    restart: Restart,
+}
+
+struct Restart {
+    executable: PathBuf,
+    drained: Vec<PathBuf>,
+}
+impl Drop for Restart {
+    fn drop(&mut self) {
+        // Both admission locks have already been released. An unsuccessful
+        // activation must not leave the earlier idle owners offline.
+        for project in &self.drained {
+            if let Err(error) = super::autostart(project, &self.executable, |_| {}) {
+                eprintln!("Could not resume {}: {error:#}", project.display());
+            }
+        }
+    }
+}
+impl UpdateGuard {
+    pub fn activated(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.restart.drained)
+    }
 }
 
 // On Windows mandatory exclusive locks would also prevent reading the image
@@ -287,7 +308,10 @@ fn exclusive_image(file: &File) -> std::io::Result<()> {
 /// Only retire idle, automatically started services from this installation.
 /// Check every owner before stopping any. Owners recheck at dispatch, so a
 /// new job racing the update cannot be interrupted by it.
-pub fn prepare_update(current: &Path) -> Result<UpdateGuard> {
+pub fn prepare_update(
+    current: &Path,
+    mut preflight: impl FnMut(&Path) -> Result<()>,
+) -> Result<UpdateGuard> {
     let index = catalog(current)?;
     let guard = gate(&index, "lock")?;
     fs2::FileExt::try_lock_exclusive(&guard)
@@ -334,6 +358,15 @@ pub fn prepare_update(current: &Path) -> Result<UpdateGuard> {
         );
         targets.push((project, inbox));
     }
+    let mut update = UpdateGuard {
+        _gate: guard,
+        _image: None,
+        restart: Restart {
+            executable: current.to_owned(),
+            drained: Vec::new(),
+        },
+    };
+    let drained = &mut update.restart.drained;
     for action in ["check", "drain"] {
         for (project, inbox) in &targets {
             exchange(
@@ -342,20 +375,27 @@ pub fn prepare_update(current: &Path) -> Result<UpdateGuard> {
                 Some(Duration::from_secs(10)),
                 || false,
             )
-            .with_context(|| format!("Unable to update while {} is in use", project.display()))?;
+            .with_context(|| {
+                format!(
+                    "Unable to update while {} is in use. Already drained: {drained:?}",
+                    project.display()
+                )
+            })?;
+            if action == "check" {
+                preflight(project)?;
+            } else {
+                drained.push(project.clone());
+            }
         }
     }
     // Only the requesting registry can negotiate a graceful drain. An
     // undiscoverable owner must veto replacement without exposing its path.
     let image = File::open(current)?;
-    exclusive_image(&image).context(
-        "Another session is using this Propolis executable. Let its work finish and stop its service from the original session directory before updating",
-    )?;
-    Ok(UpdateGuard {
-        _gate: guard,
-        _image: image,
-        drained: targets.into_iter().map(|(p, _)| p).collect(),
-    })
+    exclusive_image(&image).with_context(|| format!(
+        "Another session is using this Propolis executable. Let its work finish and stop its service from the original session directory before updating. Already drained: {drained:?}",
+    ))?;
+    update._image = Some(image);
+    Ok(update)
 }
 
 #[test]

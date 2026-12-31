@@ -23,14 +23,21 @@ pub(crate) const DEFAULT_TIME: u64 = 30_000;
 pub(crate) const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_TIME: u64 = 7 * 24 * 60 * 60 * 1000;
 
-fn limit(request: &Value, key: &str, default: u64, max: u64) -> Result<u64> {
-    let Some(value) = request.get(key) else {
-        return Ok(default);
-    };
-    value
-        .as_u64()
-        .filter(|v| (1..=max).contains(v))
-        .with_context(|| format!("{key} must be an integer between 1 and {max}"))
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Program<'a> {
+    language: &'a str,
+    source: &'a str,
+    #[serde(default = "default_time")]
+    timeout_ms: u64,
+    #[serde(default = "default_output")]
+    output_limit: u64,
+}
+fn default_time() -> u64 {
+    DEFAULT_TIME
+}
+fn default_output() -> u64 {
+    DEFAULT_OUTPUT
 }
 
 /// Available program formats. Runtime tools are optional and discovered locally.
@@ -206,12 +213,21 @@ pub fn runtimes() -> Value {
 /// Invalid requests and host I/O failures return errors. Program failures
 /// and incomplete runs are reported in the returned result.
 pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value> {
-    let language = request["language"]
-        .as_str()
-        .context("Expected a language")?;
-    let source = request["source"].as_str().context("Expected source text")?;
-    let timeout_ms = limit(request, "timeoutMs", DEFAULT_TIME, MAX_TIME)?;
-    let output_limit = limit(request, "outputLimit", DEFAULT_OUTPUT, MAX_OUTPUT)? as usize;
+    let Program {
+        language,
+        source,
+        timeout_ms,
+        output_limit,
+    } = <Program as serde::Deserialize>::deserialize(request)?;
+    ensure!(
+        (1..=MAX_TIME).contains(&timeout_ms),
+        "timeoutMs must be an integer between 1 and {MAX_TIME}"
+    );
+    ensure!(
+        (1..=MAX_OUTPUT).contains(&output_limit),
+        "outputLimit must be an integer between 1 and {MAX_OUTPUT}"
+    );
+    let output_limit = output_limit as usize;
     let budget = Budget {
         cancel,
         end: Instant::now() + Duration::from_millis(timeout_ms),

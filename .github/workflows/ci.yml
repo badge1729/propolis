@@ -18,7 +18,7 @@ jobs:
   check:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -66,14 +66,9 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
           node scripts/test-release.mjs "$exe"
           node scripts/test-install.mjs "$exe"
-      - name: Upgrade and restore a workspace from the published Windows v0.3.0 build
-        if: runner.os == 'Windows'
-        shell: bash
+      - name: Verify Standard and Palomar packages and restored objective
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          previous="$(cygpath -u "$RUNNER_TEMP")/propolis-v0.3.0.exe"
-          curl --fail --silent --show-error --location --retry 3 --max-time 180 \
-            https://github.com/badge1729/propolis/releases/download/v0.3.0/propolis-windows-x86_64.exe \
-            --output "$previous"
-          echo "fb3f727ac8ac1e61c937ca1cfb1f2f4b85b689cd3dcf8fe1510ead475313faa1  $previous" | sha256sum --check
-          node scripts/test-migration.mjs "$previous" target/release/propolis.exe
+          elan toolchain install leanprover/lean4:v4.36.0
+          target/release/propolis verify tests/fixtures/evidence-v2.prop --trust --require-resolved ea6b5d44-c690-43b6-aca6-519b1bebc005
+          node scripts/test-publication.mjs target/release/propolis

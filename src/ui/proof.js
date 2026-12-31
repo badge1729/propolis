@@ -44,7 +44,7 @@ function receipt({byId},root,proof){
   if(reached.size===order.size)return trace;
 }
 
-export function proofRoute(index,root,selection,preferred){
+export function proofRoute(index,root,selection,preferred,load){
   const {byId,items}=index;
   const selected=byId.get(selection);
   const requested=byId.get(preferred)||selected;
@@ -55,7 +55,8 @@ export function proofRoute(index,root,selection,preferred){
   const attempts=items.filter(i=>i.kind==='proof'&&target(i)?.id===goalId)
     .sort((a,b)=>priority(a,decisive)-priority(b,decisive));
   const proof=specific??attempts[0];
-  const trace=receipt(index,root,proof);
+  const detail=proof&&!proof.proofTrace&&(checked(proof)||proof.previouslyChecked)?load?.(proof):null;
+  const trace=receipt(index,root,detail??proof);
   const goal=trace?.target||target(proof)||byId.get(goalId);
   const premises=trace?.requires??proof?.links?.filter(p=>p.rel==='requires')??[];
   const earlier=!!trace?.historical,stale=proof&&stage(proof)==='stale';
@@ -122,6 +123,7 @@ export function proofRoute(index,root,selection,preferred){
   }
   let caption;
   if(!proof)caption='No proof yet · Select a proof or statement in the sidebar';
+  else if(detail?.loading)caption='Loading Lean dependencies...';
   else if(!trace)caption=stale?'Inputs changed · Recheck this proof':
     checked(proof)||proof.previouslyChecked?'Declared inputs · Recheck to trace Lean dependencies':'Draft · Dashed lines show declared inputs';
   else{

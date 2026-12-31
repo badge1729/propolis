@@ -14,9 +14,10 @@ test('only observed, on-target research calls establish treatment use', () => {
   const starts = [{ agent: 1 }, { agent: 2 }];
   const measure = (...calls) => activity({ root, trace: [...starts, ...calls] }, 'binary', 2);
   const context = { ...read, agent: 2, op: 'context' };
-  assert.deepEqual(measure(read, context), { requests: 2, failures: 0, reached: 2, complete: true });
+  assert.deepEqual(measure(read, context), { requests: 2, failures: 0, reached: 2, complete: false });
   assert.deepEqual(measure(read, { ...context, ok: false }),
     { requests: 2, failures: 1, reached: 1, complete: false });
+  assert.throws(() => measure(read, context, {agent:1, location:'files', root:null}), /Contaminated/);
   assert.throws(() => measure(read), /Missing Propolis activity/);
   assert.throws(() => measure(read, { ...context, op: 'guide' }), /Missing Propolis activity/);
   assert.throws(() => measure(read, { ...context, root: 'other' }), /Wrong investigation/);
@@ -69,6 +70,8 @@ const adapter = [process.execPath, '-e', `
     } else if (!fs.readFileSync('research.txt', 'utf8').includes('@1 r2')) process.exit(4);
   }
   const answer = prompt.includes('a³') ? [1, 12, 9, 10] : 'Blinded candidate';
+  log({location: binary ? 'propolis' : 'files', root,
+    sha256: require('node:crypto').createHash('sha256').update(JSON.stringify(answer)).digest('hex')});
   console.log(JSON.stringify({ answer, usage: { usd: 0.1, inputTokens: 2, outputTokens: 3, cachedTokens: 1, toolCalls: binary ? 1 : 0 } }));
 `];
 
@@ -146,6 +149,17 @@ test('a slow certification waits for the same job and grades its exact revision'
   assert.equal(requests[1].wait, true);
   assert.ok(requests[1].waitMs > requests[0].timeoutMs);
   assert.deepEqual(requests[2], { op: 'read', root: 'goal', id: '@1', revision: 1, detail: true });
+});
+
+test('missing and interrupted traces preserve the other trials', t => {
+  const dir = output(t);
+  const broken = [process.execPath, '-e', `
+    const fs = require('node:fs');
+    const { tracePath, prompt } = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (prompt.startsWith('Continue')) fs.writeFileSync(tracePath, '{"agent":1}\\n{');
+  `];
+  run({ adapter: broken, settings, arms: { a: null, b: null }, only: ['roots','two-cubes'] }, dir);
+  assert.equal(score(dir).byArm.a.verdicts['invalid-trace'], 2);
 });
 
 const bin = process.env.PROPOLIS_EVAL_BIN;

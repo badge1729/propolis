@@ -1,7 +1,6 @@
 //! Search results point to specific revisions. Cross-investigation results
 //! and source files are leads only.
 use super::{Kind, Row, State, array, exact_pin, paginate, read_request, short, text};
-use crate::model::archived;
 use crate::protocol::{Op, Query};
 use anyhow::{Result, ensure};
 use regex::{Regex, RegexBuilder};
@@ -138,10 +137,16 @@ fn passage(text: &str, at: usize) -> (String, usize) {
     (short(&text[start..], 240), line)
 }
 
+struct SearchRoot {
+    id: String,
+    label: String,
+    pins: Vec<crate::model::ViewPin>,
+}
+
 fn search_record<'r>(
     term: &Term,
     entry: Row<'r>,
-    root: Option<Row<'_>>,
+    root: Option<&SearchRoot>,
     query: &Query,
     hits: &mut Results,
 ) {
@@ -257,7 +262,7 @@ fn search_record<'r>(
         }
         let formal = text(row, "formal");
         if !formal.is_empty() {
-            if formal.len() <= 1024 && !(row["preview"] == true && formal == "…") {
+            if formal.len() <= 1024 && !(entry.facts.preview && formal == "…") {
                 hit["formal"] = json!(formal);
             } else {
                 hit["truncated"] = json!(true);
@@ -270,24 +275,23 @@ fn search_record<'r>(
         }
         if let Some(root) = root {
             if library {
-                hit["investigation"] = json!(short(root.label(), 120));
+                hit["investigation"] = json!(short(&root.label, 120));
             }
             // A working definition can differ from the revision pinned
             // by the question. Keep both reads available.
-            if let Some(link) = root.links().iter().find(|l| {
-                l["pinned"] == true && l["id"] == hit["id"] && l["revision"] != hit["revision"]
-            }) {
+            if let Some(link) = root
+                .pins
+                .iter()
+                .find(|l| l.pinned && l.id == entry.id && l.revision != entry.facts.revision)
+            {
                 hit["targetInput"] = json!({
-                    "revision":link["revision"],"pinned":true,
-                    "readRequest":read_request(&hit["root"],link)
+                    "revision":link.revision,"pinned":true,
+                    "readRequest":read_request(&hit["root"],&exact_pin(&hit["root"],link))
                 });
             }
         }
-        if archived(row) {
-            hit["archived"] = json!(true);
-        }
         if entry.kind == Kind::Proof {
-            if row["signatureTruncated"] == true {
+            if entry.facts.signature_truncated {
                 hit["signatureTruncated"] = json!(true);
             } else if let Some(signature) = row.get("signature") {
                 hit["signature"] = signature.clone();
@@ -357,43 +361,50 @@ impl<'a> Search<'a> {
     /// time, only for a nonempty query and only after applying the filters.
     pub(crate) fn scan(
         &mut self,
-        records: &[Value],
-        expand: impl Fn(&Value) -> Result<Value>,
+        records: Vec<crate::model::ViewRecord>,
+        mut expand: impl FnMut(&mut crate::model::ViewRecord) -> Result<()>,
     ) -> Result<()> {
         let root = records
             .iter()
-            .find(|row| row["kind"] == "problem")
-            .map(|r| Row::new(self.q, r))
+            .find(|r| r.kind == Kind::Problem)
+            .map(|r| -> Result<_> {
+                let data = r.render()?;
+                let row = Row::new(self.q, r, &data)?;
+                Ok(SearchRoot {
+                    id: row.id.to_owned(),
+                    label: row.label().to_owned(),
+                    pins: row.links().iter().filter(|l| l.pinned).cloned().collect(),
+                })
+            })
             .transpose()?;
-        for raw in records.iter().rev() {
-            let summary = Row::new(self.q, raw)?;
-            if !summary.matches(self.q) {
+        for mut raw in records.into_iter().rev() {
+            let data = raw.render()?;
+            if !Row::new(self.q, &raw, &data)?.matches(self.q) {
                 continue;
             }
             let exact;
-            let entry = if !self.term.query.is_empty()
-                && (raw["preview"] == true || raw["signatureTruncated"] == true)
+            let rendered = if !self.term.query.is_empty()
+                && (raw.facts.preview || raw.facts.signature_truncated)
             {
-                exact = expand(raw)?;
+                expand(&mut raw)?;
+                exact = raw.render()?;
                 ensure!(
                     [
                         "root", "id", "revision", "version", "kind", "status", "stale"
                     ]
                     .iter()
-                    .all(|&k| raw[k] == exact[k]),
+                    .all(|&k| data[k] == exact[k]),
                     "Expanded search record identity mismatch"
                 );
-                Row {
-                    data: &exact,
-                    ..summary
-                }
+                &exact
             } else {
-                summary
+                &data
             };
+            let entry = Row::new(self.q, &raw, rendered)?;
             search_record(
                 &self.term,
                 entry,
-                root.filter(|r| r.data["id"] == raw["root"]),
+                root.as_ref().filter(|r| r.id == raw.facts.root),
                 self.q,
                 &mut self.hits,
             );
@@ -402,6 +413,9 @@ impl<'a> Search<'a> {
     }
 
     pub(crate) fn finish(self, project: &Path) -> Value {
+        self.finish_with(project, &|| false)
+    }
+    pub(crate) fn finish_with(self, project: &Path, cancelled: &dyn Fn() -> bool) -> Value {
         let Self { q, term, mut hits } = self;
         let library = q.op == Op::Library;
         let offset = q.offset.unwrap_or_default();
@@ -418,7 +432,9 @@ impl<'a> Search<'a> {
             let local = q.project_files.unwrap_or(!library || list_files)
                 && (!term.query.is_empty() || list_files);
             if local || q.mathlib {
-                source::search(project, local, q.mathlib, &term, &mut hits, &mut reply);
+                source::search(
+                    project, local, q.mathlib, &term, &mut hits, &mut reply, cancelled,
+                );
             }
         }
         let mut ranked: Vec<_> = hits.ranked.into_values().rev().flatten().collect();

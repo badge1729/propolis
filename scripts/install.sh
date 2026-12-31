@@ -9,7 +9,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version) version=${2:?Missing release version} ;;
         --install-dir) directory=${2:?Missing install directory} ;;
-        *) fail "Usage: sh install.sh [--version v0.4.0] [--install-dir DIR]" ;;
+        *) fail "Usage: sh install.sh [--version v0.5.0] [--install-dir DIR]" ;;
     esac
     shift 2
 done
@@ -32,8 +32,8 @@ if [ "$version" = latest ]; then
     version=${location##*/}
 fi
 version=${version#v}
-case "$version" in *[!0-9.]*) fail 'Expected a release version such as v0.4.0.' ;; esac
-printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail 'Expected a release version such as v0.4.0.'
+case "$version" in *[!0-9.]*) fail 'Expected a release version such as v0.5.0.' ;; esac
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail 'Expected a release version such as v0.5.0.'
 if [ "${PROPOLIS_RESOLVE_ONLY:-}" = 1 ]; then printf '%s\n' "$version"; exit 0; fi
 url=$releases/download/v$version
 
@@ -61,7 +61,7 @@ expected=$(awk -v name="$asset" 'substr($0,65)=="  "name {print substr($0,1,64)}
 [ "${#expected}" = 64 ] || fail "Expected one SHA256SUMS entry for $asset."
 if [ -f "$exe" ]; then
     [ "$(checksum "$exe")" = "$expected" ] ||
-        fail "A different executable exists at $exe. For v0.4.0 or newer, run propolis update. For older versions use --install-dir with an empty directory."
+        fail "A different executable exists at $exe. For v0.5.0 or newer, run propolis update. For older versions use --install-dir with an empty directory."
     if [ ! -x "$exe" ]; then chmod 755 "$exe"; fi
 else
     fetch -o "$staged" "$url/$asset"

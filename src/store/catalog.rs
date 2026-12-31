@@ -3,7 +3,6 @@
 use super::Store;
 use crate::Record;
 use anyhow::{Result, ensure};
-use rusqlite::params;
 use serde::Deserialize;
 
 #[derive(Default, Deserialize)]
@@ -18,28 +17,6 @@ pub(crate) struct Investigation {
 }
 
 impl Store {
-    pub(super) fn index_catalog(&self) -> Result<()> {
-        let indexed: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('heads') WHERE name='objective')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !indexed {
-            self.db
-                .execute_batch("ALTER TABLE heads ADD COLUMN objective TEXT")?;
-        }
-        let mut update = self
-            .db
-            .prepare("UPDATE heads SET objective=?2 WHERE root=?1 AND id=root")?;
-        for root in self.root_summaries(true)? {
-            update.execute(params![root.id, root.title.trim()])?;
-        }
-        self.db.execute_batch(
-            "CREATE INDEX IF NOT EXISTS by_objective ON heads(objective) WHERE id=root",
-        )?;
-        Ok(())
-    }
-
     /// Resolve ambiguity before fetching any payload. The caller holds the
     /// writer lock through creation if there is no match.
     pub(crate) fn by_title(&self, title: &str, distinct: bool) -> Result<Option<Record>> {
@@ -95,24 +72,11 @@ impl Store {
     }
 
     pub(crate) fn catalog(&self) -> Result<Vec<Investigation>> {
-        // A read-only viewer can still encounter a pre-preview database.
-        let schema: i64 = self
-            .db
-            .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        self.root_summaries(schema >= 3)
-    }
-
-    fn root_summaries(&self, previews: bool) -> Result<Vec<Investigation>> {
-        let value = if previews {
-            "coalesce(h.preview,r.data)"
-        } else {
-            "r.data"
-        };
-        let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT h.id,h.revision,{value}
+        let mut stmt = self.db.prepare_cached(
+            "SELECT h.id,h.revision,coalesce(h.preview,r.data)
              FROM heads h JOIN records r USING(root,id,revision)
-             WHERE h.id=h.root ORDER BY r.rowid"
-        ))?;
+             WHERE h.id=h.root ORDER BY r.rowid",
+        )?;
         let mut rows = stmt.query([])?;
         let mut roots = Vec::new();
         while let Some(row) = rows.next()? {

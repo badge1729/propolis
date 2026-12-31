@@ -383,7 +383,6 @@ pub fn request_live(project: &Path, q: Value) -> Result<Value> {
 
 pub use request_live as request;
 
-#[cfg(any(windows, test))]
 pub(crate) fn observe(project: &Path, q: Value) -> Result<Value> {
     let wait = Duration::from_secs(if q["op"] == "list" { 1 } else { 5 });
     exchange(

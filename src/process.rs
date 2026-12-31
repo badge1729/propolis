@@ -57,7 +57,7 @@ impl Group {
             child,
         })
     }
-    fn stop_tree(&mut self) {
+    pub(crate) fn stop_tree(&mut self) {
         if let Some(id) = self.group.take() {
             // SAFETY: the child was started as leader of a new process group.
             unsafe {
@@ -168,7 +168,7 @@ mod windows {
             Ok(process)
         }
 
-        pub(super) fn stop_tree(&mut self) {
+        pub(crate) fn stop_tree(&mut self) {
             drop(self.job.take());
         }
     }
@@ -243,22 +243,34 @@ pub(crate) fn unpack(
     Ok(())
 }
 
-pub(crate) enum Phase {
+pub(crate) enum Phase<'a> {
     Program(u64),
-    Publication,
+    Publication(&'a dyn Fn() -> bool),
     Setup,
     Lean(&'static str),
 }
 pub(crate) struct Deadline<'a> {
     pub cancel: &'a AtomicBool,
     pub end: Instant,
-    pub phase: Phase,
+    pub phase: Phase<'a>,
 }
 
 impl Deadline<'_> {
+    /// Forward only the unused budget to a child operation with a millisecond API.
+    pub fn remaining_ms(&self) -> Result<u64> {
+        self.check()?;
+        let ms = self
+            .end
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        Ok(u64::try_from(ms.max(1))?)
+    }
+
     pub fn check(&self) -> Result<()> {
-        let program = matches!(self.phase, Phase::Program(_) | Phase::Publication);
-        if self.cancel.load(Ordering::Acquire) {
+        let program = matches!(self.phase, Phase::Program(_) | Phase::Publication(_));
+        if self.cancel.load(Ordering::Acquire)
+            || matches!(self.phase, Phase::Publication(cancelled) if cancelled())
+        {
             bail!(if program {
                 "Cancelled"
             } else {
@@ -267,16 +279,14 @@ impl Deadline<'_> {
         }
         if Instant::now() >= self.end {
             match self.phase {
-                Phase::Publication => bail!(
+                Phase::Publication(_) => bail!(
                     "Publication build timed out. Check the dependency and typesetting tools."
                 ),
                 Phase::Program(ms) => bail!("Time limit exceeded ({ms} ms)"),
                 Phase::Setup => bail!(
                     "Lean toolchain setup timed out. Check the selected toolchain and network access."
                 ),
-                Phase::Lean(name) => bail!(
-                    "Lean check timed out during {name}. Retry with a larger timeoutMs (finalize --timeout-ms)."
-                ),
+                Phase::Lean(name) => bail!("Lean check timed out during {name}."),
             }
         }
         Ok(())

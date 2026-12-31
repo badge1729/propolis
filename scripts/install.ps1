@@ -17,7 +17,7 @@ if (!$Version -or $Version -eq 'latest') {
     $Version = $uri.Segments[-1]
 }
 if ($Version -cnotmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)$') {
-    throw 'Expected a release version such as v0.4.0.'
+    throw 'Expected a release version such as v0.5.0.'
 }
 if ($env:PROPOLIS_RESOLVE_ONLY -eq '1') { return $Matches[1] }
 $url = "$releases/download/v$($Matches[1])"
@@ -46,7 +46,7 @@ try {
     $expected = $hashes[0]
     if ([IO.File]::Exists($exe)) {
         if (([IO.File]::GetAttributes($exe) -band [IO.FileAttributes]::ReparsePoint) -or (Get-PropolisDigest $exe) -ne $expected) {
-            throw "A different executable exists at $exe. For v0.4.0 or newer, run propolis update. For older versions use -InstallDir with an empty directory."
+            throw "A different executable exists at $exe. For v0.5.0 or newer, run propolis update. For older versions use -InstallDir with an empty directory."
         }
         return $exe
     }

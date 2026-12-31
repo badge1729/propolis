@@ -3,7 +3,7 @@
 use super::Store;
 use crate::{
     Kind, Record,
-    model::{Graph, is_material},
+    model::Graph,
     protocol::{Op, Query},
     views::Search,
 };
@@ -15,11 +15,7 @@ use std::collections::{HashMap, HashSet};
 // Pull direct references into an area's index even if they are outside the
 // area. Include competing proofs of selected statements, then follow every
 // live input transitively so a truncated query never invents a stale pin.
-const AREA: &str = "
-WITH RECURSIVE
-visible(id) AS (
-  SELECT ?1 UNION SELECT id FROM heads WHERE root=?1 AND area IN (SELECT value FROM json_each(?2))
-),
+const CLOSURE: &str = "
 neighbors(id) AS (
   SELECT id FROM visible
   UNION
@@ -35,7 +31,7 @@ selected(id) AS (
     ON i.root=?1 AND i.input=n.id AND i.verdict=1
   UNION
   SELECT i.input FROM selected s CROSS JOIN head_inputs i
-    ON i.root=?1 AND i.subject=s.id
+    ON i.root=?1 AND i.subject=s.id AND i.verdict>=0
 )";
 
 // Page guards cover the transitive consumer set. Restrict the projection
@@ -43,22 +39,18 @@ selected(id) AS (
 const IMPACT: &str = "
 WITH RECURSIVE affected(id) AS (
     SELECT ?3 UNION
-    SELECT i.subject FROM affected a CROSS JOIN head_inputs i ON i.root=?1 AND i.input=a.id
+    SELECT i.subject FROM affected a CROSS JOIN head_inputs i ON i.root=?1 AND i.input=a.id AND i.verdict>=0
 ), selected(id) AS (
     SELECT ?1 UNION SELECT id FROM affected
     UNION SELECT i.input FROM selected s CROSS JOIN head_inputs i
-        ON i.root=?1 AND i.subject=s.id
+        ON i.root=?1 AND i.subject=s.id AND i.verdict>=0
 )";
 
 impl Store {
     /// Small inline records need no duplicate representation. A preview of a
     /// large object always lives in SQLite, so overview reads avoid blob I/O.
     pub(super) fn preview(r: &Record, data: &str) -> Result<Option<String>> {
-        if !data.starts_with('#')
-            && r.content.len() <= 512
-            && r.formal.len() <= 512
-            && r.legacy_result.is_none()
-        {
+        if !data.starts_with('#') && r.content.len() <= 512 && r.formal().len() <= 512 {
             return Ok(None);
         }
         let mut row = serde_json::to_value(r)?;
@@ -75,34 +67,12 @@ impl Store {
                 };
             }
         }
-        if let Some(old) = row.get_mut("legacy_result") {
-            *old = json!({"status":old["status"]});
-        }
         // Witnesses are already bounded at write time. Keep the exact case.
         Ok(Some(serde_json::to_string(&row)?))
     }
 
-    /// Called inside schema migration. Validate every full head before
-    /// indexing it. Do not trust or modify any historical object.
-    pub(super) fn index_previews(&self) -> Result<()> {
-        let mut select = self.db.prepare(
-            "SELECT h.root, h.id, h.revision, r.version, r.data
-             FROM heads h LEFT JOIN records r USING(root,id,revision) ORDER BY h.rowid",
-        )?;
-        let mut update = self
-            .db
-            .prepare("UPDATE heads SET area=?3, preview=?4 WHERE root=?1 AND id=?2")?;
-        let mut rows = select.query([])?;
-        while let Some(row) = rows.next()? {
-            let r = self.decode_record(row)?;
-            let preview = Self::preview(&r, row.get_ref(4)?.as_str()?)?;
-            update.execute(params![r.root, r.id, r.area, preview])?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn persistent(&self) -> bool {
-        self.legacy_objects.is_some()
+        self.db.path().is_some_and(|p| !p.is_empty())
     }
 
     /// Only Lean results from this service epoch can confer live status.
@@ -116,20 +86,54 @@ impl Store {
         )?)
     }
 
+    // A standalone document cannot change another card. An incoming pin,
+    // even a citation, can change presentation on the referring card.
+    pub(crate) fn isolated_document(
+        &self,
+        root: &str,
+        id: &str,
+        q: &Query,
+    ) -> Result<Option<Value>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT r.root,r.id,r.revision,r.version,coalesce(h.preview,r.data),h.preview IS NOT NULL
+             FROM heads h JOIN records r USING(root,id,revision) WHERE h.root=?1 AND h.id=?2"
+        )?;
+        let mut rows = stmt.query([root, id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let record = self.decode_record(row)?;
+        if record.kind() != Kind::Document || !record.links.is_empty() {
+            return Ok(None);
+        }
+        if record.revision > 1
+            && self
+                .db
+                .prepare_cached("SELECT 1 FROM head_inputs WHERE root=?1 AND input=?2 LIMIT 1")?
+                .exists([root, id])?
+        {
+            return Ok(None);
+        }
+        let mut previews = HashSet::new();
+        if row.get::<_, bool>(5)? {
+            previews.insert(id.to_owned());
+        }
+        let graph = Graph::new(vec![record]);
+        let Some(projected) = graph.view(self, None, Some(&previews), q)?.pop() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::views::document_summary(
+            q,
+            &projected.into_view()?,
+        )?))
+    }
+
     pub(crate) fn view_rows(
         &self,
         root: &str,
         q: &Query,
         session: Option<crate::model::Live<'_>>,
-    ) -> Result<Vec<Value>> {
-        if self
-            .db
-            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?
-            < 3
-        {
-            // Schema 2 observers can inspect existing records without a migration.
-            return Graph::new(self.heads(root)?).view(self, session, None, None);
-        }
+    ) -> Result<Vec<crate::model::ViewRecord>> {
         let context = q.op == Op::Context;
         let focus = context.then(|| q.id.as_deref().unwrap_or(root));
         let filter = q
@@ -158,10 +162,30 @@ impl Store {
             && !q.review
             && q.id.is_some()
             && (q.limit.is_some() || q.offset.is_some() || q.page_guard.is_some());
+        // Keep the root and the full input closure. Predicates on state or text
+        // still run after resolution, so filtering never changes a proof verdict.
+        let kind = q
+            .kind
+            .as_deref()
+            .filter(|s| !s.is_empty() && matches!(q.op, Op::Search | Op::Library));
+        let subset;
         let (cte, source) = if page {
             (IMPACT, "selected s CROSS JOIN heads h ON h.id=s.id")
-        } else if area.is_some() {
-            (AREA, "selected s CROSS JOIN heads h ON h.id=s.id")
+        } else if area.is_some() || kind.is_some() {
+            let filter = match (area.is_some(), kind.is_some()) {
+                (true, true) => "kind=?5 AND area IN (SELECT value FROM json_each(?2))",
+                (_, true) => "kind=?5",
+                _ => "area IN (SELECT value FROM json_each(?2))",
+            };
+            subset = format!(
+                "WITH RECURSIVE visible(id) AS (
+                SELECT ?1 UNION SELECT id FROM heads WHERE root=?1 AND {filter}
+            ), {CLOSURE}"
+            );
+            (
+                subset.as_str(),
+                "selected s CROSS JOIN heads h ON h.id=s.id",
+            )
         } else {
             ("", "heads h")
         };
@@ -174,7 +198,11 @@ impl Store {
                 AND r.id=h.id AND r.revision=h.revision
              WHERE h.root=?1 ORDER BY r.rowid"
         ))?;
-        let mut rows = query.query(params![root, area, focus, context.then_some(root)])?;
+        let mut rows = if let Some(kind) = kind {
+            query.query(params![root, area, focus, context.then_some(root), kind])?
+        } else {
+            query.query(params![root, area, focus, context.then_some(root)])?
+        };
         let mut previews = HashSet::new();
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {
@@ -185,45 +213,29 @@ impl Store {
             records.push(r);
         }
         let graph = Graph::new(records);
-        if q.op == Op::Snapshot {
-            return graph.snapshot_rows(self, session, &previews);
-        }
-        let mut rows = graph.view(self, session, Some(&previews), focus)?;
-        if q.review
-            && let Some(focus) = focus
-        {
-            // An independent reader needs the actual material inputs,
-            // including the output of a small program with a large result.
-            let inputs: HashMap<_, _> = rows
-                .iter()
-                .find(|r| r["id"] == focus)
-                .and_then(|r| r["links"].as_array())
-                .into_iter()
-                .flatten()
-                .filter(|l| l["rel"].as_str().is_some_and(is_material))
-                .filter_map(|l| Some((l["id"].as_str()?.to_owned(), l["revision"].as_i64()?)))
-                .collect();
-            let mut remaining = q.budget();
-            for row in &mut rows {
-                if row["preview"] == true
+        let rows = graph.view(self, session, Some(&previews), q)?;
+        let inputs: HashMap<_, _> = focus
+            .filter(|_| q.review)
+            .map(|id| graph.get(id))
+            .transpose()?
+            .into_iter()
+            .flat_map(|r| &r.links)
+            .filter(|l| l.hard())
+            .map(|l| (l.id.as_str(), l.revision))
+            .collect();
+        let mut remaining = q.budget();
+        rows.into_iter()
+            .map(|row| {
+                let expand = row.preview
                     && remaining > 0
-                    && let Some(&revision) = row["id"].as_str().and_then(|id| inputs.get(id))
-                    && row["revision"] == revision
-                {
-                    let exact = self.expand(row, q)?;
-                    let size = ["/content", "/formal", "/result/output"]
-                        .iter()
-                        .filter_map(|p| exact.pointer(p))
-                        .map(crate::reading::chars)
-                        .sum();
-                    if let Some(left) = remaining.checked_sub(size) {
-                        remaining = left;
-                        *row = exact;
-                    }
+                    && inputs.get(row.record.id.as_str()) == Some(&row.record.revision);
+                let mut data = row.into_view()?;
+                if expand {
+                    self.expand(&mut data, q, &mut remaining)?;
                 }
-            }
-        }
-        Ok(rows)
+                Ok(data)
+            })
+            .collect()
     }
 
     pub(crate) fn search(
@@ -234,7 +246,8 @@ impl Store {
     ) -> Result<()> {
         let rows = self.view_rows(root, search.q, session)?;
         let q = search.q;
-        search.scan(&rows, |row| self.expand(row, q))
+        let mut remaining = usize::MAX;
+        search.scan(rows, |row| self.expand(row, q, &mut remaining))
     }
 
     /// Reconstruct an exact proof type without substituting newer statements
@@ -248,44 +261,61 @@ impl Store {
                 pin.id,
                 pin.revision
             );
-            Ok(claim.formal)
+            Ok(claim.formal().to_owned())
         })
     }
 
     // Restore only fields elided by the preview, preserving the status,
     // verdicts and pins computed from this same SQLite snapshot.
-    fn expand(&self, summary: &Value, q: &Query) -> Result<Value> {
+    fn expand(
+        &self,
+        summary: &mut crate::model::ViewRecord,
+        q: &Query,
+        remaining: &mut usize,
+    ) -> Result<()> {
+        let facts = &summary.facts;
         let r = self.record(
-            summary["root"]
-                .as_str()
-                .context("Missing investigation ID")?,
-            summary["id"].as_str().context("Missing record ID")?,
-            summary["revision"].as_i64().context("Missing revision")?,
+            &facts.root,
+            &facts.id,
+            facts.revision.context("Missing revision")?,
         )?;
-        let mut row = summary.clone();
-        row.as_object_mut()
-            .context("Missing record")?
-            .remove("preview");
-        if !q.review && r.kind == Kind::Proof && summary["signatureTruncated"] == true {
-            // Only the ranker sees the large signature, one candidate at a time.
-            row["signature"] =
-                crate::lean::theorem_signature(&r.lean_name(), &self.pinned_proposition(&r)?)
-                    .into();
-        }
-        row["content"] = r.content.into();
-        row["formal"] = r.formal.into();
-        if let Some(result) = r.legacy_result {
-            if !row["job"].is_object() {
-                row["result"] = result.clone();
-            }
-            row["legacy_result"] = result;
-        }
-        if r.kind == Kind::Program
-            && row["job"]["outcome"].is_string()
-            && let Some(job) = row["job"]["id"].as_str()
+        ensure!(
+            r.kind() == summary.kind && Some(r.version) == facts.version,
+            "Expanded record identity mismatch"
+        );
+        let mut result = None;
+        if r.kind() == Kind::Program
+            && let Some(job) = &facts.job
+            && job.outcome.is_some()
         {
-            row["result"] = self.job(job, false)?["result"].take();
+            result = Some(Box::new(self.job(&job.id, false)?.take_result()?));
         }
-        Ok(row)
+        if q.review {
+            let output = result
+                .as_ref()
+                .and_then(|receipt| receipt.diagnostics.get("output"));
+            let size = crate::reading::string_chars(&r.content)
+                + crate::reading::string_chars(r.formal())
+                + output.map_or(0, crate::reading::chars);
+            let Some(left) = remaining.checked_sub(size) else {
+                return Ok(());
+            };
+            *remaining = left;
+        }
+        if !q.review && r.kind() == Kind::Proof && facts.signature_truncated {
+            summary.fields.signature = Some(crate::lean::theorem_signature(
+                &r.lean_name(),
+                &self.pinned_proposition(&r)?,
+            ));
+        }
+        if r.is_goal() {
+            summary.fields.body = r.body;
+        }
+        summary.fields.content = r.content;
+        if let Some(result) = result {
+            summary.fields.result = Some(result);
+        }
+        summary.facts.preview = false;
+        Ok(())
     }
 }

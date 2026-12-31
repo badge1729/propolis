@@ -1,6 +1,6 @@
 # Running Propolis
 
-[Get started](getting-started.md) · [Agent guide](../AGENTS.md) · [Windows viewer](../src/desktop/README.md)
+[Get started](getting-started.md) · [Agent guide](../AGENTS.md) · [Workspace viewer](../src/desktop/README.md)
 
 ## CLI reference
 
@@ -12,7 +12,7 @@ Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. 
 | `propolis open "Title" --project DIR` | Create or resume by exact title and exit. Use `open --root ROOT` to resume by ID |
 | `propolis sessions` | List running projects, versions and investigations for this installation |
 | `propolis sessions --recent` | Include saved projects without starting any services |
-| `propolis ui` | On Windows x64, follow active work or choose a workspace with Ctrl+O |
+| `propolis ui` | Follow work in the Windows x64 viewer or a local browser tab on macOS and Linux |
 | `propolis ui --auto off` or `propolis ui --auto on` | Disable or re-enable the first agent's automatic viewer launch each Windows sign-in |
 | `propolis ui --project DIR --root ROOT` | Follow one specific investigation through restarts |
 | `propolis list --project DIR` | Find existing investigations |
@@ -25,15 +25,52 @@ Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. 
 | `propolis serve --project DIR` | Keep a service running if the shell reaps background processes |
 | `propolis stop --project DIR` | Stop the shared service and cancel outstanding work |
 
+## Move a workspace
+
+Run these commands from the directory containing your project. Choose new names for both outputs.
+
+```sh
+propolis pack --project Research -o research.prop
+propolis inspect research.prop
+propolis restore research.prop Restored
+propolis list --project Restored
+```
+
+Packing takes a committed SQLite snapshot while the service stays online. Keep external sources and publications still during packing. Inspect and restore check the archive inventory, hashes, database and revision pins without starting a service or running imported code. Restoring opens a new project with the same investigation IDs. Pending work is interrupted. Earlier checks remain historical.
+
+The [version 2 archive](prop-format.md) contains readable JSON Lines, a manifest, Lean sources, project configuration and supported publications. It includes referenced large values inline. It omits caches, installed tools, arbitrary project files and external dependencies. Allow temporary disk space for validation. Keep separate backups of custom data and libraries.
+
+Place portable experiment inputs in `propolis-assets/` under the project root. For example, read `propolis-assets/data/samples.csv` using its project-relative path. Packing and recovery snapshots include these files automatically. Keep private material outside this folder. See the [file selection rules](prop-format.md#files).
+
+Packing, inspection, restoration and offline verification check the same publication receipts and file digests. Finish an incomplete export or move it outside `dist/propolis/` before packing.
+
+## Independent verification
+
+```sh
+propolis verify research.prop
+propolis verify Restored
+propolis verify path/to/publication
+```
+
+A .prop backup includes every investigation and scratch job. Review `scratchJobs` and `scratchLogicalBytes` before distribution. Use the publication folder for sharing a finished result.
+
+These commands are offline. Review the opening question, accepted formal statement, changes, premise pins and the exact proposition of each root proof. A prose question still needs a human to judge the translation. A publication alone cannot establish what was originally asked.
+
+Only after reviewing the source and dependencies, use `propolis verify PATH --trust`. Lake and Lean run with your account's privileges in a temporary copy and may download dependencies. A project run checks current saved proofs, including unfinished alternatives, and verifies attached publication inventories. Pass a publication directory directly to rebuild that edition. The report lists completed results by proof. `freshRuns` counts attempted groups, including retries to isolate Lean diagnostics. If the verifier itself fails, `aborted` explains why replay stopped. Unchecked proofs receive no verdict. Each resolved objective lists all supporting `proofs` and identifies one as `proof`. A failed proof exits nonzero even if another proof succeeded. A trusted replay with no proofs exits nonzero. To gate a particular investigation use `propolis verify PATH --trust --require-resolved UUID`. This requires fresh, unconditional resolution of the original objective. Other failed attempts remain in the report. Check the translation of prose by hand. Receipts record the compiler executable and manifest hashes. External packages, the installation and LEAN_PATH contents are trusted inputs whose freshness is unverified. Verification never updates the original. Recheck in the restored project to establish local evidence.
+
+For troubleshooting, use `propolis doctor --human --project DIR`. Omit `--human` for JSON with findings and recovery actions. The default probe checks executable selection, write access, the existing service, local Lean version and Lake dependencies. Use `--check` for an actual Lean check in a trusted environment.
+
 ## Share a project service
 
 The CLI starts one service per persistent project on demand. Automatic services exit after 30 idle minutes. Clients use a local named pipe on Windows or a Unix domain socket on Linux and macOS. The service opens no network port. If a connection drops during a write, inspect the saved revision before retrying.
 
-The v0.4.1 transport requires a matching service. Let active work finish and stop any running v0.4.0 service with its original executable before switching. Saved projects keep the same database format.
+Use a matching client and service. Let active work finish and stop older services with their original executable before switching. Keep pre-v0.5.0 projects with the executable that created them.
 
 Use the same trusted account. The [viewer](../src/desktop/README.md) and `sessions` list projects this installation started or joined, including projects served by another compatible installation. They keep 24 recent paths plus active projects. Each owner registers independently so a damaged recent list cannot block work. Browsing does not start a worker or keep an idle service alive.
 
-The first successful agent request that identifies an investigation opens one shared Windows viewer per sign-in. If startup fails before the viewer is ready, another request can retry after a minute. Closing it suppresses future automatic launches until the next sign-in. Set `PROPOLIS_NO_UI=1` to keep a particular run headless. Explicit launches and offscreen captures remain available.
+On macOS and Linux, run `propolis ui` and keep the terminal open. The [viewer](../src/desktop/README.md) serves the bundled interface on loopback. Keep the launch link private. Archive dialogs on Linux require Zenity or KDialog.
+
+On Windows x64, the first successful agent request that identifies an investigation opens one shared viewer per sign-in. If startup fails before the viewer is ready, another request can retry after a minute. Closing it suppresses future automatic launches until the next sign-in. Set `PROPOLIS_NO_UI=1` to keep a particular run headless. Explicit launches and offscreen captures remain available.
 
 - Windows desktop clients and isolated shells share `.propolis/sessions` inside the project. Propolis creates this directory with a protected access list for the current user and checks it before use. It refuses redirected or broadly accessible session directories. The project list lives in a private `.propolis-sessions` folder beside the executable when writable. Otherwise it uses the profile's temporary session directory. If clients cannot share the list, use `propolis ui --project DIR` to connect directly.
 - Linux and macOS clients use `propolis-<uid>` under `$XDG_RUNTIME_DIR` or the temporary directory if unset.
@@ -54,6 +91,7 @@ A title on `agent` produces one initial reply before the first request. On a str
 | Request | When to use it |
 | --- | --- |
 | `{}` | Resume the investigation |
+| `{"op":"jobs"}` or `{"op":"history","id":"@2"}` | Follow `pageRequest` unchanged to keep browsing past new submissions and edits. For lists and graphs, follow `restartRequest` when returned. |
 | `{"op":"search"}` | Browse saved records, newest first. Follow `readRequest` for one revision or `pageRequest` for more results |
 | `{"op":"context","id":"@1"}` | Inspect one statement, its dependencies, prior attempts and downstream use |
 | `{"op":"context","id":"@2","review":true}` | Review an attempt and its exact inputs without prior verdicts |
@@ -229,7 +267,7 @@ The root contains `Challenge.lean` (statement with a placeholder), `Solution.lea
 
 After 60 seconds without a Lean job the service releases its idle compiler. The next Lean request starts it again. Saved work and verification status remain available in the same service.
 
-Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself. By default Lean has up to 120 seconds each for startup, elaboration and fresh replay. An explicit `timeoutMs` sets a single ceiling across those stages, excluding queue time. On timeout inspect the reported stage. Retry with a larger `timeoutMs` or `finalize --timeout-ms` if needed. `finalize` waits for completion and takes no `waitMs`.
+Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself. Interactive checks give Lean up to 120 seconds each for startup, elaboration and fresh replay. Independent `verify --trust` runs share a ten-minute budget across preparation, startup and all replay groups. An explicit `timeoutMs` sets a single ceiling across those stages, excluding queue time. On timeout inspect the reported stage. Retry with a larger `timeoutMs` or `finalize --timeout-ms` if needed. `finalize` waits for completion and takes no `waitMs`.
 
 - If the job is active, keep sending the returned `next` request until it finishes. Resubmitting the original request can duplicate work.
 - Immediate and deferred results use the same bounded format for saved work and scratch trials. Follow `pageRequest` for more output. Use `{"op":"job","root":"ROOT","job":"JOB","detail":true}` for the full request and result or `{"op":"cancel","root":"ROOT","job":"JOB"}` to cancel one job. A mismatched root is rejected. A finished job can still report proof errors.
@@ -237,40 +275,14 @@ Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immedi
 
 ## Back up and upgrade
 
-Stop the project service after outstanding work finishes. Before opening an older workspace, copy the whole project, including `.propolis`, legacy `.propolis/objects`, any `.propolis-workspace` directory, Lean sources, manifests and toolchain pin. Exclude temporary `.propolis/sessions` channels. The first writer upgrades older databases to schema 5 in one transaction. Older binaries may require the original backup.
+Workspace compatibility starts at v0.5.0 (SQLite schema 6, archive version 2). Keep earlier projects with their original executable. Propolis rejects unsupported workspaces and archives. Do not change version markers to bypass these checks.
 
-The upgrade rechecks legacy dependencies, including those in schema 4 previews. A correction appends a revision and marks affected deductions stale. Inspect the changed claim before updating its pins. Historical revisions remain available. Older titles are preserved when their authorship is unknown.
+Before upgrading, finish outstanding work and back up the project. A database upgrade saves a recovery directory under `.propolis/before-schema-<version>-<unique>/` with the committed database, portable sources, Lean pin, publications and checksums. Allow space for the copy. Schema changes commit together. Keep the recovery directory until you have verified the upgraded project.
 
-For a pre-0.4 installation or an earlier preview, use the old executable to stop its services. Install the new executable in an empty directory with `--install-dir DIR` on Unix or `-InstallDir DIR` in PowerShell. Keep the old executable with your backup.
-
-`propolis update` checks GitHub and installs a newer published release. An equal or newer local build stays in place. To choose a specific release from v0.4.0 onward, use `propolis update --version X.Y.Z`.
+`propolis update` checks GitHub and installs a newer published release. An equal or newer local build stays in place. To choose a specific release from v0.5.0 onward, use `propolis update --version X.Y.Z`.
 
 The updater verifies the download and its version before contacting any services. It checks the projects in this installation's session directory, then retires idle automatic services. A busy project blocks the switch. Let its work finish and retry. For a foreground `serve`, stop it explicitly after the work finishes. Close older services that predate the project list with their original executable. The next project request starts the updated service. Restart long-lived agents or MCP clients to load the new executable.
 
-Starting with v0.4.1, `propolis update` also refreshes existing unmodified Codex and Claude skills. The skill uses the running executable’s `guide` for version-specific instructions. Review the `skills` field for skipped copies. Missing skills stay uninstalled. If upgrading with the v0.4.0 updater, run `propolis setup codex` or `propolis setup claude` once with the new binary to refresh a previously installed skill.
+Updates refresh existing unmodified Codex and Claude skills. Review the `skills` field for skipped copies. Missing skills stay uninstalled.
 
-`propolis update --rollback` restores the previous executable offline after checking the backup against its receipt. This leaves project data and schema versions untouched. A newer schema can require the newer executable.
-
-An older seal has no record of the imported definitions at the time of sealing. Compare the original question, saved target and current imports before accepting them with `{"op":"check","id":"ROOT","revision":1,"pin":true}`, using the actual root ID and current revision. This establishes a baseline from now on. A later change to a sealed dependency blocks publication. Restore the original imports or study the changed claim separately.
-
-### Older notebooks
-
-Existing Rust projects, including records previously imported into SQLite, open directly. The format-1 notebook reader is retired from the service. For a one-time conversion of pre-Rust `.propolis-workspace` data, use the [0.2.0 importer](https://github.com/badge1729/propolis/tree/6fb262b871ec07860f073d6d1b9defe891106f94) on an offline **copy** of the project. Keep the original intact.
-
-```powershell
-$old = Join-Path $env:TEMP ("propolis-import-" + [guid]::NewGuid())
-cargo install --git https://github.com/badge1729/propolis.git --rev 6fb262b871ec07860f073d6d1b9defe891106f94 --locked --bin propolis --root $old
-$importer = Join-Path $old 'bin/propolis.exe'
-$copy = '..\research\LegacyCopy'
-'{"op":"import","preview":true}' | & $importer request --memory --project $copy
-```
-
-After reviewing the preview, import with the same binary and close its service before opening the copy in the new version.
-
-```powershell
-'{"op":"import"}' | & $importer request --project $copy
-& $importer stop --project $copy
-propolis list --project $copy
-```
-
-Archived outputs remain historical evidence. Recheck proofs in the current service before exporting them.
+`propolis update --rollback` restores the previous executable offline after checking the backup against its receipt. Before stopping idle services, Propolis checks the selected project and each affected service. For a newer database it prepares a sibling project using the highest compatible schema and most recent valid snapshot. The response lists these copies in `recoveredProjects`. Later work stays in the original project. If no usable image exists, the downgrade stops. Unselected inactive projects are outside this check.

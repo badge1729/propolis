@@ -18,14 +18,14 @@ impl Graph {
         let mut pending = vec![pin.clone()];
         while let Some(pin) = pending.pop() {
             let head = self.get(&pin.id)?;
-            if pin.rel != "uses" || head.kind != Kind::Proof {
+            if pin.rel != "uses" || head.kind() != Kind::Proof {
                 return Ok(Some(head));
             }
             if head.version == pin.version || !compared.insert((self.ids[&pin.id], pin.version)) {
                 continue;
             }
             let old = db.record(&head.root, &pin.id, pin.revision)?;
-            if old.kind != Kind::Proof
+            if old.kind() != Kind::Proof
                 || old.version != pin.version
                 || old.lean_name() != head.lean_name()
                 || old.live_inputs().count() != head.live_inputs().count()
@@ -66,7 +66,7 @@ impl Graph {
                 continue;
             }
             ensure!(
-                proof.kind == Kind::Proof,
+                proof.kind() == Kind::Proof,
                 "{} has changed inputs. Review its links.",
                 proof.id
             );
@@ -109,7 +109,7 @@ impl Graph {
         edit: Option<&Draft>,
     ) -> Result<Record> {
         let subject = self.get(id)?;
-        if subject.kind != Kind::Proof || !self.stale.contains(id) {
+        if subject.kind() != Kind::Proof || !self.stale.contains(id) {
             return Ok(subject.clone());
         }
         for index in self.refresh_order(db, subject, edit)? {
@@ -131,7 +131,6 @@ impl Graph {
             proof.revision = proof.next_revision()?;
             proof.version = proof.revision;
             proof.updated = now();
-            proof.legacy_result = None;
             db.append(&proof, "refresh")?;
             self.stale.remove(&proof.id);
             self.records[index] = proof;

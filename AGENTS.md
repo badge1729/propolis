@@ -31,6 +31,6 @@ Formalize the original question on the root. Obtain an unconditional Lean proof 
 
 Run `propolis setup lean --project DIR` if needed. Check `formal` against the original definitions, assumptions and quantifiers. Keep variants separate. Save a named Lean proof targeting the root with `proves` or `refutes` and discharge every premise.
 
-For the [standard package](docs/operations.md#publish-a-paper), add `"paper":"@4"` using the actual manuscript ID. For Lean alone, send the request unchanged. In memory, [certify and export](docs/operations.md#verify-a-result). For [Palomar](docs/operations.md#palomar), choose a compatible toolchain up front, confirm attribution and licensing, and report Comparator status.
+For the [standard package](docs/operations.md#publish-a-paper), add `"paper":"@4"` using the actual manuscript ID. For Lean alone, send the request unchanged. In memory, [certify and export](docs/operations.md#verify-a-result). For [Palomar](docs/operations.md#palomar), check `propolis doctor` before starting (tested Lean 4.36.0), confirm attribution and licensing, and report Comparator status.
 
 See [operations](docs/operations.md) for collaboration, review and recovery. Respect a closed viewer and update only on request. For source changes, follow [CONTRIBUTING.md](CONTRIBUTING.md).

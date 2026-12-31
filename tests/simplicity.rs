@@ -236,22 +236,27 @@ fn exact_text_survives_budgeted_reads_and_many_roots() -> Result<()> {
 fn validate_correct_freeze_and_reuse_an_objective() -> Result<()> {
     let dir = tempdir()?;
     let w = Workspace::open(dir.path(), false)?;
+    // These assertions require a completed check, even on a cold Lean startup.
+    let check = |mut request: serde_json::Value| {
+        request["waitMs"] = json!(120_000);
+        w.handle(request)
+    };
     let goal =
         w.handle(json!({"op":"open","objective":"Identity","formal":"forall n : TypoNat, n = n"}))?;
     let root = &goal["root"];
-    let bad = w.handle(json!({"op":"check","id":root,"revision":1,"pin":true}))?;
+    let bad = check(json!({"op":"check","id":root,"revision":1,"pin":true}))?;
     assert_eq!(bad["validation"], "repair", "{bad}");
     assert_ne!(bad["pinned"], true);
     let helper = w.handle(json!({"op":"write","lean":"def answer : Nat := 42"}))?;
     assert_eq!(helper["kind"], "definition");
-    let valid = w.handle(json!({
+    let valid = check(json!({
         "op":"write","id":root, "revision":1, "formal":"answer = 42",
         "uses":[helper["id"]], "check":true
     }))?;
     assert_eq!(valid["validation"], "valid", "{valid}");
     assert_eq!(valid["status"], "open");
     assert_eq!(valid["pinned"], false);
-    let pinned = w.handle(json!({"op":"check","id":root,"revision":2,"pin":true}))?;
+    let pinned = check(json!({"op":"check","id":root,"revision":2,"pin":true}))?;
     assert_eq!(pinned["pinned"], true);
     assert!(
         w.handle(json!({"op":"write","id":root,"revision":2,"formal":"True"}))
@@ -261,7 +266,7 @@ fn validate_correct_freeze_and_reuse_an_objective() -> Result<()> {
         json!({"op":"write","id":helper["id"],"revision":1,"content":"def answer : Nat := 1"}),
     )?;
     assert!(changed.get("invalidated").is_none());
-    let proof = w.handle(
+    let proof = check(
         json!({"op":"check","proves":{"id":root,"revision":2},"content":"rfl","certify":true}),
     )?;
     assert_eq!(proof["status"], "replayed", "{proof}");
@@ -275,7 +280,7 @@ fn validate_correct_freeze_and_reuse_an_objective() -> Result<()> {
     assert_eq!(title["status"], "open");
     assert_eq!(title["revised"], true);
     assert!(title["proofs"].is_null());
-    let recheck = w.handle(json!({"op":"check","id":proof["id"],"revision":1}))?;
+    let recheck = check(json!({"op":"check","id":proof["id"],"revision":1}))?;
     assert_eq!(recheck["certified"], true, "{recheck}");
     assert_eq!(source, w.handle(export.clone())?["source"]);
     drop(w);
