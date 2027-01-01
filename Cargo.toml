@@ -36,7 +36,7 @@ sha2 = "0.10"
 tempfile = "3"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
-walkdir = "2"
+walkdir = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
