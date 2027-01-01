@@ -5,12 +5,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{self, Read, Seek, Write},
+    io::{self, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
+const PROBE: Duration = Duration::from_secs(30);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+// Two hexadecimal SHA-256 digests separated by one space.
+const RECEIPT_BYTES: u64 = 64 + 1 + 64;
 
 fn release(version: &str) -> Result<[u32; 3]> {
     let invalid = || anyhow::anyhow!("Expected a release version such as v0.5.0");
@@ -51,39 +55,39 @@ fn installer(dir: &Path, version: &str, resolve: bool) -> Result<String> {
     #[cfg(not(windows))]
     let (program, args) = ("sh", ["-c", include_str!("../../scripts/install.sh")]);
     let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let result = command
+    command
         .args(args)
         .env("PROPOLIS_INSTALL_DIR", dir)
         .env("PROPOLIS_VERSION", version)
-        .env("PROPOLIS_RESOLVE_ONLY", if resolve { "1" } else { "0" })
-        .output()
-        .context("Launching the Propolis installer")?;
-    ensure!(
-        result.status.success(),
-        "Update failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-            .lines()
-            .find(|s| !s.trim().is_empty())
-            .unwrap_or("Installer exited without a diagnostic")
-    );
-    Ok(String::from_utf8_lossy(&result.stdout).trim().to_string())
+        .env("PROPOLIS_RESOLVE_ONLY", if resolve { "1" } else { "0" });
+    let stdout =
+        propolis::run_update(command, Duration::from_secs(600)).context("Update failed")?;
+    Ok(stdout.trim().to_owned())
 }
 
 fn version(path: &Path) -> Result<String> {
-    let result = Command::new(path).arg("--version").output()?;
-    ensure!(result.status.success(), "Cannot run the staged executable");
-    let stdout = String::from_utf8(result.stdout)?;
+    let mut command = Command::new(path);
+    command.arg("--version");
+    let stdout = propolis::run_update(command, PROBE).context("Cannot read executable version")?;
     let version = stdout
         .trim()
         .strip_prefix("propolis ")
         .context("Unexpected executable")?;
     release(version)?;
     Ok(version.into())
+}
+
+// The updater is still the outgoing binary. Ask the verified candidate for
+// its own guide in an isolated profile, including on rollback to 0.5.0.
+fn candidate_guide(staged: &Path, profile: &Path) -> Result<String> {
+    let mut command = Command::new(staged);
+    command
+        .args(["setup", "codex"])
+        .env("HOME", profile)
+        .env("USERPROFILE", profile);
+    propolis::run_update(command, PROBE).context("Cannot read the candidate's agent guide")?;
+    super::guide(&profile.join(".agents/skills/propolis/SKILL.md"))
+        .context("Cannot read the staged guide")
 }
 
 fn digest(path: &Path) -> Result<String> {
@@ -107,8 +111,7 @@ fn receipt(path: &Path) -> Result<fs::File> {
 
 fn restore(backup: &Path, staged: &Path, receipt: &mut fs::File, active: &str) -> Result<()> {
     receipt.rewind()?;
-    let mut expected = String::new();
-    receipt.take(256).read_to_string(&mut expected)?;
+    let expected = super::read_text(receipt, RECEIPT_BYTES)?;
     ensure!(
         !expected.is_empty() && backup.is_file(),
         "No previous Propolis executable to restore"
@@ -166,7 +169,9 @@ impl Activation {
         Ok(())
     }
 
-    fn recover(&mut self, active: &str) -> Result<()> {
+    // True only when the executable already changed and we completed the
+    // receipt. An interrupted preparation leaves the request safe to retry.
+    fn recover(&mut self, active: &str) -> Result<bool> {
         let incoming = self.incoming.try_exists()?;
         if !self.pending.try_exists()? {
             ensure!(
@@ -174,9 +179,9 @@ impl Activation {
                 "Unexpected backup at {}",
                 self.incoming.display()
             );
-            return Ok(());
+            return Ok(false);
         }
-        let pair = fs::read_to_string(&self.pending)?;
+        let pair = super::read_text(fs::File::open(&self.pending)?, RECEIPT_BYTES)?;
         let (before, after) = pair.split_once(' ').context("Invalid pending update")?;
         ensure!(
             [before, after]
@@ -208,7 +213,7 @@ impl Activation {
             self.receipt.sync_all()?;
         }
         fs::remove_file(&self.pending)?;
-        Ok(())
+        Ok(active == after)
     }
 }
 
@@ -221,15 +226,23 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
         "Rename the downloaded file to {name} or use the release installer before updating."
     );
     let path = serde_json::to_value(&current)?;
-    let skills = || env::home_dir().map(|home| super::refresh(&home));
-    let unchanged = || json!({"status":"current","version":VERSION,"executable":path,"drained":[],"skills":skills()});
+    let skills = |text: &str| env::home_dir().map(|home| super::refresh(&home, text));
+    let unchanged = || json!({"status":"current","version":VERSION,"executable":path,"drained":[],"skills":skills(&super::bundled())});
     let mut activation = Activation::lock(dir)?;
     ensure!(
         version(&current)? == VERSION,
         "The installation changed. Run the new Propolis client."
     );
     let active = digest(&current)?;
-    activation.recover(&active)?;
+    if activation.recover(&active)? {
+        // A retry of --rollback would immediately switch back. Even a
+        // default update could undo an offline downgrade by fetching latest.
+        return Ok(json!({
+            "status":"recovered","version":VERSION,"executable":path,"drained":[],
+            "skills":skills(&super::bundled()),
+            "hint":"Finished the interrupted switch. No additional update or rollback was performed. Repeat the command only if you intend another change."
+        }));
+    }
     let stage = tempfile::tempdir_in(dir)?;
     let staged = stage.path().join(&name);
     let next = if rollback {
@@ -269,27 +282,24 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
     let downgrade = release(&next)? < release(VERSION)?;
     let schema = if downgrade {
         check_destination(&next)?;
-        let output = Command::new(&staged).arg("schema").output()?;
-        ensure!(
-            output.status.success(),
-            "Cannot inspect the target workspace schema"
-        );
-        let version =
-            serde_json::from_slice::<Value>(&output.stdout)?["x-propolis-workspace-schema"]
-                .as_i64()
-                .context("Unknown target workspace schema")?;
+        let mut command = Command::new(&staged);
+        command.arg("schema");
+        let output = propolis::run_update(command, PROBE)
+            .context("Cannot inspect the target workspace schema")?;
+        let version = serde_json::from_str::<Value>(&output)?["x-propolis-workspace-schema"]
+            .as_i64()
+            .context("Unknown target workspace schema")?;
         Some(version)
     } else {
         None
     };
+    let guide = candidate_guide(&staged, stage.path())?;
     // No project was touched during download, verification or startup checks.
     let mut recovered = Vec::new();
     let mut projects = std::collections::BTreeSet::new();
     let mut preflight = |dir: &Path| -> Result<()> {
-        if let Some(target) = schema
-            && dir.is_dir()
-        {
-            let dir = dir.canonicalize()?;
+        if let Some(target) = schema {
+            let dir = propolis::transport::project_path(dir)?;
             if projects.insert(dir.clone())
                 && let Some(copy) = propolis::portable::rollback_copy(&dir, target)?
             {
@@ -304,13 +314,14 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
         digest(&current)? == active,
         "Installation changed during the update. Run the new client."
     );
-    if let Some(target) = schema {
+    if schema.is_some() {
         for dir in projects {
-            ensure!(
-                recovered.iter().any(|(root, _)| *root == dir)
-                    || propolis::portable::compatible(&dir, target)?,
-                "Workspace schema changed during update. Retry."
-            );
+            let workspace = recovered
+                .iter()
+                .find(|(root, _)| *root == dir)
+                .map_or(dir.as_path(), |(_, copy)| copy.path());
+            propolis::portable::check_downgrade(workspace, &staged, &next)
+                .with_context(|| format!("Cannot switch to Propolis {next} for {}. Keep the current version or install separately", dir.display()))?;
         }
     }
     activation.prepare(&active, &hash)?;
@@ -327,7 +338,7 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
     Ok(json!({
         "status":if rollback { "rolled-back" } else { "updated" },
         "executable":path,"version":next,"previousVersion":VERSION,"drained":drained,
-        "recoveredProjects":recovered,"skills":skills(),"hint":"Restart long-lived clients and agent sessions to load the updated guide."
+        "recoveredProjects":recovered,"skills":skills(&guide),"hint":"Restart long-lived clients and agent sessions to load the updated guide."
     }))
 }
 
@@ -378,6 +389,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stalled_probe_times_out() {
+        #[cfg(windows)]
+        let (program, args) = (
+            "powershell.exe",
+            &["-NoProfile", "-Command", "Start-Sleep 30"][..],
+        );
+        #[cfg(unix)]
+        let (program, args) = ("sleep", &["30"][..]);
+        let mut command = Command::new(program);
+        command.args(args);
+        let error = propolis::run_update(command, Duration::from_millis(250)).unwrap_err();
+        assert!(format!("{error:#}").contains("Update subprocess timed out"));
+    }
+
+    #[test]
     fn compare_releases_numerically() -> Result<()> {
         assert!(release("0.10.0")? > release("0.9.99")?);
         assert!(release("0.4.0")? > release("0.3.0")?);
@@ -411,7 +437,7 @@ mod tests {
         fs::copy(&current, &switch.incoming)?;
         drop(switch);
         let mut switch = Activation::lock(dir)?;
-        switch.recover(&active)?;
+        assert!(!switch.recover(&active)?);
         restore(&switch.backup, &restored, &mut switch.receipt, &active)?;
         assert_eq!(fs::read_to_string(&restored)?, "prior");
 
@@ -421,14 +447,15 @@ mod tests {
         replace(&current, &candidate, &switch.incoming)?;
         drop(switch);
         let mut switch = Activation::lock(dir)?;
-        switch.recover(&digest(&current)?)?;
+        assert!(switch.recover(&digest(&current)?)?);
         restore(&switch.backup, &restored, &mut switch.receipt, &next)?;
         assert_eq!(fs::read_to_string(&restored)?, "active");
         switch.prepare(&active, &next)?;
         switch.receipt.set_len(10)?;
         drop(switch);
         let mut switch = Activation::lock(dir)?;
-        switch.recover(&next)?;
+        assert!(switch.recover(&next)?);
+        assert!(!switch.recover(&next)?);
         restore(&switch.backup, &restored, &mut switch.receipt, &next)?;
         assert_eq!(fs::read_to_string(&restored)?, "active");
         assert!(!switch.pending.exists() && !switch.incoming.exists());
@@ -448,6 +475,11 @@ mod tests {
         assert!(receipt(&state).is_err());
         let old = digest(&current)?;
         let new = digest(&staged)?;
+        let mut switch = Activation::lock(tmp.path())?;
+        fs::write(&switch.pending, format!("{old} {new}x"))?;
+        assert!(switch.recover(&new).is_err());
+        assert!(switch.pending.is_file());
+        assert_eq!(switch.receipt.metadata()?.len(), 0);
         replace(&current, &staged, &backup)?;
         write!(locked, "{old} {new}")?;
         drop(locked);

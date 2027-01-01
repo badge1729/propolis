@@ -71,13 +71,20 @@ export function treeFor(groups){
     parent.rows=group.rows;
     group.rows.forEach((item,offset)=>locations.set(item.id,{node:parent,offset}));
   }
-  return {roots,byId,locations};
+  // Expand all opens the visible roots. Bound the number of branches
+  // mounted together on broad trees without shortening document pages.
+  const large=locations.size>80;
+  const folderSize=large&&roots.length>12?12:pageSize;
+  return {roots,byId,locations,large,folderSize};
 }
 
-const pageSize=32;
+export const pageSize=32;
 export function page(rows,key,pages,size=pageSize){
+  return pageAt(rows,key,pages.get(key),size);
+}
+export function pageAt(rows,key,index=0,size=pageSize){
   const total=rows.length,count=Math.ceil(total/size);
-  const number=Math.max(0,Math.min(pages.get(key)||0,count-1));
+  const number=Math.max(0,Math.min(index,count-1));
   const pager=count>1?{key,number,count}:null;
   return {rows:rows.slice(number*size,(number+1)*size),total,pager};
 }
@@ -93,6 +100,6 @@ export function revealItem(tree,id,expanded,pages){
   for(let node=location.node;node;node=node.parent){
     if(!expanded.get(node.id))expanded.set(node.id,'auto');
     const siblings=node.parent?.children??tree.roots;
-    pages.set('groups:'+(node.parent?.id??''),Math.floor(siblings.indexOf(node)/pageSize));
+    pages.set('groups:'+(node.parent?.id??''),Math.floor(siblings.indexOf(node)/tree.folderSize));
   }
 }

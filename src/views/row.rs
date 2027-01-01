@@ -1,144 +1,185 @@
-//! A borrowed, classified head. Large bodies and receipts stay in the
-//! original snapshot. Every surface gets the same identity and evidence rules.
-use super::{short, text};
+//! Cards, search, and context borrow the same typed records and evidence.
+use super::short;
 use crate::{
     Kind,
-    model::{Facts, ViewPin},
-    protocol::{Op, Query},
+    model::{Link, State, Verdict, ViewRecord},
+    protocol::{Op, Query, reference},
+    store::Outcome,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
-use crate::model::{State, ViewRecord};
+pub(super) type Row<'a> = &'a ViewRecord;
 
-#[derive(Clone, Copy)]
-pub(super) struct Row<'a> {
-    pub facts: &'a Facts,
-    pub data: &'a Value,
-    pub id: &'a str,
-    pub kind: Kind,
-    pub state: State,
-}
-
-impl<'a> Row<'a> {
-    pub fn new(q: &Query, item: &'a ViewRecord, data: &'a Value) -> Result<Self> {
-        let facts = &item.facts;
+impl ViewRecord {
+    pub(super) fn validate(&self, q: &Query) -> Result<()> {
+        ensure!(!self.record.root.is_empty(), "Missing investigation ID");
         if q.op != Op::Library
             && let Some(scope) = q.root.as_deref()
         {
-            ensure!(
-                facts.root.is_empty() || scope == facts.root,
-                "Record outside investigation"
-            );
+            ensure!(scope == self.record.root, "Record outside investigation");
         }
-        ensure!(!facts.id.is_empty(), "Missing record ID");
-        Ok(Self {
-            data,
-            id: &facts.id,
-            facts,
-            kind: item.kind,
-            state: item.state,
-        })
+        ensure!(!self.id().is_empty(), "Missing record ID");
+        Ok(())
     }
-    pub fn needs_attention(self) -> bool {
-        matches!(self.state, State::Stale | State::NeedsAttention)
-            || self.facts.validation_failed
-            || self.facts.warning
+
+    pub(super) fn warning(&self) -> bool {
+        self.facts
+            .result
+            .as_ref()
+            .and_then(|r| r.diagnostics.get("warning"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
     }
-    pub fn group(self) -> &'static str {
+
+    pub(super) fn needs_attention(&self) -> bool {
+        let failed = |outcome| {
+            matches!(
+                outcome,
+                Outcome::Repair
+                    | Outcome::Failed
+                    | Outcome::Cancelled
+                    | Outcome::Superseded
+                    | Outcome::Interrupted
+            )
+        };
+        matches!(self.facts.state, State::Stale | State::Conflict)
+            || matches!(self.facts.state, State::Completed(outcome) if failed(outcome))
+            || self.facts.validation.is_some_and(failed)
+            || self.warning()
+    }
+
+    pub(super) fn group(&self) -> &'static str {
         if self.needs_attention() {
             return "Needs attention";
         }
-        if self.state == State::Active {
-            return "In progress";
-        }
-        match self.state {
-            State::Open => "Open",
-            State::Replayed | State::Checked | State::Refuted => "Checked",
+        match self.facts.state {
+            State::Active(_) => "In progress",
+            State::Open | State::Completed(Outcome::Open) => "Open",
+            State::Completed(Outcome::Checked) => "Checked",
+            s if s.resolved() => "Checked",
             _ if self.facts.previously_checked == Some(true) => "Earlier checks",
-            State::Conditional => "Conditional",
+            State::Verdict(Verdict::Conditional) => "Conditional",
             _ => "Other",
         }
     }
-    pub fn checked(self) -> bool {
-        match self.kind {
-            Kind::Definition => self.state == State::Checked,
-            Kind::Proof => self.state.resolved(),
+
+    pub(super) fn checked(&self) -> bool {
+        match self.kind() {
+            Kind::Definition => self.facts.state == State::Completed(Outcome::Checked),
+            Kind::Proof => self.facts.state.resolved(),
             _ => false,
         }
     }
-    pub fn reusable(self) -> bool {
-        !matches!(self.state, State::Stale | State::Active)
-            && match self.kind {
+
+    pub(super) fn reusable(&self) -> bool {
+        !matches!(self.facts.state, State::Stale | State::Active(_))
+            && match self.kind() {
                 Kind::Proof | Kind::Definition => self.checked(),
-                Kind::Program => self.state == State::Finished,
+                Kind::Program => self.facts.state == State::Completed(Outcome::Finished),
                 _ => true,
             }
     }
-    pub fn matches(self, q: &Query) -> bool {
+
+    pub(super) fn matches(&self, q: &Query) -> bool {
         q.area
             .as_ref()
-            .is_none_or(|filter| filter.contains(&self.facts.area))
+            .is_none_or(|filter| filter.contains(&self.record.area))
             && q.kind
                 .as_deref()
-                .is_none_or(|s| s.is_empty() || s == self.kind.as_str())
+                .is_none_or(|s| s.is_empty() || s == self.kind().as_str())
     }
-    pub fn links(self) -> &'a [ViewPin] {
-        &self.facts.links
+
+    pub(super) fn links(&self) -> &[Link] {
+        &self.record.links
     }
-    pub fn claims(self) -> impl Iterator<Item = &'a ViewPin> {
-        self.links()
-            .iter()
-            .filter(|l| matches!(l.rel.as_str(), "proves" | "refutes" | "requires"))
+
+    pub(super) fn claims(&self) -> impl Iterator<Item = &Link> {
+        self.links().iter().filter(|l| l.is_claim())
     }
-    pub fn job(self) -> Option<Value> {
+
+    pub(super) fn job(&self) -> Option<Value> {
         let job = self.facts.job.as_ref()?;
         Some(json!({"id":job.id,"status":job.status}))
     }
-    pub fn output(self) -> &'a Value {
-        &self.data["result"]
+
+    pub(super) fn name(&self) -> std::borrow::Cow<'_, str> {
+        if self.kind() == Kind::Proof && self.record.name().is_empty() {
+            self.record.lean_name().into()
+        } else {
+            self.record.name().into()
+        }
     }
-    pub fn label(self) -> &'a str {
-        ["title", "formal", "content"]
-            .into_iter()
-            .map(|key| text(self.data, key).trim())
-            .find(|s| !s.is_empty())
-            .and_then(|s| s.lines().next())
-            .unwrap_or(self.id)
+
+    pub(super) fn label(&self) -> &str {
+        [
+            self.record.title.as_str(),
+            self.record.formal(),
+            &self.record.content,
+        ]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.lines().next())
+        .unwrap_or(self.id())
     }
-    pub fn identity(self) -> Value {
-        json!({"id":self.id,"revision":self.facts.revision, "version":self.facts.version, "kind":self.kind.as_str()})
+
+    pub(super) fn pin(&self, root: &str) -> Value {
+        reference(root, self.id(), Some(self.record.revision))
     }
-    pub fn card(self) -> Value {
-        let row = self.data;
+
+    pub(super) fn read(&self, root: &str, review: bool) -> Value {
+        let mut request =
+            crate::reading::read_pin(root, self.id(), Some(self.record.revision), review);
+        if self.facts.signature_truncated {
+            request["detail"] = true.into();
+        }
+        request
+    }
+
+    pub(super) fn identity(&self) -> Value {
+        json!({"id":self.id(),"revision":self.record.revision,"version":self.record.version,"kind":self.kind().as_str()})
+    }
+
+    pub(super) fn validation(&self, out: &mut Value) {
+        if let Some(validation) = self.facts.validation {
+            out["validation"] = validation.name().into();
+        }
+        if let Some(pinned) = self.facts.pinned {
+            out["pinned"] = pinned.into();
+        }
+    }
+
+    pub(super) fn card(&self) -> Value {
         let mut out = self.identity();
-        out["title"] = json!(short(self.label(), 100));
-        out["status"] = row["status"].clone();
-        for key in ["area", "agent", "tag", "scope", "language"] {
-            let s = text(row, key);
+        out["title"] = short(self.label(), 100).into();
+        out["status"] = self.facts.state.name().into();
+        let f = &self.record;
+        for (key, s) in [
+            ("area", f.area.as_str()),
+            ("agent", &f.agent),
+            ("tag", &f.tag),
+            ("scope", &f.scope),
+            ("language", self.record.body.language()),
+        ] {
             if !s.is_empty() {
-                out[key] = json!(short(s, 120));
+                out[key] = short(s, 120).into();
             }
         }
-        // Lean names are executable identifiers. Never offer an ellipsis as
-        // part of the name an agent should call.
-        let name = text(row, "name");
+        // An ellipsis is never part of the Lean name an agent should call.
+        let name = self.name();
         if !name.is_empty() && name.len() <= 2048 {
-            out["name"] = row["name"].clone();
+            out["name"] = name.into_owned().into();
         }
-        if self.state == State::Stale {
-            out["stale"] = json!(true);
+        if self.facts.state == State::Stale {
+            out["stale"] = true.into();
         }
         if self.facts.previously_checked == Some(true) {
-            out["previouslyChecked"] = json!(true);
+            out["previouslyChecked"] = true.into();
         }
-        for key in ["validation", "pinned"] {
-            if !row[key].is_null() {
-                out[key] = row[key].clone();
-            }
-        }
-        if self.kind == Kind::Program && self.output().is_object() {
-            out["evidence"] = json!("experimental");
+        self.validation(&mut out);
+        if self.kind() == Kind::Program && self.facts.result.is_some() {
+            out["evidence"] = "experimental".into();
         }
         out
     }

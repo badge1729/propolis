@@ -20,7 +20,7 @@ const PIN: &str = include_str!("../../lean-toolchain");
 pub fn toolchain(project: &Path) -> Result<String> {
     let name = project.join("lean-toolchain");
     let pin = if name.try_exists()? {
-        fs::read_to_string(name)?
+        String::from_utf8(crate::read_bounded(&name, 64 << 10)?)?
     } else {
         PIN.into()
     };
@@ -32,32 +32,80 @@ pub fn toolchain(project: &Path) -> Result<String> {
     Ok(pin.to_owned())
 }
 
-pub(crate) fn dependencies(project: &Path, check_checkout: bool) -> Result<()> {
+pub(crate) fn manifest(project: &Path) -> Result<Option<Vec<u8>>> {
     let path = project.join("lake-manifest.json");
-    if !path.exists() {
+    path.try_exists()?
+        .then(|| crate::read_bounded(&path, 16 << 20))
+        .transpose()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Dependency {
+    pub name: String,
+    pub url: String,
+    pub rev: String,
+    #[serde(default)]
+    pub inherited: bool,
+    #[serde(rename = "type")]
+    kind: String,
+    sub_dir: Option<String>,
+    config_file: Option<String>,
+}
+
+fn safe_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+impl Dependency {
+    // Standalone packages regenerate Lake's configuration from portable pins.
+    pub fn publication_config(&self) -> Result<&str> {
+        let config = self.config_file.as_deref().unwrap_or("lakefile.lean");
+        ensure!(
+            self.url
+                .strip_prefix("https://github.com/")
+                .and_then(|repo| repo.split_once('/'))
+                .is_some_and(|(owner, repo)| safe_component(owner) && safe_component(repo))
+                && !self.rev.bytes().any(|b| b.is_ascii_uppercase())
+                && self.sub_dir.is_none()
+                && matches!(config, "lakefile.lean" | "lakefile.toml"),
+            "Dependency {} needs a pinned GitHub release. Inline local definitions in the proof workspace.",
+            self.name
+        );
+        Ok(config)
+    }
+}
+
+pub(crate) fn dependencies(project: &Path, check_checkout: bool) -> Result<Vec<Dependency>> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        packages: Vec<Dependency>,
+    }
+
+    let Some(bytes) = manifest(project)? else {
         ensure!(
             !project.join("lakefile.toml").is_file() && !project.join("lakefile.lean").is_file(),
             "Missing lake-manifest.json"
         );
-        return Ok(());
-    }
-    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    for package in manifest["packages"]
-        .as_array()
-        .context("Missing Lake packages")?
-    {
-        let name = package["name"].as_str().context("Missing package name")?;
+        return Ok(vec![]);
+    };
+    let Manifest { packages } = serde_json::from_slice(&bytes)
+        .context("Expected Git packages with name, URL and revision in lake-manifest.json")?;
+    let mut names = std::collections::HashSet::new();
+    for package in &packages {
+        let name = &package.name;
         ensure!(
-            name.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                && !matches!(name, "" | "." | ".."),
-            "Invalid dependency name"
+            safe_component(name) && names.insert(name),
+            "Invalid or duplicate Lake dependency {name}"
         );
         ensure!(
-            package["type"] == "git"
-                && package["rev"]
-                    .as_str()
-                    .is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit())),
+            package.kind == "git"
+                && !package.url.trim().is_empty()
+                && package.rev.len() == 40
+                && package.rev.bytes().all(|b| b.is_ascii_hexdigit()),
             "Missing portable Git pin for {name}"
         );
         ensure!(
@@ -65,7 +113,7 @@ pub(crate) fn dependencies(project: &Path, check_checkout: bool) -> Result<()> {
             "Missing Lake checkout for {name}"
         );
     }
-    Ok(())
+    Ok(packages)
 }
 
 fn empty_manifest(content: &[u8]) -> bool {
@@ -77,20 +125,27 @@ fn empty_manifest(content: &[u8]) -> bool {
         && m["packagesDir"] == ".lake/packages"
 }
 
+type Scan = Result<String, String>;
+
 /// Concurrent observers queue behind a running scan. Take the pending batch
 /// *before* reading files: no caller can join a scan that predates its query.
 /// Never reuse a completed hash for another request, even for unchanged mtimes.
 #[derive(Default)]
 pub(crate) struct Observations {
-    pending: std::sync::Mutex<std::sync::Arc<std::sync::OnceLock<String>>>,
-    scanning: std::sync::Mutex<()>,
+    pending: std::sync::Mutex<std::sync::Arc<std::sync::OnceLock<Scan>>>,
+    scanning: std::sync::Mutex<std::time::Duration>,
 }
 
 impl Observations {
-    pub fn observe(&self, project: &Path) -> String {
-        self.batch(|| fingerprint(project).unwrap_or_default())
+    pub fn observe(&self, project: &Path, cancelled: &dyn Fn() -> bool) -> Result<String> {
+        let result = self.batch(|shared| {
+            fingerprint_for(project, &|| cancelled() && !shared()).map_err(|e| format!("{e:#}"))
+        });
+        ensure!(!cancelled(), "Lean project scan cancelled");
+        result.map_err(anyhow::Error::msg)
     }
-    fn batch(&self, scan: impl FnOnce() -> String) -> String {
+
+    fn batch(&self, scan: impl FnOnce(&dyn Fn() -> bool) -> Scan) -> Scan {
         let batch = self
             .pending
             .lock()
@@ -98,9 +153,20 @@ impl Observations {
             .clone();
         batch
             .get_or_init(|| {
-                let _gate = self.scanning.lock().unwrap_or_else(|e| e.into_inner());
+                use std::time::{Duration, Instant};
+                let mut last = self.scanning.lock().unwrap_or_else(|e| e.into_inner());
+                // On expensive trees let a burst join before starting I/O.
+                // Remember only the cost, never the digest, across batches.
+                if *last >= Duration::from_millis(100) {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
                 *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
-                scan()
+                // The batch is closed. Stop on disconnect only if no other
+                // reader is waiting for this same scan.
+                let start = Instant::now();
+                let result = scan(&|| std::sync::Arc::strong_count(&batch) > 1);
+                *last = start.elapsed();
+                result
             })
             .clone()
     }
@@ -110,7 +176,14 @@ impl Observations {
 // The manifest pins resolved dependencies. Edits inside third-party checkouts
 // require a new dependency revision, just as with a normal Lake build.
 pub fn fingerprint(project: &Path) -> Result<String> {
-    fingerprint_with(project, || Ok(()))
+    fingerprint_for(project, &|| false)
+}
+
+pub(crate) fn fingerprint_for(project: &Path, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    fingerprint_with(project, || {
+        ensure!(!cancelled(), "Lean project scan cancelled");
+        Ok(())
+    })
 }
 
 pub(super) fn fingerprint_with(
@@ -217,17 +290,32 @@ pub(crate) struct Compiler {
     binary: PathBuf,
     pub compiler_sha256: String,
     pub(super) cwd: PathBuf,
-    lake: Option<PathBuf>,
+    use_lake: bool,
     lean_path: std::ffi::OsString,
 }
 
-pub(super) fn check_version(toolchain: &str, actual: &str) -> Result<()> {
+// Keep the exact spelling for compiler checks and the numbers for release
+// policies. Custom toolchains and moving aliases do not encode a release.
+pub(crate) fn official_release(pin: &str) -> Option<(&str, [u32; 3], Option<u32>)> {
+    let version = pin.strip_prefix("leanprover/lean4:v")?;
+    let (major, rest) = version.split_once('.')?;
+    let (minor, rest) = rest.split_once('.')?;
+    let (patch, rc) = match rest.split_once("-rc") {
+        Some((patch, rc)) => (patch, Some(rc.parse().ok()?)),
+        None => (rest, None),
+    };
+    let parts = [
+        major.parse().ok()?,
+        minor.parse().ok()?,
+        patch.parse().ok()?,
+    ];
+    Some((version, parts, rc))
+}
+
+pub(crate) fn check_version(toolchain: &str, actual: &str) -> Result<()> {
     // A standalone Lean executable earlier on PATH can silently ignore
     // ELAN_TOOLCHAIN. Only official release pins encode a literal version.
-    if let Some(version) = toolchain.strip_prefix("leanprover/lean4:v")
-        && version.split('.').count() == 3
-        && version.split('.').all(|n| n.parse::<u32>().is_ok())
-    {
+    if let Some((version, ..)) = official_release(toolchain) {
         ensure!(
             version == actual,
             "Lean {actual} does not match project pin {toolchain}. Check Elan and PATH."
@@ -236,9 +324,20 @@ pub(super) fn check_version(toolchain: &str, actual: &str) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn compiler_must_match_the_exact_release_candidate() -> Result<()> {
+    let pin = "leanprover/lean4:v4.35.0-rc2";
+    check_version(pin, "4.35.0-rc2")?;
+    for actual in ["4.35.0-rc1", "4.35.0", "4.36.0"] {
+        assert!(check_version(pin, actual).is_err(), "{actual}");
+    }
+    assert!(check_version("leanprover/lean4:v4.35.0", "4.35.0-rc2").is_err());
+    check_version("local-development", "4.35.0-rc2")
+}
+
 impl Compiler {
     pub fn unchanged(&self) -> bool {
-        fs::read(&self.binary).is_ok_and(|bytes| crate::digest(bytes) == self.compiler_sha256)
+        crate::file_digest(&self.binary).is_ok_and(|hash| hash == self.compiler_sha256)
     }
 
     pub fn resolve(project: &Path, deadline: &Deadline) -> Result<Self> {
@@ -263,9 +362,8 @@ impl Compiler {
             "Lean compiler missing at {}",
             binary.display()
         );
-        let lake = (project.join("lakefile.toml").try_exists()?
-            || project.join("lakefile.lean").try_exists()?)
-        .then(|| bin.join(format!("lake{}", env::consts::EXE_SUFFIX)));
+        let use_lake = project.join("lakefile.toml").try_exists()?
+            || project.join("lakefile.lean").try_exists()?;
         // Avoid a project directory named "lean" shadowing Lean on Windows.
         let mut paths = vec![prefix.join("lib").join("lean")];
         if let Some(p) = env::var_os("LEAN_PATH") {
@@ -274,19 +372,27 @@ impl Compiler {
         paths.push(std::path::absolute(project)?);
         Ok(Self {
             toolchain: pin,
-            compiler_sha256: crate::digest(fs::read(&binary)?),
+            compiler_sha256: crate::file_digest(&binary)?,
             binary,
             cwd: project.to_owned(),
-            lake,
+            use_lake,
             lean_path: env::join_paths(paths)?,
         })
     }
 
-    pub(crate) fn build_command(&self, dir: &Path) -> Command {
+    // Both the verifier and the exported package must use Lake's co-located
+    // compiler, even inside a shell that overrides Lean for a different project.
+    fn lake_command(&self) -> Command {
         let mut cmd = Command::new(
             self.binary
                 .with_file_name(format!("lake{}", env::consts::EXE_SUFFIX)),
         );
+        cmd.env_remove("LAKE_OVERRIDE_LEAN").env_remove("LEAN");
+        cmd
+    }
+
+    pub(crate) fn build_command(&self, dir: &Path) -> Command {
+        let mut cmd = self.lake_command();
         cmd.current_dir(dir).env("ELAN_TOOLCHAIN", &self.toolchain);
         for key in [
             "LEAN_PATH",
@@ -302,8 +408,8 @@ impl Compiler {
     pub fn invoke(&self) -> Command {
         // Let Lake install its complete environment for both verification
         // and replay. Never parse, truncate or log a dump of that environment.
-        let mut lean = if let Some(lake) = &self.lake {
-            let mut cmd = Command::new(lake);
+        let mut lean = if self.use_lake {
+            let mut cmd = self.lake_command();
             cmd.arg("env").arg(&self.binary);
             cmd
         } else {
@@ -331,9 +437,10 @@ fn concurrent_observations_wait_for_a_fresh_scan() {
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
-                    observations.batch(|| {
+                    observations.batch(|shared| {
+                        assert!(shared());
                         scans.fetch_add(1, Ordering::SeqCst);
-                        "fresh".into()
+                        Ok("fresh".into())
                     })
                 })
             })
@@ -345,9 +452,9 @@ fn concurrent_observations_wait_for_a_fresh_scan() {
         }
         drop(gate);
         for t in threads {
-            assert_eq!(t.join().unwrap(), "fresh");
+            assert_eq!(t.join().unwrap().unwrap(), "fresh");
         }
     });
     assert_eq!(scans.load(Ordering::SeqCst), 1);
-    assert_eq!(observations.batch(|| "new".into()), "new");
+    assert_eq!(observations.batch(|_| Ok("new".into())).unwrap(), "new");
 }

@@ -18,21 +18,27 @@ export function reader(send){
     const row=detail.data;
     if(row===undefined)return {...item,loading:true};
     if(!row||row.id!==id||row.revision!==revision)return {...item,unavailable:true};
+    // The proposition is assembled from the selected revision's exact pins.
+    // It remains readable even when newer inputs invalidate the check.
+    const {content,formal,proposition,modules,scope,witnessText}=row;
+    const source={content,formal,proposition,modules,scope,witnessText};
     if(historical){
-      const {title,kind,agent,area,tag,language,updated,links,content,formal,modules,scope,witness}=row;
+      const {title,kind,agent,area,tag,language,updated,links}=row;
       const result=kind==='program'?row.result:undefined;
-      return {...item,title,kind,agent,area,tag,language,updated,links,content,formal,modules,scope,witness,
+      return {...item,...source,title,kind,agent,area,tag,language,updated,links,
         result,archived:!!result};
     }
     // A job can finish or be replaced between the frame and this read. Show
     // the immutable revision, but never attach another run's output or verdict.
     const changed=status!==row.status||job?.id!==row.job?.id||job?.status!==row.job?.status;
+    // A busy verifier can temporarily leave us with a saved receipt.
+    // Retry on the next snapshot, never during a render of this one.
+    detail.changed=changed;
     const current=!changed&&!item.stale&&status!=='stale';
-    const {content,formal,modules,scope,witness}=row;
     const check=current&&(row.check?.revision==null||row.check.revision===revision)?row.check:undefined;
-    return {...item,content,formal,modules,scope,witness,check,changed,
+    return {...item,...source,check,changed,
       proofTrace:current?(row.proofTrace??check?.proofTrace):undefined,
-      proposition:current?row.proposition:undefined,
+      objectiveReview:current&&item.isRoot&&row.objectiveReview?.root===id?row.objectiveReview:undefined,
       result:current?row.result:undefined};
   }
   function find(query){
@@ -40,36 +46,40 @@ export function reader(send){
     clearTimeout(timer);
     search=undefined;
     if(!query)return null;
+    schedule(query);
+  }
+  function schedule(query,data){
     const request=++serial;
-    search={query,request};
+    search={query,request,data,pending:true};
     timer=setTimeout(()=>{
       search.sent=true;
       send({type:'search',selector,request,query});
     },140);
   }
   function accept({request,data}){
-    // Coalesce any number of edits while waiting. Cached hits are only
-    // complete for the frame in which the search was actually dispatched.
-    if(search?.request===request&&search?.dirty){
-      const {query}=search;
-      search=undefined;
-      find(query);
-      return false;
+    // Keep usable matches during a burst of edits. The renderer checks every
+    // hit against the current revision and status before displaying it.
+    if(search?.request===request&&search.pending){
+      search.pending=false;
+      search.data=data;
+      if(search.dirty)schedule(search.query,data);
+      return true;
     }
-    for(const entry of [detail,search]){
-      if(entry&&entry.request===request&&entry.data===undefined){
-        entry.data=data;
-        return true;
-      }
+    if(detail?.request===request&&detail.data===undefined){
+      detail.data=data;
+      return true;
     }
     return false;
   }
   function refresh(reset=false,source=selector){
     reset=reset||source!==selector;
     selector=source;
-    if(reset||search?.data!==undefined)find('');
-    else if(search?.sent)search.dirty=true;
-    if(reset||detail?.data===null)detail=undefined;
+    if(reset)find('');
+    else if(search?.sent){
+      if(search.pending)search.dirty=true;
+      else schedule(search.query,search.data);
+    }
+    if(reset||detail?.data===null||detail?.changed)detail=undefined;
   }
   return {open,find,accept,refresh};
 }

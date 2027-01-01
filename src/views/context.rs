@@ -1,8 +1,9 @@
 //! Compact evidence for resuming an investigation or independently reviewing an attempt.
-use super::{Index, Kind, Row, State, Target, array, material, read_request, short, text};
+use super::{Index, Kind, Row, State, Target, array, short};
 use crate::{
-    protocol::Query,
-    reading::{chars, events_request},
+    protocol::{ContextMode, Query},
+    reading::{chars, events_request, read_pin, string_chars},
+    store::Outcome,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -31,11 +32,12 @@ impl Brief {
         self.data
     }
 
-    fn within(&mut self, cap: usize, write: impl FnOnce(&mut Self)) {
+    fn within<T>(&mut self, cap: usize, write: impl FnOnce(&mut Self) -> T) -> T {
         let reserved = self.left.saturating_sub(cap);
         self.left -= reserved;
-        write(self);
+        let result = write(self);
         self.left += reserved;
+        result
     }
 
     fn omit(&mut self) {
@@ -81,16 +83,33 @@ impl Brief {
         true
     }
 
-    fn body(&mut self, row: &Value, fields: &[&str]) {
-        if row["preview"] == true {
-            self.omit();
-            return;
+    // Account for the escaped string before copying any part of a large field.
+    fn text(&mut self, name: &str, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
         }
-        for &key in fields {
-            let value = &row[key];
-            if !value.is_null() && value != "" {
-                self.field(key, value);
-            }
+        if text.len() > self.left.saturating_mul(4) {
+            self.omit();
+            return false;
+        }
+        let fits = self.charge(name.len() + 4 + string_chars(text));
+        if fits {
+            self.data[name] = text.into();
+        }
+        fits
+    }
+
+    fn optional(&mut self, key: &str, value: &Value) {
+        if !value.is_null() && value != "" {
+            self.field(key, value);
+        }
+    }
+
+    fn modules(&mut self, row: Row<'_>) {
+        if let Some(statement) = row.record.body.statement()
+            && !statement.modules.is_empty()
+        {
+            self.field("modules", &json!(statement.modules));
         }
     }
 
@@ -103,21 +122,13 @@ impl Brief {
     }
 }
 
-fn follow(root: &Value, row: &Value, review: bool) -> Value {
-    let mut read = read_request(root, row);
-    if review {
-        read["review"] = json!(true);
-    }
-    read
-}
-
 // Link identities remain exact even when another agent has edited the target.
-fn reference(db: &Index<'_>, link: &super::ViewPin, review: bool) -> Value {
-    let mut pin = db.pin(link);
-    pin["readRequest"] = follow(&db.root.data["id"], &pin, review);
-    if !review && let Target::Current(target) = db.target(link) {
-        pin["status"] = target.data["status"].clone();
-        if matches!(link.rel.as_str(), "requires" | "proves" | "refutes") {
+fn reference(db: &Index<'_>, owner: Row<'_>, link: &super::Link, review: bool) -> Value {
+    let mut pin = db.pin(owner, link);
+    pin["readRequest"] = read_pin(db.root.id(), &link.id, Some(link.revision), review);
+    if !review && let Target::Current(target) = db.target(owner, link) {
+        pin["status"] = target.facts.state.name().into();
+        if link.is_claim() {
             pin["title"] = json!(short(target.label(), 80));
         }
     }
@@ -128,11 +139,10 @@ fn diagnostics(item: &mut Brief, row: Row<'_>) {
     if let Some(job) = row.job() {
         item.field("job", &job);
     }
-    if row.state == State::Stale {
+    if row.facts.state == State::Stale {
         return;
     }
-    let row = row.data;
-    let check = &row["check"];
+    let check = row.facts.check.as_ref().unwrap_or(&Value::Null);
     if let Some(v) = check.get("verification") {
         let receipt = json!({"mode":v["mode"], "root":v["root"],
             "theorem":v["theorem"], "freshReplay":v["freshReplay"]});
@@ -146,29 +156,32 @@ fn diagnostics(item: &mut Brief, row: Row<'_>) {
             }
         }
     }
-    item.body(check, &["error", "delta"]);
-    if !array(row, "proofs").is_empty() {
-        item.field("proofs", &row["proofs"]);
+    for key in ["error", "delta"] {
+        item.optional(key, &check[key]);
+    }
+    if !row.facts.proofs.is_empty() {
+        item.field("proofs", &json!(row.facts.proofs));
     }
 }
 
 // Reuse an exact case only if the claim changed and all other inputs
 // still match. Running a saved program always requires an explicit request.
 fn retest(db: &Index<'_>, row: Row<'_>) -> Option<Value> {
-    if row.state != State::Stale || !row.facts.has_witness {
+    if row.facts.state != State::Stale || row.record.body.witness().is_none() {
         return None;
     }
     let mut inputs = row.links().iter().filter(|p| p.rel == "input");
     let claim = inputs.next()?;
     let head = db.by_id.get(claim.id.as_str())?;
-    if head.state == State::Stale
-        || !matches!(db.target(claim), Target::Changed)
-        || inputs.any(|p| db.target(p).stale())
+    if !head.record.is_goal()
+        || head.facts.state == State::Stale
+        || !matches!(db.target(row, claim), Target::Changed)
+        || inputs.any(|p| db.target(row, p).stale())
     {
         return None;
     }
-    Some(json!({"op":"run","root":db.root.id,"id":row.id,
-        "revision":row.data["revision"],"against":head.data["revision"]}))
+    Some(json!({"op":"run","root":db.root.id(),"id":row.id(),
+        "revision":row.record.revision,"against":head.record.revision}))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,63 +200,87 @@ fn summary(db: &Index<'_>, row: Row<'_>, view: View, cap: usize) -> Option<Value
         row.card()
     };
     if view == View::Neighbor {
-        data["readRequest"] = read_request(&db.root.data["id"], row.data);
+        data["readRequest"] = row.read(db.root.id(), false);
     }
-    // Scope must be exact. A card may carry only a short label.
-    data.as_object_mut()?.remove("scope");
+    // A long declaration name or escaped label must never hide an obligation
+    // or stale proof. Reserve its state and exact read before adding labels.
+    let fields = data.as_object_mut()?;
+    fields.remove("scope"); // Replace the card preview with the exact scope.
+    let labels = ["title", "area", "agent", "name"].map(|k| (k, fields.remove(k)));
     let mut item = Brief::new(data, cap)?;
-    let scoped = text(row.data, "scope").is_empty() || item.field("scope", &row.data["scope"]);
+    let scoped = item.text("scope", &row.record.scope);
+    for (key, label) in labels {
+        if let Some(value) = label {
+            item.field(key, &value);
+        }
+    }
     if !independent
         && scoped
         && let Some(request) = retest(db, row)
     {
         item.field("retestRequest", &request);
     }
-    if !independent && row.kind == Kind::Proof {
+    if !independent && row.kind() == Kind::Proof {
         if row.reusable() {
-            item.field(
-                "pin",
-                &crate::protocol::reference(&db.root.data["id"], row.data),
-            );
+            item.field("pin", &row.pin(db.root.id()));
         }
-        for key in ["signature", "signatureTruncated"] {
-            if let Some(value) = row.data.get(key) {
-                item.field(key, value);
-            }
+        if let Some(signature) = &row.facts.signature {
+            item.text("signature", signature);
+        }
+        if row.facts.signature_truncated {
+            item.field("signatureTruncated", &Value::Bool(true));
         }
     }
     // A conditional argument used as evidence still has obligations. Carry
     // exact reads for them without recursively inlining the whole graph.
-    let pins = row.links().iter().filter(|p| !independent || material(p));
-    item.extend("links", pins.map(|pin| reference(db, pin, independent)));
-    if !array(row.data, "modules").is_empty() {
-        item.field("modules", &row.data["modules"]);
-    }
+    let pins = row.links().iter().filter(|p| !independent || p.hard());
+    item.extend(
+        "links",
+        pins.map(|pin| reference(db, row, pin, independent)),
+    );
+    item.modules(row);
     if !independent {
         diagnostics(&mut item, row);
     }
-    if !scoped {
+    let fields = &row.record;
+    if !scoped
+        || fields
+            .body
+            .witness()
+            .is_some_and(|w| !item.field("witness", w))
+    {
         return Some(item.finish());
     }
-
-    if row.facts.has_witness {
-        item.field("witness", &row.data["witness"]);
-    }
-    item.body(row.data, &["formal", "content"]);
-    if view == View::Review
-        || (view == View::Input
-            && text(row.data, "formal").trim().is_empty()
-            && text(row.data, "content").trim().is_empty())
-    {
-        item.body(row.data, &["title"]);
-    }
-    if row.state != State::Stale && row.kind == Kind::Program && !row.facts.preview {
-        if independent {
-            if row.state == State::Finished {
-                item.body(&row.data["result"], &["output"]);
+    if row.facts.preview {
+        item.omit();
+    } else {
+        item.text("formal", row.record.formal());
+        item.text("content", &fields.content);
+        if view == View::Review
+            || (view == View::Input
+                && row.record.formal().trim().is_empty()
+                && fields.content.trim().is_empty())
+        {
+            item.text("title", &fields.title);
+        }
+        if row.facts.state != State::Stale
+            && let Some(result) = &row.facts.result
+        {
+            if (!independent || result.status == Outcome::Finished)
+                && let Some(output) = result.diagnostics.get("output")
+            {
+                item.optional("output", output);
             }
-        } else {
-            item.body(row.output(), &["output", "error", "warning", "stderr"]);
+            if !independent {
+                if let Some(error) = &result.error {
+                    item.text("error", error);
+                }
+                for key in ["warning", "stderr"] {
+                    if let Some(value) = result.diagnostics.get(key) {
+                        item.optional(key, value);
+                    }
+                }
+            }
         }
     }
     Some(item.finish())
@@ -253,16 +290,16 @@ fn summary(db: &Index<'_>, row: Row<'_>, view: View, cap: usize) -> Option<Value
 // only when its whole revision is available. Never substitute a newer head.
 fn review_inputs(out: &mut Brief, db: &Index<'_>, focus: Row<'_>) {
     let mut seen = HashSet::new();
-    for pin in focus.links().iter().filter(|l| material(l)) {
+    for pin in focus.links().iter().filter(|l| l.hard()) {
         let id = pin.id.as_str();
-        if id == db.root.id || !seen.insert(id) {
+        if id == db.root.id() || !seen.insert(id) {
             continue;
         }
         let Some(row) = db
             .by_id
             .get(id)
             .copied()
-            .filter(|row| row.facts.revision == pin.revision && !row.facts.preview)
+            .filter(|row| row.record.revision == pin.revision && !row.facts.preview)
         else {
             out.omit();
             continue;
@@ -276,7 +313,36 @@ fn review_inputs(out: &mut Brief, db: &Index<'_>, focus: Row<'_>) {
     }
 }
 
-fn navigation(out: &mut Brief, q: &Query, db: &Index<'_>, cursor: u64) {
+// Decide whether to advance only after the actual changes have been rendered.
+// A burst beyond the read window and a short response both use the same feed.
+fn navigation(
+    out: &mut Brief,
+    q: &Query,
+    db: &Index<'_>,
+    changes: &[&crate::store::Event],
+    overflow: bool,
+    cursor: u64,
+) {
+    let complete = out.within(out.left / 2, |o| {
+        changes.iter().all(|e| {
+            let change = json!({
+                "seq":e.seq,"id":e.id,"agent":e.agent,"status":e.status,
+                "revision":e.revision,"readRequest":e.read_request()
+            });
+            o.push("changes", change)
+        })
+    });
+    if overflow || !complete {
+        out.omit();
+    } else {
+        out.data.as_object_mut().unwrap().remove("changesTruncated");
+        if out.data.get("eventsRequest").is_none() {
+            out.field("eventsRequest", &events_request(db.root.id(), cursor));
+        }
+        let mut next = q.request();
+        next["since"] = json!(cursor);
+        out.field("nextRequest", &next);
+    }
     let mut browse = Query {
         op: crate::protocol::Op::Search,
         root: q.root.clone(),
@@ -285,79 +351,61 @@ fn navigation(out: &mut Brief, q: &Query, db: &Index<'_>, cursor: u64) {
         ..Query::default()
     };
     out.field("browseRequest", &browse.request());
-    if out.data["changesTruncated"] == true {
-        // The event feed is the only lossless continuation after overflow.
-        return;
-    }
-    // When changes were summarized, allow replay from the incoming cursor.
-    // Otherwise the same request waits for the next edit or job transition.
-    let since = q.since.map_or(cursor, |n| n as u64);
-    out.field("eventsRequest", &events_request(&db.root.data["id"], since));
-    let mut next = q.request();
-    next["since"] = json!(cursor);
-    out.field("nextRequest", &next);
-    if q.kind.is_none()
-        && db
-            .records
-            .iter()
-            .any(|r| r.kind == Kind::Proof && r.matches(q))
-    {
+    if q.kind.is_none() && db.scope.has_proofs {
         browse.kind = Some("proof".into());
         out.field("proofsRequest", &browse.request());
     }
 }
 
-fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool, cursor: u64) {
-    let root = db.root.data;
-    if !q.review && !focused && db.root.state == State::Open {
+fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool) {
+    let root = db.root;
+    if !q.review && !focused && db.root.facts.state == State::Open {
         if db.root.facts.revised {
-            out.field("completion", &json!("The current target differs from the opening Lean statement. Only the original objective can resolve this investigation."));
+            out.text("completion", "The current target differs from the opening Lean statement. Only the original objective can resolve this investigation.");
         } else if let Some(message) = db.root.facts.finish.and_then(|f| f.message()) {
-            out.field("completion", &json!(message));
+            out.text("completion", message);
         } else {
-            out.field("completion", &json!(crate::protocol::COMPLETION));
+            out.text("completion", crate::protocol::COMPLETION);
             if let Some((_, request)) = db
-                .incoming(db.root.id)
+                .incoming(db.root.id())
                 .iter()
-                .filter_map(|(proof, _)| Some((proof.checked(), proof.facts.finish_request()?)))
+                .filter_map(|(proof, _)| {
+                    Some((proof.checked(), proof.facts.finish?.request(&proof.record)?))
+                })
                 .max_by_key(|(checked, _)| *checked)
             {
                 out.field("finishRequest", &request);
             }
         }
     }
-    if !text(root, "formal").is_empty() {
-        out.field("target", &root["formal"]);
-    }
-    let title = text(root, "title");
-    if db.root.facts.revision.is_some_and(|rev| rev > 1) {
-        let mut original = read_request(&root["id"], root);
-        original["revision"] = json!(1);
-        if q.review {
-            original["review"] = json!(true);
-        }
+    out.text("target", root.record.formal());
+    let title = &root.record.title;
+    if root.record.revision > 1 {
+        let original = read_pin(root.id(), root.id(), Some(1), q.review);
         out.field("originalRequest", &original);
     }
     if !title.is_empty() {
         let label = short(title, if q.budget() < 2048 { 40 } else { 150 });
-        if title != label {
+        if *title != label {
             out.omit();
         }
-        out.field("objective", &json!(label));
+        out.text("objective", &label);
     }
-    if !q.review {
-        out.within(out.left / 2, |o| navigation(o, q, db, cursor));
-    }
+}
+
+fn background(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool) {
+    let root = db.root;
     // Background material may use at most half the space left for a focus.
     out.within(if focused { out.left / 2 } else { out.left }, |out| {
-        if !text(root, "content").is_empty() && root["content"] != out.data["objective"] {
-            out.field("problem", &root["content"]);
+        if out.data["objective"] != root.record.content {
+            out.text("problem", &root.record.content);
         }
         let uses = db.root.links().iter().filter(|l| l.rel == "uses");
-        out.extend("targetInputs", uses.map(|pin| reference(db, pin, q.review)));
-        if !array(root, "modules").is_empty() {
-            out.field("modules", &root["modules"]);
-        }
+        out.extend(
+            "targetInputs",
+            uses.map(|pin| reference(db, root, pin, q.review)),
+        );
+        out.modules(root);
     });
 }
 
@@ -366,33 +414,25 @@ fn overview(
     db: &Index<'_>,
     q: &Query,
     focus: Row<'_>,
-    events: &[crate::store::Event],
+    records: select::Selection<'_>,
 ) {
-    if focus.id == db.root.id {
-        if q.id.is_some() || select::needs_attention(focus) {
+    if focus.id() == db.root.id() {
+        if q.id.is_some() || focus.needs_attention() {
             diagnostics(out, focus);
         }
         let solutions = select::solutions(db).map(|proof| {
-            let mut next = read_request(&db.root.data["id"], proof.data);
+            let mut next = proof.pin(db.root.id());
             next["op"] = json!("export");
-            json!({"id":proof.data["id"], "revision":proof.data["revision"],
-                "status":proof.data["status"], "nextRequest":next})
+            json!({"id":proof.id(), "revision":proof.record.revision,
+                "status":proof.facts.state.name(), "nextRequest":next})
         });
         out.within(out.left / 2, |o| o.extend("solutions", solutions));
     }
-    let records = select::records(q, db, focus, events);
-    let changes = records.changes.iter().map(|e| {
-        json!({
-            "seq":e.seq,"id":e.id,"agent":e.agent,"status":e.status,"revision":e.revision,
-            "readRequest":e.read_request()
-        })
-    });
-    out.within(out.left / 4, |o| o.extend("changes", changes));
     if !records.areas.is_empty() {
         out.field("areaCount", &json!(records.areas.len()));
         let link = |area: &str, count: usize| {
             json!({
-                "area":area,"records":count,"contextRequest":{"op":"context","area":area,"root":db.root.data["id"]}
+                "area":area,"records":count,"contextRequest":{"op":"context","area":area,"root":db.root.id()}
             })
         };
         // A single oversized name must not hide every smaller sibling.
@@ -420,16 +460,14 @@ fn overview(
             out.push(name, item);
         } else {
             out.omit();
-            if room < 150 {
-                break;
-            }
+            break;
         }
     }
 }
 
-fn dependent(root: &Value, r: Row<'_>, link: &super::ViewPin) -> Value {
-    json!({"id":r.id,"revision":r.data["revision"],"rel":link.rel,"input":link.id,
-        "inputRevision":link.revision,"status":r.data["status"],"readRequest":read_request(root,r.data)})
+fn dependent(root: &str, r: Row<'_>, link: &super::Link) -> Value {
+    json!({"id":r.id(),"revision":r.record.revision,"rel":link.rel,"input":link.id,
+        "inputRevision":link.revision,"status":r.facts.state.name(),"readRequest":r.read(root,false)})
 }
 
 // Reserve the continuation before filling the page. Only changes to the
@@ -441,14 +479,17 @@ fn dependents(
     data: &mut Value,
 ) -> Result<Option<Value>> {
     let rows = db.downstream(focus);
-    let direct = rows.iter().take_while(|(_, l)| l.id == focus.id).count();
-    let unresolved = rows.iter().filter(|(r, _)| !r.state.complete()).count();
+    let direct = rows.iter().take_while(|(_, l)| l.id == focus.id()).count();
+    let unresolved = rows
+        .iter()
+        .filter(|(r, _)| !r.facts.state.complete())
+        .count();
     let total = rows.len();
     data["impact"] = json!({"direct":direct,"downstream":total,"unresolved":unresolved});
-    let paged = q.offset.is_some() || q.limit.is_some() || q.page_guard.is_some();
+    let paged = q.context_mode() == ContextMode::Dependents;
     let start = q.offset.unwrap_or(0).min(total);
-    let root = &db.root.data["id"];
-    let mut next = json!({"op":"context","root":root,"id":focus.id,"offset":0});
+    let root = db.root.id();
+    let mut next = json!({"op":"context","root":root,"id":focus.id(),"offset":0});
     if let Some(limit) = q.limit {
         next["limit"] = json!(limit);
     }
@@ -459,21 +500,16 @@ fn dependents(
         .iter()
         .map(|(r, l)| {
             (
-                r.id,
-                &r.data["revision"],
-                text(r.data, "status"),
+                r.id(),
+                r.record.revision,
+                r.facts.state.name(),
                 &l.id,
                 &l.revision,
                 &l.rel,
             )
         })
         .collect();
-    let guard = crate::digest(serde_json::to_vec(&(
-        root,
-        focus.id,
-        &focus.data["revision"],
-        keys,
-    ))?);
+    let guard = crate::reading::page_guard((root, focus.id(), focus.record.revision, keys));
     if q.page_guard.as_ref().is_some_and(|old| *old != guard) {
         return Ok(Some(
             json!({"root":root,"status":"changed","restartRequest":next}),
@@ -482,7 +518,7 @@ fn dependents(
     next["pageGuard"] = json!(guard);
     next["offset"] = json!(total);
     let mut page = if paged {
-        json!({"root":root,"id":focus.id,"offset":start,"total":total,"dependents":[]})
+        json!({"root":root,"id":focus.id(),"offset":start,"total":total,"dependents":[]})
     } else {
         std::mem::take(data)
     };
@@ -525,17 +561,17 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
         q.id()
             .context("Select a record by id for independent review")?;
     }
-    let root = db.root.data;
+    let root = db.root;
     let focus = db.focus(q)?;
     if let Some(revision) = q.revision {
         let id = q.id()?;
         ensure!(
-            focus.facts.revision == Some(revision),
+            focus.record.revision == revision,
             "{id} changed since revision {revision}. Read the requested revision with {} or select the new head explicitly.",
-            follow(&root["id"], &json!({"id":id,"revision":revision}), q.review)
+            read_pin(root.id(), id, Some(revision), q.review)
         );
     }
-    let focused = focus.id != db.root.id;
+    let focused = focus.id() != db.root.id();
     let (older, events) = events.split_at(events.len().saturating_sub(super::CONTEXT_EVENTS));
     let overflow = !q.review
         && (q.detail || q.since.is_some())
@@ -550,14 +586,13 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
     // A proof can refer to an older objective. Omit the new question from
     // independent review and point at the exact revision in that case.
     let historical = focus.links().iter().find(|p| {
-        q.review && p.id == db.root.id && material(p) && p.revision != db.root.facts.revision
+        q.review && p.id == db.root.id() && p.hard() && p.revision != db.root.record.revision
     });
-    let old = historical.map(|p| db.pin(p));
-    let question = old.as_ref().unwrap_or(root);
-    let mut data = json!({"root":root["id"],"revision":question["revision"],
-        "readRequest":follow(&root["id"],focus.data,q.review)});
+    let revision = historical.map_or(root.record.revision, |p| p.revision);
+    let mut data = json!({"root":root.id(),"revision":revision,
+        "readRequest":focus.read(root.id(),q.review)});
     if focused {
-        data["objectiveRequest"] = follow(&root["id"], question, q.review);
+        data["objectiveRequest"] = read_pin(root.id(), root.id(), Some(revision), q.review);
         // Reserve a revision-bound focus even if the question fills the budget.
         data["focus"] = focus.identity();
         data["focus"]["truncated"] = json!(true);
@@ -565,19 +600,20 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
     if q.review {
         data["review"] = json!(true);
     } else {
-        data["status"] = root["status"].clone();
+        data["status"] = root.facts.state.name().into();
         data["cursor"] = json!(cursor);
-        if overflow {
+        if (q.detail || q.since.is_some()) && events.last().is_some_and(|event| event.seq > q.since)
+        {
+            // Reserve the recovery link and flag before allocating optional fields.
+            data["eventsRequest"] = events_request(root.id(), q.since.unwrap_or_default() as u64);
             data["changesTruncated"] = json!(true);
-            data["eventsRequest"] = events_request(&root["id"], q.since.unwrap_or_default() as u64);
         }
         if q.area.is_none() {
-            data["total"] = json!(db.records.len());
+            data["total"] = json!(db.scope.total);
         }
-        for key in ["pinned", "validation", "revised"] {
-            if !root[key].is_null() {
-                data[key] = root[key].clone();
-            }
+        root.validation(&mut data);
+        if root.facts.revised {
+            data["revised"] = true.into();
         }
         if q.id.is_some()
             && let Some(page) = dependents(q, db, focus, &mut data)?
@@ -588,13 +624,17 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
 
     let mut out =
         Brief::new(data, q.budget()).context("Increase budget to fit the requested identifiers")?;
-    if overflow {
-        out.omit();
-    }
+    let records = (!q.review).then(|| select::records(q, db, focus, events));
     if historical.is_some() {
         out.omit();
     } else {
-        objective(&mut out, db, q, focused, cursor);
+        objective(&mut out, db, q, focused);
+        if let Some(records) = &records {
+            out.within(out.left / 2, |o| {
+                navigation(o, q, db, &records.changes, overflow, cursor)
+            });
+        }
+        background(&mut out, db, q, focused);
     }
     if focused {
         let view = if q.review { View::Review } else { View::Focus };
@@ -607,10 +647,10 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
             out.omit();
         }
     }
-    if q.review {
-        review_inputs(&mut out, db, focus);
+    if let Some(records) = records {
+        overview(&mut out, db, q, focus, records);
     } else {
-        overview(&mut out, db, q, focus, events);
+        review_inputs(&mut out, db, focus);
     }
     debug_assert!(chars(&out.data) <= q.budget());
     Ok(out.data)

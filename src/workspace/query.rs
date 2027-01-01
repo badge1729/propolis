@@ -1,167 +1,230 @@
 //! Use a consistent WAL snapshot for potentially large views. Filesystem
 //! search, response rendering and long waits happen outside the writer lock.
-use super::select_root;
 use crate::{
-    Kind, Workspace, lean,
+    Kind, Workspace,
     model::{self, Graph},
-    protocol::{Op, Query},
+    protocol::{ContextMode, Op, Query, SearchSources},
     reading,
-    store::Store,
+    store::{Roots, Store},
     views,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+enum View {
+    Ready(Value),
+    Rows {
+        rows: Vec<model::ViewRecord>,
+        events: Vec<crate::store::Event>,
+        scope: Option<views::Scope>,
+        guard: Option<String>,
+    },
+}
+
 impl Workspace {
+    // Keep related reads on a single committed image. A persistent project
+    // can release its writer while the reader loads records and observes Lean.
+    fn snapshot<T>(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        read: impl FnOnce(&Store, model::Live<'_>) -> Result<T>,
+        render: impl FnOnce(T) -> Result<Value>,
+    ) -> Result<Value> {
+        let shared = &self.shared;
+        let env = std::cell::OnceCell::new();
+        let live = model::Live {
+            epoch: &shared.epoch,
+            environment: &|| {
+                env.get_or_init(|| {
+                    shared
+                        .fingerprint(cancelled)
+                        .map_err(|error| format!("Cannot confirm Lean results. {error:#}"))
+                })
+                .as_deref()
+                .map_err(String::as_str)
+            },
+        };
+        let state = shared.lock();
+        let value = if state.db.persistent() {
+            drop(state);
+            read(&Store::observer(&shared.project)?, live)?
+        } else {
+            let value = read(&state.db, live)?;
+            drop(state);
+            value
+        };
+        let mut reply = render(value)?;
+        if let Some(Err(error)) = env.into_inner() {
+            ensure!(!cancelled(), "Call cancelled");
+            if reply["unchanged"] != true {
+                reply["environmentWarning"] = error.into();
+            }
+        }
+        Ok(reply)
+    }
+
     pub(super) fn query(&self, mut q: Query, cancelled: &dyn Fn() -> bool) -> Result<Value> {
         let op = q.op;
         let shared = &self.shared;
         let state = shared.lock();
         ensure!(!state.stopping, "Workspace closing");
         let db = &state.db;
-        let roots = db.root_ids()?;
-        if op == Op::List
-            || (op == Op::Context
-                && !q.review
-                && q.revision.is_none()
-                && q.root.is_none()
-                && roots.len() != 1)
-        {
+        q.root = match op {
+            Op::List => None,
+            _ => match db.select_root(q.root.as_deref())? {
+                Roots::One(id) => Some(id),
+                _ if op == Op::Context
+                    && q.id.is_none()
+                    && q.area.is_none()
+                    && q.kind.is_none()
+                    && q.since.is_none() =>
+                {
+                    None
+                }
+                roots => Some(roots.required()?),
+            },
+        };
+        let Some(root) = q.root.as_deref() else {
             let catalog = db.catalog()?;
             drop(state);
             return reading::list(&catalog, &q);
-        }
-        let root = if op == Op::Library
-            || (op == Op::Search
-                && q.root.is_none()
-                && (roots.is_empty() || q.kind.as_deref() == Some("file") && roots.len() > 1))
-        {
-            String::new()
-        } else {
-            select_root(&roots, q.root.as_deref())?
         };
         match op {
             Op::Read => {
                 drop(state);
-                return self.read(&root, &q);
+                return self.read(root, &q, cancelled);
             }
             Op::Events => {
                 drop(state);
-                return self.events(&root, &q, cancelled);
+                return self.events(root, &q, cancelled);
             }
-            Op::History => return db.history(&root, &q),
-            Op::Jobs => return db.jobs(&root, &q),
             Op::Export => {
                 drop(state);
-                let env = lean::fingerprint(&shared.project)?;
-                return shared.lock().db.export(&root, &q, &shared.epoch, &env);
+                let env = shared.fingerprint(cancelled)?;
+                return self.snapshot(
+                    cancelled,
+                    |db, live| db.export(root, &q, live.epoch, &env),
+                    Ok,
+                );
             }
             _ => {}
         }
-        let persistent = db.persistent();
         drop(state);
-        q.root = Some(root.clone());
-        let mut search = matches!(op, Op::Search | Op::Library)
-            .then(|| views::Search::new(&q))
-            .transpose()?;
-        if q.kind.as_deref() == Some("file")
-            && let Some(files) = search.take()
-        {
-            let reply = files.finish_with(&shared.project, cancelled);
+        self.snapshot(
+            cancelled,
+            |db, live| {
+                let events = match op {
+                    Op::History => return db.history(root, &q).map(View::Ready),
+                    Op::Jobs => return db.jobs(root, &q).map(View::Ready),
+                    Op::Context if q.since.is_none() && !q.detail => db.events(root, None, 1)?,
+                    // One lookahead tells context when a summary would skip changes.
+                    Op::Context => db.events(root, None, (views::CONTEXT_EVENTS + 1) as i64)?,
+                    Op::Snapshot => db.events(root, None, 40)?,
+                    _ => vec![],
+                };
+                let mut guard = None;
+                if op == Op::Snapshot
+                    && q.compact
+                    && let Some(last) = events.last()
+                {
+                    // The visible warning is part of the view, just like a
+                    // valid fingerprint. An unchanged failure needs no redraw.
+                    let environment = db.has_checks(live.epoch, root)?.then(live.environment);
+                    let token = |seq: Option<i64>| {
+                        crate::digest(json!([live.epoch, root, environment, seq]).to_string())
+                    };
+                    let next = token(last.seq);
+                    if let Some(old) = &q.page_guard {
+                        if *old == next {
+                            return Ok(View::Ready(json!({"root":root,"unchanged":true})));
+                        }
+                        if let Some(prev) = events.iter().rev().nth(1)
+                            && q.since == prev.seq
+                            && *old == token(prev.seq)
+                            && last.kind == "document"
+                            && let Some(card) = db.isolated_document(root, &last.id, &q)?
+                        {
+                            return Ok(View::Ready(
+                                json!({"root":root,"since":q.since,"document":card,
+                            "events":events,"pageGuard":next}),
+                            ));
+                        }
+                    }
+                    guard = Some(next);
+                }
+                let scope = (q.context_mode() == ContextMode::Focus)
+                    .then(|| db.scope(root))
+                    .transpose()?;
+                let rows = db.view_rows(root, &q, (!q.review).then_some(live))?;
+                Ok(View::Rows {
+                    rows,
+                    events,
+                    scope,
+                    guard,
+                })
+            },
+            |view| match view {
+                View::Ready(reply) => Ok(reply),
+                View::Rows {
+                    rows,
+                    events,
+                    scope,
+                    guard,
+                } => {
+                    let mut reply = views::query_in_scope(&q, &rows, &events, scope)?;
+                    if let Some(tag) = guard {
+                        reply["pageGuard"] = tag.into();
+                    }
+                    Ok(reply)
+                }
+            },
+        )
+    }
+
+    pub(super) fn search(
+        &self,
+        mut q: Query,
+        sources: SearchSources,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        let state = self.shared.lock();
+        ensure!(!state.stopping, "Workspace closing");
+        q.root = if q.op == Op::Library {
+            None
+        } else {
+            match state.db.select_root(q.root.as_deref())? {
+                Roots::Empty => None,
+                Roots::Multiple if !sources.records => None,
+                roots => Some(roots.required()?),
+            }
+        };
+        drop(state);
+        let mut search = views::Search::with_sources(&q, sources)?;
+        let finish = |search: views::Search<'_>| {
+            let reply = search.finish_with(&self.shared.project, cancelled);
             ensure!(!cancelled(), "Call cancelled");
-            return Ok(reply);
+            Ok(reply)
+        };
+        if !sources.records || (q.op != Op::Library && q.root.is_none()) {
+            return finish(search);
         }
-        let mut guard = None;
-        let mut shortcut = None;
-        let mut collect = |db: &Store| -> Result<_> {
-            // Resolve only for visible, current-session Lean evidence. All roots
-            // in one library query share a single environment observation.
-            let env = std::cell::LazyCell::new(|| shared.observations.observe(&shared.project));
-            let resolve = || env.as_str();
-            let session = Some(crate::model::Live {
-                epoch: &shared.epoch,
-                environment: &resolve,
-            });
-            if let Some(search) = &mut search {
-                if op == Op::Library {
-                    // Reverse the roots as well as their heads to keep the
-                    // existing tie order without concatenating all records.
+        self.snapshot(
+            cancelled,
+            |db, live| {
+                if let Some(root) = &q.root {
+                    db.search(root, &mut search, Some(live))?;
+                } else {
+                    // Reverse roots as well as heads to keep library tie order.
                     for id in db.root_ids()?.into_iter().rev() {
                         ensure!(!cancelled(), "Call cancelled");
-                        db.search(&id, search, session)?;
-                    }
-                } else {
-                    db.search(&root, search, session)?;
-                }
-                return Ok((vec![], vec![]));
-            }
-            let events = match op {
-                Op::Context if q.since.is_none() && !q.detail => db.events(&root, None, 1)?,
-                // One lookahead tells context when a summary would skip changes.
-                Op::Context => db.events(&root, None, (views::CONTEXT_EVENTS + 1) as i64)?,
-                Op::Snapshot => db.events(&root, None, 40)?,
-                _ => vec![],
-            };
-            if op == Op::Snapshot
-                && q.compact
-                && let Some(last) = events.last()
-            {
-                let environment = if db.has_checks(&shared.epoch, Some(&root))? {
-                    resolve()
-                } else {
-                    ""
-                };
-                let token = |seq: Option<i64>| {
-                    crate::digest(json!([shared.epoch, root, environment, seq]).to_string())
-                };
-                let next = token(last.seq);
-                if let Some(old) = &q.page_guard {
-                    if *old == next {
-                        shortcut = Some(json!({"root":root,"unchanged":true}));
-                    } else if let Some(prev) = events.iter().rev().nth(1)
-                        && q.since == prev.seq
-                        && *old == token(prev.seq)
-                        && last.kind == "document"
-                        && let Some(card) = db.isolated_document(&root, &last.id, &q)?
-                    {
-                        shortcut = Some(json!({"root":root,"since":q.since,"document":card,
-                            "events":events,"pageGuard":next}));
-                    }
-                    if shortcut.is_some() {
-                        return Ok((vec![], vec![]));
+                        db.search(&id, &mut search, Some(live))?;
                     }
                 }
-                guard = Some(next);
-            }
-            Ok((db.view_rows(&root, &q, session)?, events))
-        };
-        let (rows, events) = if persistent {
-            let reader = Store::observer(&shared.project)?;
-            let tx = reader.transaction()?;
-            let view = collect(&reader)?;
-            tx.commit()?;
-            view
-        } else {
-            collect(&shared.lock().db)?
-        };
-        if let Some(reply) = shortcut {
-            return Ok(reply);
-        }
-        match search {
-            Some(search) => {
-                let reply = search.finish_with(&shared.project, cancelled);
-                ensure!(!cancelled(), "Call cancelled");
-                Ok(reply)
-            }
-            None => {
-                let mut reply = views::query(&q, &rows, &events)?;
-                if let Some(tag) = guard {
-                    reply["pageGuard"] = tag.into();
-                }
-                Ok(reply)
-            }
-        }
+                Ok(search)
+            },
+            finish,
+        )
     }
 
     fn events(&self, root: &str, q: &Query, cancelled: &dyn Fn() -> bool) -> Result<Value> {
@@ -188,7 +251,6 @@ impl Workspace {
                     })
                     .collect::<Vec<_>>();
                 let mut next = q.request();
-                next["root"] = json!(root);
                 next["since"] = json!(cursor);
                 return Ok(json!({"root":root,"events":events,"cursor":cursor,"nextRequest":next}));
             }
@@ -205,32 +267,21 @@ impl Workspace {
                 .0;
         }
     }
-    pub(super) fn read(&self, root: &str, q: &Query) -> Result<Value> {
+    pub(super) fn read(
+        &self,
+        root: &str,
+        q: &Query,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value> {
         let id = q.id()?;
-        let mut env = None;
-        // Recheck the head after fingerprinting outside the service lock.
-        let (row, activity) = loop {
-            let state = self.shared.lock();
-            let db = &state.db;
-            if env.is_none()
-                && !q.review
-                && db.has_checks(&self.shared.epoch, Some(root))?
-                && let Some(head) = db.head_revision(root, id).ok()
-                && q.revision.is_none_or(|rev| rev == head)
-                && db.record(root, id, head)?.is_lean()
-            {
-                drop(state);
-                env = Some(self.shared.observations.observe(&self.shared.project));
-                continue;
-            }
-            let session = Some((
-                self.shared.epoch.as_str(),
-                env.as_deref().unwrap_or_default(),
-            ));
-            let row = db.read_selected(root, id, q, session)?;
-            break (row, db.activity(root, q));
-        };
-        reading::record_reply(row, q, &activity)
+        self.snapshot(
+            cancelled,
+            |db, live| {
+                let row = db.read_selected(root, id, q, (!q.review).then_some(live))?;
+                Ok((row, db.activity(root, q)))
+            },
+            |(row, activity)| reading::record_reply(row, q, &activity),
+        )
     }
 }
 
@@ -255,7 +306,7 @@ impl Store {
         root: &str,
         id: &str,
         q: &Query,
-        session: Option<(&str, &str)>,
+        session: Option<model::Live<'_>>,
     ) -> Result<Value> {
         let mut row = if let Some(rev) = q.revision
             && rev
@@ -267,10 +318,10 @@ impl Store {
         } else {
             let graph = Graph::new(self.focused(root, id)?);
             let record = graph.get(id).map_err(|_| reading::missing(root, id))?;
-            let view = graph.focus_row(self, session, id)?;
-            let mut current = view.render()?;
+            let view = graph.subject_row(self, session, record, None)?;
+            let mut current = view.render(record)?;
             if let Some(job) = q.job.as_deref()
-                && view.facts.job.as_ref().is_none_or(|saved| saved.id != job)
+                && view.job.as_ref().is_none_or(|saved| saved.id != job)
             {
                 current = self.historical(&record.root, id, record.revision, q)?;
             } else if q.detail && !q.review && record.kind() == Kind::Proof {
@@ -356,13 +407,10 @@ impl Store {
     // output or source, without projecting a past proof verdict onto the head.
     fn historical(&self, root: &str, id: &str, rev: i64, q: &Query) -> Result<Value> {
         let record = self.record(root, id, rev)?;
-        let mut row = record.wire()?;
+        let mut row = record.wire(None)?;
         row["status"] = json!("historical");
-        if record.kind() == Kind::Proof {
-            row["name"] = record.lean_name().into();
-            if q.detail && !q.review {
-                row["proposition"] = self.pinned_proposition(&record)?.into();
-            }
+        if record.kind() == Kind::Proof && q.detail && !q.review {
+            row["proposition"] = self.pinned_proposition(&record)?.into();
         }
         let mut job = match q.job.as_deref() {
             Some(id) => self.job(id, false)?,
@@ -441,7 +489,7 @@ fn publication_follows_the_requested_certificate_through_an_overlapping_check() 
     let proof = db.record(root, "@1", 1)?;
     let enqueue = |mode| {
         ws.enqueue(
-            db,
+            &guard,
             &proof,
             "env",
             "agent",
@@ -461,12 +509,24 @@ fn publication_follows_the_requested_certificate_through_an_overlapping_check() 
         op: Op::Export,
         id: Some("@1".into()),
         revision: Some(1),
-        job: Some(id),
         ..Query::default()
     };
-    let export = || db.export(root, &q, &ws.shared.epoch, "env");
+    let publish = || {
+        db.with_certificate(
+            root,
+            &proof.id,
+            proof.revision,
+            model::Live {
+                epoch: &ws.shared.epoch,
+                environment: &|| Ok("env"),
+            },
+            Some(&id),
+            |_, _, _, _| Ok(()),
+        )
+    };
     let ordinary = enqueue("check")?;
-    let published = export()?;
+    publish()?;
+    let published = db.export(root, &q, &ws.shared.epoch, "env")?;
     assert_eq!(published["source"], source);
     assert_eq!(published["verification"]["objectiveStatus"], "original");
     assert_eq!(published["acceptedObjective"]["revision"], 1);
@@ -479,6 +539,10 @@ fn publication_follows_the_requested_certificate_through_an_overlapping_check() 
     let mut replacement = db.job_summary(&replacement)?;
     db.claim_for_test(&mut replacement)?;
     db.finish_job(&mut replacement, &result)?;
-    assert!(export().unwrap_err().to_string().contains("superseded"));
+    assert!(publish().unwrap_err().to_string().contains("superseded"));
+    assert_eq!(
+        db.export(root, &q, &ws.shared.epoch, "env")?["source"],
+        source
+    );
     Ok(())
 }

@@ -159,7 +159,58 @@ test('missing and interrupted traces preserve the other trials', t => {
     if (prompt.startsWith('Continue')) fs.writeFileSync(tracePath, '{"agent":1}\\n{');
   `];
   run({ adapter: broken, settings, arms: { a: null, b: null }, only: ['roots','two-cubes'] }, dir);
-  assert.equal(score(dir).byArm.a.verdicts['invalid-trace'], 2);
+  const { byArm, paired } = score(dir);
+  assert.equal(byArm.a.verdicts['invalid-trace'], 2);
+  assert.equal(byArm.a.propolisErrors, null);
+  assert.equal(paired[0].excludedPairs, 2);
+  assert.equal(paired[0].gain, null);
+});
+
+test('timeouts retain actual calls and failures while invalid repeats drop out of both arms', t => {
+  const dir = output(t);
+  run({ adapter, settings, arms: { files: null, cli: null }, only: ['two-cubes'], repeats: 2 }, dir);
+  const design = join(dir, 'design.json');
+  const plan = JSON.parse(readFileSync(design));
+  plan.binaries.cli = 'fixture';
+  writeFileSync(design, JSON.stringify(plan));
+  const trials = join(dir, 'private.jsonl');
+  const rows = readFileSync(trials, 'utf8').trim().split('\n').map(JSON.parse);
+  const root = 'trial-id';
+  const trace = [{ agent: 1 }, { agent: 1, op: 'read', root, ok: true }, { agent: 1, op: 'check', root, ok: false }];
+  for (const row of rows) {
+    if (row.arm === 'cli') Object.assign(row, { root, verdict: 'timeout', trace, usage: undefined, answer: undefined });
+    else if (row.repeat === 2) row.verdict = 'adapter-error';
+  }
+  writeFileSync(trials, rows.map(r => JSON.stringify(r)).join('\n'));
+  const { byArm, paired } = score(dir);
+  assert.equal(byArm.cli.propolisRequests, 4);
+  assert.equal(byArm.cli.propolisErrors, 2);
+  assert.equal(byArm.cli.agentSessionsWithPropolis, 2);
+  assert.equal(byArm.cli.usd, null);
+  assert.equal(byArm.files.unmeasuredTrials, 1);
+  assert.equal(paired[0].excludedPairs, 1);
+  assert.equal(paired[0].gain, -1);
+  // The observed work still counts when a second agent never started, but
+  // a one-agent run cannot be compared with a two-agent team.
+  plan.settings.agents = 2;
+  writeFileSync(design, JSON.stringify(plan));
+  for (const row of rows.filter(r => r.arm === 'files')) row.trace.unshift({ agent: 2 });
+  writeFileSync(trials, rows.map(r => JSON.stringify(r)).join('\n'));
+  const partial = score(dir);
+  assert.equal(partial.byArm.cli.propolisErrors, 2);
+  assert.equal(partial.paired[0].excludedPairs, 2);
+  assert.equal(partial.paired[0].gain, null);
+});
+
+test('nonzero adapter exit is distinct from a damaged trace', t => {
+  const dir = output(t);
+  const reported = [process.execPath, '-e', adapter[2] + '\nprocess.exitCode = 3'];
+  run({ adapter: reported, settings,
+    arms: { a: null, b: null }, only: ['two-cubes'] }, dir);
+  const summary = score(dir).byArm.a;
+  assert.equal(summary.verdicts['adapter-error'], 1);
+  assert.equal(summary.accepted, 0);
+  assert.equal(summary.usd, 0.1);
 });
 
 const bin = process.env.PROPOLIS_EVAL_BIN;

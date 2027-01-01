@@ -17,13 +17,16 @@ fn proof_shortcuts_replace_only_their_own_links_in_place() -> Result<()> {
         {"rel":"requires","id":"@3"},{"rel":"uses","id":"@1"},{"rel":"related","id":"@3"}
     ]}))?;
     let id = &proof["id"];
+    w.handle(json!({"op":"write","content":"Use the proof.","inputs":[id]}))?;
     let same = w.handle(json!({"op":"write","id":id,"revision":1,
-        "proves":root,"uses":["@2","@1"],"requires":["@3"]}))?;
+        "name":proof["name"],"proves":root,"uses":["@2","@1"],"requires":["@3"]}))?;
     assert_eq!(same["kind"], "proof");
+    assert_eq!(same["title"], proof["title"]);
     assert_eq!(same["links"], proof["links"]);
     assert_eq!(same["version"], 1);
     let changed = w.handle(json!({"op":"write","id":id,"revision":2,
         "uses":["@1"],"requires":[],"lean":"trivial"}))?;
+    assert_eq!(changed["invalidated"], json!(["@5"]));
     assert_eq!(
         changed["links"],
         json!([proof["links"][3], proof["links"][1], proof["links"][4]])
@@ -36,6 +39,11 @@ fn proof_shortcuts_replace_only_their_own_links_in_place() -> Result<()> {
     let bare = w.handle(json!({"op":"write","id":id,"revision":4,"uses":[],"related":[]}))?;
     assert_eq!(bare["links"], json!([flipped["links"][1]]));
     assert_eq!(bare["version"], 5);
+    let renamed = w.handle(json!({"op":"write","id":id,"revision":5,"name":"renamed"}))?;
+    assert_eq!(renamed["version"], 6);
+    let reset = w.handle(json!({"op":"write","id":id,"revision":6,"name":""}))?;
+    assert_eq!(reset["version"], 7);
+    assert_eq!(reset["name"], proof["name"]);
     let old = w.handle(json!({"op":"read","id":id,"revision":1}))?;
     assert_eq!(old["links"], proof["links"]);
     Ok(())
@@ -190,6 +198,40 @@ fn narrowing_an_experiment_invalidates_prose_that_uses_it() -> Result<()> {
 }
 
 #[test]
+fn a_document_can_gain_and_lose_a_conclusion_without_changing_its_public_kind() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let w = Workspace::open(dir.path(), true)?;
+    let root = w.handle(json!({"op":"open","objective":"Cases","formal":"True"}))?["root"].clone();
+    w.handle(json!({"op":"write","formal":"False"}))?;
+    let doc = w.handle(json!({"op":"write","content":"By contradiction.",
+        "proves":root,"requires":["@1"],"related":["@1"]}))?;
+    w.handle(json!({"op":"write","content":"Follow-up","inputs":["@2"]}))?;
+    let links = &doc["links"];
+    let err = w
+        .handle(json!({"op":"write","id":"@2","revision":1,
+        "removeLinks":[links[0]]}))
+        .unwrap_err();
+    assert!(err.to_string().contains("requires"), "{err}");
+    let note = w.handle(json!({"op":"write","id":"@2","revision":1,
+        "removeLinks":[links[0], links[1]]}))?;
+    assert_eq!(note["kind"], "document");
+    assert_eq!(note["links"], json!([links[2]]));
+    assert_eq!(note["invalidated"], json!(["@3"]));
+    w.handle(json!({"op":"write","id":"@2","revision":2,"refutes":"@1"}))?;
+    let cleared = w.handle(json!({"op":"write","id":"@2","revision":3,"links":[]}))?;
+    assert_eq!(cleared["kind"], "document");
+    assert_eq!(cleared["content"], doc["content"]);
+    assert!(cleared.get("links").is_none());
+
+    w.handle(json!({"op":"write","title":"Proof","lean":"trivial","proves":root}))?;
+    let err = w
+        .handle(json!({"op":"write","id":"@4","revision":1,"links":[]}))
+        .unwrap_err();
+    assert!(err.to_string().contains("goal"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn prose_link_edits_resolve_aliases_before_matching_pins() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let w = Workspace::open(dir.path(), true)?;
@@ -289,6 +331,26 @@ fn an_overfull_context_recovers_every_change_from_the_incoming_cursor() -> Resul
     assert_eq!(changes["events"].as_array().unwrap().len(), 50);
     assert_eq!(changes["events"][0]["id"], "@1");
     assert_eq!(changes["cursor"], summary["cursor"]);
+    Ok(())
+}
+
+#[test]
+fn a_short_context_does_not_skip_changes_inside_the_event_window() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let w = Workspace::open(dir.path(), true)?;
+    let opened = w.handle(json!({"op":"open","objective":"Burst","budget":2048}))?;
+    for n in 1..=20 {
+        w.handle(json!({"op":"write","content":format!("Observation {n}")}))?;
+    }
+    let summary = w.handle(opened["nextRequest"].clone())?;
+    assert!(summary.to_string().chars().count() <= 2048);
+    assert_eq!(summary["truncated"], true);
+    assert_eq!(summary["changesTruncated"], true);
+    assert!(summary["nextRequest"].is_null());
+    assert_eq!(summary["eventsRequest"]["since"], opened["cursor"]);
+    let feed = w.handle(summary["eventsRequest"].clone())?;
+    assert_eq!(feed["events"].as_array().unwrap().len(), 20);
+    assert_eq!(feed["cursor"], summary["cursor"]);
     Ok(())
 }
 

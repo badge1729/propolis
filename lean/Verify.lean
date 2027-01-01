@@ -1,4 +1,6 @@
-import Lean
+import Lean.Elab.Frontend
+import Lean.Util.CollectAxioms
+import Lean.Util.FoldConsts
 import Lean.Replay
 import Lake.Build.Trace
 
@@ -8,7 +10,7 @@ namespace Workspace
 private def diagnostic (line column : Nat) (text : String) : Json :=
   Json.mkObj [("line",toJson line),("column",toJson column),("text",toJson text)]
 
-private def audit : CoreM (Array Name × Array Json) := do
+private def audit (includeExports : Bool) : CoreM (Array Name × Array Json) := do
   let decls := (← getEnv).constants.map₂
   let mut imports : NameSet := {}
   let mut used : NameSet := {}
@@ -16,24 +18,25 @@ private def audit : CoreM (Array Name × Array Json) := do
   -- Audit the entire kernel module, including unused and private declarations.
   -- Each local type and body (even opaque ones) is visited once. Only edges
   -- into imports need Lean's transitive axiom lookup.
-  for (n,decl) in decls.toList do
+  for (n,decl) in decls do
     if let .axiomInfo _ := decl then used := used.insert n
     for dep in decl.getUsedConstantsAsSet do
       if !decls.contains dep then imports := imports.insert dep
-    if n.isInternal || isPrivateName n then continue
-    let some range ← findDeclarationRangesCore? n | continue
+    if !includeExports || n.isInternal || isPrivateName n then continue
     let kind := match decl with
       | .thmInfo _ => "theorem"
       | .defnInfo _ => "def"
       | .inductInfo _ => "inductive"
       | .opaqueInfo _ => "opaque"
       | _ => ""
-    if !kind.isEmpty then
-      names := names.push <| Json.mkObj [("name", toJson n.toString), ("kind", toJson kind),
-        ("line", toJson range.selectionRange.pos.line)]
+    if kind.isEmpty then continue
+    let some range ← findDeclarationRangesCore? n | continue
+    names := names.push <| Json.mkObj [("name", toJson n.toString), ("kind", toJson kind),
+      ("line", toJson range.selectionRange.pos.line)]
   for dep in imports do
     for a in ← collectAxioms dep do used := used.insert a
-  return (used.toList.toArray, names)
+  -- Preserve the previous order for exports sharing a source line.
+  return (used.toList.toArray, names.reverse)
 
 -- One "unsolved goals" diagnostic can contain several proof obligations.
 -- Preserve their printing contexts and leave the original message in gaps.
@@ -83,11 +86,17 @@ private structure Piece where
   body : Array String
   deriving Inhabited
 
+-- Incremental states belong to the exact environment that created them.
+private structure Loaded where
+  key : String
+  env : Environment
+  draft : Option IncrementalState := none
+  reference : Option IncrementalState := none
+
 private structure CacheData where
   providers : Array Piece := #[]
-  imports : List (String × Environment) := []
-  draft : Option (String × IncrementalState) := none
-  reference : Option (String × IncrementalState) := none
+  loaded : Option Loaded := none
+  retire : Bool := false
 private abbrev Cache := IO.Ref CacheData
 
 private unsafe def elaborate (cache : Cache) (source : String) (reference : Bool)
@@ -96,11 +105,13 @@ private unsafe def elaborate (cache : Cache) (source : String) (reference : Bool
   let opts := Elab.async.set {} false
   let (header,ps,msgs) ← Parser.parseHeader ctx
   let key := reprStr (HeaderSyntax.imports header) ++ (if HeaderSyntax.isModule header then "module" else "")
-  let prior ← cache.get
-  let cached := prior.imports.find? fun i => i.1 == key && msgs.toList.isEmpty
-  let (env,messages) ← match cached with
-    | some i => pure (i.2,msgs)
+  let cached := (← cache.get).loaded.filter fun c => c.key == key && msgs.toList.isEmpty
+  let (loaded,messages) ← match cached with
+    | some c => pure (c,msgs)
     | none => do
+      -- Lean extensions can retain imported regions for the life of the
+      -- process. Finish this request, then retire a worker that switched.
+      cache.modify fun c => { c with loaded := none, retire := c.retire || c.loaded.isSome }
       enableInitializersExecution
       let (env,messages) ← processHeader header opts msgs ctx
       -- processHeader converts import IO errors into diagnostics on an
@@ -109,18 +120,16 @@ private unsafe def elaborate (cache : Cache) (source : String) (reference : Bool
       if !msgs.hasErrors && messages.hasErrors then
         let errors ← messages.toList.mapM fun m => m.data.toString
         throw (IO.userError s!"Cannot load Lean imports: {String.intercalate "\n" errors}")
-      if messages.toList.isEmpty then
-        cache.modify fun c => {c with imports := (key,env) :: c.imports.take 1}
-      pure (env,messages)
-  let initial := Command.mkState (env.setMainModule `Workspace) messages opts
+      pure ({ key, env : Loaded },messages)
+  let initial := Command.mkState (loaded.env.setMainModule `Workspace) messages opts
   if messages.hasErrors then return (initial, initial.env, none)
-  let reuse := incremental && messages.toList.isEmpty
-  let previous := if reference then prior.reference else prior.draft
-  let old := previous.bind fun (k,s) => if reuse && cached.isSome && k == key then some s else none
-  let state ← IO.processCommandsIncrementally ctx ps initial old
-  if reuse then
-    cache.modify fun c => if reference then {c with reference := some (key,state)}
-                         else {c with draft := some (key,state)}
+  let previous := if reference then loaded.reference else loaded.draft
+  let state ← IO.processCommandsIncrementally ctx ps initial (if incremental then previous else none)
+  if messages.toList.isEmpty then
+    let next := if !incremental then loaded
+                else if reference then {loaded with reference := some state}
+                else {loaded with draft := some state}
+    cache.modify fun c => {c with loaded := some next}
   return (state.commandState, initial.env, some state)
 
 -- Each piece is a Lean file. Ask Lean to parse its imports (including
@@ -257,8 +266,7 @@ private def proofTrace (state : IncrementalState) (assembly : Assembly) (root : 
     if piece < consumer then edges := edges.insert (consumer, piece)
     if first then
       for dep in decl.getUsedConstantsAsSet do todo := todo.push (dep, piece)
-  let sorted := edges.toArray.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
-  return Json.mkObj [("complete", toJson complete), ("edges", toJson sorted)]
+  return Json.mkObj [("complete", toJson complete), ("edges", toJson edges.toArray)]
 
 -- An inductive declaration also fixes its constructors, their order and
 -- the parameters shared by its mutual block. Recursors carry reduction rules.
@@ -427,10 +435,15 @@ private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
   let incremental := (req.getObjValAs? Bool "incremental").toOption.getD false
   let statement := (req.getObjValAs? String "statement").toOption
   let pieces ← IO.ofExcept (req.getObjValAs? (Array String) "pieces")
+  let assembleReference (raw : Json) : IO Assembly := do
+    let count ← IO.ofExcept (req.getObjValAs? Nat "definitionCount")
+    if count >= pieces.size then throw (IO.userError "Invalid Lean definition prefix")
+    let head ← IO.ofExcept raw.getStr?
+    assemble cache ((pieces.take count).push head) true
   let mut expected := ""
   let mut refCmd := none
-  if let .ok challenge := req.getObjValAs? (Array String) "challenge" then
-    expected := (← assemble cache challenge true).src
+  if let .ok challenge := req.getObjVal? "challenge" then
+    expected := (← assembleReference challenge).src
     refCmd := some (← elaborate cache expected true incremental).1
   let assembly ← assemble cache pieces false
   let source := assembly.src
@@ -478,9 +491,9 @@ private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
     let context : Core.Context := {
       fileName := "Workspace.lean", fileMap := default
       initHeartbeats := ← IO.getNumHeartbeats }
-    let (used,names) ← audit.toIO' context {env := cmd.env}
+    let (used,names) ← (audit statement.isNone).toIO' context {env := cmd.env}
     axioms := used
-    if statement.isNone then exports := names
+    exports := names
     for a in axioms do
       if a == `sorryAx then
         if gaps.isEmpty then gaps := gaps.push (diagnostic 1 1 "A declaration depends on sorryAx.")
@@ -493,7 +506,9 @@ private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
   let mut replayed := false
   if errors.isEmpty && gaps.isEmpty then
     try
-      let _ ← imported.toKernelEnv.replay (Std.HashMap.ofList cmd.env.constants.map₂.toList)
+      let decls : Std.HashMap Name ConstantInfo :=
+        cmd.env.constants.foldStage2 (fun m n decl => m.insert n decl) {}
+      let _ ← imported.toKernelEnv.replay decls
       replayed := true
     catch e =>
       errors := errors.push (diagnostic 1 1 s!"Kernel replay failed: {e}")
@@ -537,8 +552,8 @@ private unsafe def verify (cache : Cache) (req : Json) : IO Json := do
   -- Module imports hide private implementation bodies. Compare the module
   -- against the workspace statement before hashing in its original environment.
   let mut objectiveEnv := cmd.env
-  if let .ok original := req.getObjValAs? (Array String) "original" then
-    let canonical ← assemble cache original true
+  if let .ok original := req.getObjVal? "original" then
+    let canonical ← assembleReference original
     let (reference, _, _) ← elaborate cache canonical.src true incremental
     let name ← IO.ofExcept (req.getObjValAs? String "theorem")
     let some actual := theoremSignature cmd name | throw (IO.userError "Missing publication theorem")
@@ -564,7 +579,9 @@ unsafe def serve : IO Unit := do
       let token ← IO.ofExcept (req.getObjValAs? String "token")
       let result ← try verify cache req
                    catch e => pure (Json.mkObj [("failure",toJson e.toString)])
-      output.putStrLn (token ++ result.compress)
+      let session ← cache.get
+      let reusable := session.loaded.isSome && !session.retire
+      output.putStrLn (token ++ (result.setObjVal! "reusable" (toJson reusable)).compress)
       output.flush
 
 end Workspace

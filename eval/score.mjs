@@ -16,6 +16,8 @@ function summarize(rows) {
   const metric = name => rows.every(r => Number.isFinite(r.usage?.[name]))
     ? rows.reduce((sum, r) => sum + r.usage[name], 0) : null;
   const checks = rows.flatMap(r => r.usage?.checksMs ?? []);
+  const activityTotal = name => rows.every(r => r.activity)
+    ? rows.reduce((sum, r) => sum + r.activity[name], 0) : null;
   return {
     total: rows.length, accepted: accepted.length,
     verdicts: Object.fromEntries(Object.entries(Object.groupBy(rows, r => r.verdict)).map(([k, v]) => [k, v.length])),
@@ -24,9 +26,10 @@ function summarize(rows) {
     medianAcceptedUsd: percentile(accepted.map(r => r.usage.usd), 0.5),
     usd: metric('usd'), input: metric('inputTokens'), output: metric('outputTokens'),
     cached: metric('cachedTokens'), calls: metric('toolCalls'),
-    propolisRequests: rows.reduce((sum, r) => sum + r.activity.requests, 0),
-    propolisErrors: rows.reduce((sum, r) => sum + r.activity.failures, 0),
-    agentSessionsWithPropolis: rows.reduce((sum, r) => sum + r.activity.reached, 0),
+    unmeasuredTrials: rows.filter(r => !r.activity).length,
+    propolisRequests: activityTotal('requests'),
+    propolisErrors: activityTotal('failures'),
+    agentSessionsWithPropolis: activityTotal('reached'),
     repeatedFailures: metric('repeatedFailures'), recovery: metric('recoveryTokens'),
     medianCheckMs: percentile(checks, 0.5), p95CheckMs: percentile(checks, 0.95),
   };
@@ -35,14 +38,17 @@ function summarize(rows) {
 // Resample tasks as clusters. Repeated runs of a single question are correlated.
 function paired(rows, base, arm) {
   const delta = [];
+  let excludedPairs = 0;
   for (const trials of Object.values(Object.groupBy(rows, r => r.task))) {
-    const rate = name => {
-      const subset = trials.filter(r => r.arm === name);
-      return subset.filter(r => r.verdict === 'pass').length / subset.length;
-    };
+    const pairs = Object.values(Object.groupBy(trials.filter(r => r.arm === arm || r.arm === base), r => r.repeat));
+    const valid = pairs.filter(pair => pair.every(r => r.activity && r.activity.assigned !== false));
+    excludedPairs += pairs.length - valid.length;
+    if (!valid.length) continue;
+    const rate = name => valid.filter(pair => pair.some(r => r.arm === name && r.verdict === 'pass')).length / valid.length;
     delta.push(rate(arm) - rate(base));
   }
   const n = delta.length;
+  if (!n) return { base, arm, tasks: 0, excludedPairs, gain: null, interval95: null };
   let seed = 17;
   const samples = Array.from({ length: 2000 }, () => {
     let sum = 0;
@@ -53,7 +59,7 @@ function paired(rows, base, arm) {
     return sum / n;
   });
   return {
-    base, arm, tasks: n, gain: delta.reduce((a, b) => a + b, 0) / n,
+    base, arm, tasks: n, excludedPairs, gain: delta.reduce((a, b) => a + b, 0) / n,
     interval95: n < 2 ? null : [percentile(samples, 0.025), percentile(samples, 0.975)],
   };
 }
@@ -72,12 +78,14 @@ export function score(output) {
   for (const row of rows) {
     assert.ok(arms.includes(row.arm) && tasks.includes(row.task) &&
       Number.isInteger(row.repeat) && row.repeat > 0 && row.repeat <= repeats);
-    if (['invalid-trace', 'contaminated', 'timeout'].includes(row.verdict)) {
-      row.activity = { requests: 0, failures: 0, reached: 0, complete: false };
+    // Older runners also recorded timeouts before the adapter produced any trace.
+    if (['invalid-trace', 'contaminated', 'adapter-error'].includes(row.verdict) ||
+        (row.verdict === 'timeout' && !row.trace?.length)) {
+      row.activity = null;
       continue;
     }
     row.activity = activity(row, binaries[row.arm], settings.agents);
-    assert.ok(row.activity.complete || ['workspace-failed', 'incomplete', 'unsolved', 'over-budget'].includes(row.verdict),
+    assert.ok(row.activity.complete || ['workspace-failed', 'incomplete', 'unsolved', 'over-budget', 'timeout'].includes(row.verdict),
       'A treatment agent never reached the investigation');
     if (row.verdict === 'review') {
       row.verdict = review.get(row.id);

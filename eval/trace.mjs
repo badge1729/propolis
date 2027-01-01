@@ -10,7 +10,8 @@ const research = new Set([
   'export', 'history', 'restore', 'graph', 'events', 'job', 'jobs', 'snapshot',
 ]);
 
-export function activity({ root, trace, usage, answer }, binary, agents) {
+export function activity({ root, trace, usage, answer, verdict }, binary, agents) {
+  const partial = verdict === 'timeout' && answer === undefined;
   assert.ok(binary ? typeof root === 'string' && root.length : root === null, 'Wrong trial root');
   assert.ok(Array.isArray(trace), 'Missing trusted adapter trace');
   const started = new Set(), attempted = new Set(), reached = new Set();
@@ -27,9 +28,13 @@ export function activity({ root, trace, usage, answer }, binary, agents) {
       if (event.location !== origin) throw new Contamination('Contaminated execution');
       if (event.root !== root) throw new Contamination('Wrong investigation');
       if (event.sha256 !== undefined) {
-        assert.ok(answer != null, 'Unexpected artifact');
-        const digest = createHash('sha256').update(JSON.stringify(answer)).digest('hex');
-        if (event.sha256 !== digest) throw new Contamination('Artifact mismatch');
+        assert.match(event.sha256, /^[0-9a-f]{64}$/, 'Malformed artifact digest');
+        // An interrupted adapter may have logged extraction before it returned its answer.
+        if (!partial) {
+          assert.ok(answer != null, 'Unexpected artifact');
+          const digest = createHash('sha256').update(JSON.stringify(answer)).digest('hex');
+          if (event.sha256 !== digest) throw new Contamination('Artifact mismatch');
+        }
         artifact = true;
       }
       continue;
@@ -50,6 +55,11 @@ export function activity({ root, trace, usage, answer }, binary, agents) {
     assert.equal(event.root, root, 'Missing investigation on research request');
     attempted.add(agent);
     if (ok) reached.add(agent);
+  }
+  if (partial) {
+    assert.ok(started.size, 'No activity recorded before timeout');
+    const assigned = started.size === agents && (!binary || attempted.size === agents);
+    return { requests, failures, reached: reached.size, complete: false, assigned };
   }
   assert.equal(started.size, agents, 'Missing agent start');
   if (binary) {

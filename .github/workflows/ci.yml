@@ -66,6 +66,26 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
           node scripts/test-release.mjs "$exe"
           node scripts/test-install.mjs "$exe"
+      - name: Check compatibility with the published v0.5.0 reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            asset=propolis-windows-x86_64.exe
+            sha=622d59c63acc03dd1f13e66543a75f36d59a112ad458dc01ab10df8edcde35b7
+            exe=propolis.exe
+          else
+            asset=propolis-linux-x86_64
+            sha=71c303e76f450acc0ae5e802ee6e6fc9fdf81a456e01d433e438fb9e273a7480
+            exe=propolis
+          fi
+          curl -fsSL --retry 3 --max-time 120 --output "target/$asset" \
+            "https://github.com/badge1729/propolis/releases/download/v0.5.0/$asset"
+          echo "$sha  target/$asset" | sha256sum --check
+          node scripts/test-compatibility.mjs "target/release/$exe" "target/$asset"
+      - name: Exercise the bundled browser bridge with a saved investigation
+        if: runner.os == 'Linux'
+        run: node scripts/test-viewer.mjs target/release/propolis
       - name: Verify Standard and Palomar packages and restored objective
         if: runner.os == 'Linux'
         run: |

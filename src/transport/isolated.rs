@@ -1,14 +1,11 @@
 //! Windows AppContainers can give each command its own temporary directory.
 //! Give the project a common private channel across hosts. Never inherit a
 //! project's access list or trust a directory just because its name matches.
+use crate::local::directory as ordinary_directory;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs, io,
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr,
 };
@@ -16,8 +13,8 @@ use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, HANDLE},
     Security::*,
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ALL_ACCESS,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS,
+        GetFileInformationByHandle,
     },
 };
 
@@ -59,19 +56,6 @@ pub(super) fn catalog(executable: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn ordinary_directory(path: &Path) -> Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        other => other?,
-    };
-    ensure!(
-        meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "Expected a local directory without redirects at {}",
-        path.display()
-    );
-    Ok(true)
-}
-
 pub(super) fn registry(project: &Path, create: bool) -> Result<PathBuf> {
     let home = project.join(".propolis");
     let path = home.join("sessions");
@@ -84,8 +68,12 @@ pub(super) fn registry(project: &Path, create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn private(path: &Path, create: bool) -> Result<()> {
-    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+pub(super) fn private(path: &Path, create: bool) -> Result<()> {
+    let name: Vec<_> = crate::local::native_target(path)?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
     let mut size = 0;
     with_owner_acl(|attributes, sid, acl| {
         if create {

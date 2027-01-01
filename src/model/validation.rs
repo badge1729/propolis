@@ -2,7 +2,22 @@
 use super::{Graph, Kind, Link, Record};
 use crate::{lean::identifier, store::Store};
 use anyhow::{Context, Result, ensure};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+// The archive nests a witness under attempt.request.inputs[0].witness.
+// Leave room for those five containers within serde_json's 127-level limit.
+pub(crate) fn check_witness_depth(value: &serde_json::Value) -> Result<()> {
+    use serde_json::Value;
+    fn fits(v: &Value, left: usize) -> bool {
+        match v {
+            Value::Array(items) => left > 0 && items.iter().all(|v| fits(v, left - 1)),
+            Value::Object(items) => left > 0 && items.values().all(|v| fits(v, left - 1)),
+            _ => true,
+        }
+    }
+    ensure!(fits(value, 122), "A witness can nest at most 122 levels");
+    Ok(())
+}
 
 impl Record {
     fn validate_fields(&self) -> Result<()> {
@@ -26,9 +41,8 @@ impl Record {
                 "A witness must fit within 4096 bytes"
             );
             ensure!(
-                matches!(self.tag.as_str(), "counterexample" | "retest")
-                    && !self.scope.trim().is_empty(),
-                "A witness requires a program, a statement input and an explicit scope"
+                !self.scope.trim().is_empty(),
+                "A witness requires an explicit scope"
             );
             ensure!(
                 self.refs("input").next().is_some(),
@@ -205,6 +219,63 @@ pub(crate) struct History {
     pub finished: HashSet<(String, i64)>,
     pub sealed: bool,
     users: Vec<HashSet<usize>>,
+    restores: HashMap<String, RestoreIndex>,
+}
+
+// Version 2 restore events omit the source revision. Only index an object's
+// history when it has a restore, and index each earlier revision at most once.
+#[derive(Default)]
+struct RestoreIndex {
+    through: i64,
+    revisions: HashMap<u64, Vec<i64>>,
+}
+
+// Only historical comparisons admit the old decoder's one-read transition.
+// Live edits always compare the supplied digits.
+fn reloaded(mut saved: Record) -> Option<Record> {
+    let crate::Body::Program {
+        witness: Some(w), ..
+    } = &mut saved.body
+    else {
+        return None;
+    };
+    *w = crate::compat::reloaded_witness(w)?;
+    Some(saved)
+}
+
+impl RestoreIndex {
+    fn contents(mut record: Record) -> Record {
+        record.revision = 0;
+        record.version = 0;
+        record.agent.clear();
+        record.updated.clear();
+        record
+    }
+
+    fn check(&mut self, db: &Store, r: &Record) -> Result<()> {
+        use std::hash::BuildHasher;
+        let revisions = &mut self.revisions;
+        for rev in self.through + 1..r.revision {
+            let prior = Self::contents(db.record(&r.root, &r.id, rev)?);
+            let key = revisions.hasher().hash_one(&prior);
+            revisions.entry(key).or_default().push(rev);
+            if let Some(old) = reloaded(prior) {
+                let key = revisions.hasher().hash_one(&old);
+                revisions.entry(key).or_default().push(rev);
+            }
+        }
+        let target = Self::contents(r.clone());
+        let key = revisions.hasher().hash_one(&target);
+        // Hashes only narrow the lookup. Compare every field before accepting.
+        for &rev in revisions.get(&key).into_iter().flatten() {
+            let prior = Self::contents(db.record(&r.root, &r.id, rev)?);
+            if prior == target || reloaded(prior).is_some_and(|old| old == target) {
+                self.through = r.revision;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("No matching prior revision for restore")
+    }
 }
 
 impl History {
@@ -233,7 +304,12 @@ impl History {
         ensure!(
             r.revision == old.map_or(Ok(1), Record::next_revision)?
                 && (r.version == r.revision
-                    || old.is_some_and(|p| p.version == r.version && r.same_inputs(p))),
+                    || old.is_some_and(|p| {
+                        p.version == r.version
+                            && (r.same_inputs(p)
+                                || r.witness() != p.witness()
+                                    && reloaded(p.clone()).is_some_and(|old| r.same_inputs(&old)))
+                    })),
             "Invalid history for {} revision {}",
             r.id,
             r.revision
@@ -243,19 +319,10 @@ impl History {
             "Changed a sealed objective"
         );
         if action == "restore" {
-            let mut found = false;
-            for rev in (1..r.revision).rev() {
-                let mut source = db.record(&r.root, &r.id, rev)?;
-                source.revision = r.revision;
-                source.version = r.version;
-                source.agent.clone_from(&r.agent);
-                source.updated.clone_from(&r.updated);
-                if source == r {
-                    found = true;
-                    break;
-                }
-            }
-            ensure!(found, "No matching prior revision for restore");
+            self.restores
+                .entry(r.id.clone())
+                .or_default()
+                .check(db, &r)?;
         } else if let Some(previous) = old {
             previous.kind().check_change(r.kind())?;
         }

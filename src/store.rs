@@ -34,7 +34,33 @@ pub(crate) struct Activity {
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, Value>,
 }
+impl Activity {
+    // Feeds, session summaries and audits use the same first four columns.
+    fn from_row(root: &str, row: &Row<'_>) -> Result<(i64, Self)> {
+        let seq: i64 = row.get(0)?;
+        let data: Self = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+        ensure!(
+            data.root == root
+                && data.id == row.get_ref(1)?.as_str()?
+                && data.revision == row.get::<_, i64>(2)?
+                && seq > 0
+                && !data.extra.contains_key("seq"),
+            "Event identity mismatch at sequence {seq}"
+        );
+        Ok((seq, data))
+    }
+}
+
 impl Event {
+    fn from_row(root: &str, row: &Row<'_>) -> Result<Self> {
+        let (seq, mut data) = Activity::from_row(root, row)?;
+        data.kind = crate::model::primitive(&data.kind).to_owned();
+        Ok(Self {
+            seq: Some(seq),
+            data,
+        })
+    }
+
     pub fn read_request(&self) -> Value {
         if let Some(job) = &self.job {
             return json!({"op":"job","root":self.root,"job":job});
@@ -44,14 +70,16 @@ impl Event {
 }
 
 mod catalog;
-pub(crate) use catalog::Investigation;
+pub(crate) use catalog::{Investigation, Roots};
 mod jobs;
 pub(crate) use jobs::{Attempt, Job, JobLink, Lane, Outcome, Phase, WorkerResult};
 mod objective;
 mod objects;
 mod observe;
+pub(crate) use observe::SessionRoot;
 mod projection;
 mod research;
+pub(crate) use research::{InputSize, check_size as check_entry_size};
 mod schema;
 pub(crate) use schema::{BASELINE, SCHEMA_VERSION};
 #[cfg(test)]
@@ -60,12 +88,14 @@ mod tests;
 use crate::{Kind, Record, digest};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OpenFlags, Row, config::DbConfig, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     path::Path,
 };
+
+pub(crate) const DB: &str = ".propolis/workspace.sqlite3";
 
 const FOCUS: &str = "
     SELECT ?2 UNION
@@ -74,10 +104,7 @@ const FOCUS: &str = "
 // Validation also needs direct non-material references. Read only the
 // subject's links. Never walk chains of soft references.
 const SUBJECT_LINKS: &str = "
-    UNION SELECT json_extract(link.value,'$.id')
-      FROM heads h CROSS JOIN records r USING(root,id,revision)
-      CROSS JOIN json_each(coalesce(h.preview,r.data),'$.links') link
-      WHERE h.root=?1 AND h.id=?2";
+    UNION SELECT input FROM head_inputs WHERE root=?1 AND subject=?2";
 
 // Changing a version can affect every material dependent, including proofs
 // of that statement. New links do not invalidate their unrelated users.
@@ -93,14 +120,20 @@ const CHANGE: &str = "
 
 // UNION deduplicates shared inputs and terminates cycles. Use the selected
 // IDs to drive both indexed lookups, preserving the same order as heads().
-fn dependency_sql(seed: &str, links: &str) -> String {
+fn selection(seed: &str) -> String {
     format!(
-        "WITH RECURSIVE selected(id) AS (
-               {seed}
-               UNION
-               SELECT i.input FROM selected s CROSS JOIN head_inputs i
-                 WHERE i.root=?1 AND i.subject=s.id AND i.verdict>=0
-             )
+        "selected(id) AS (
+            {seed}
+            UNION SELECT i.input FROM selected s CROSS JOIN head_inputs i
+                ON i.root=?1 AND i.subject=s.id AND i.verdict>=0
+        )"
+    )
+}
+
+fn dependency_sql(seed: &str, links: &str) -> String {
+    let inputs = selection(seed);
+    format!(
+        "WITH RECURSIVE {inputs}
              SELECT r.root, r.id, r.revision, r.version, r.data
              FROM (SELECT id FROM selected {links}) s
              CROSS JOIN heads h ON h.root=?1 AND h.id=s.id
@@ -111,36 +144,107 @@ fn dependency_sql(seed: &str, links: &str) -> String {
 
 pub(crate) struct Store {
     db: Connection,
-    _lock: Option<File>,
+    storage: Storage,
+}
+
+enum Storage {
+    Memory,
+    Snapshot,
+    Writer { _lock: File },
+}
+
+// One path policy for live work, readers and the backup destination. SQLite's
+// default Windows VFS has a separate limit on the length of the UTF-8 path.
+fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    #[cfg(windows)]
+    if let std::borrow::Cow::Owned(long) = crate::local::native_target(path)? {
+        return Ok(Connection::open_with_flags_and_vfs(
+            long,
+            flags,
+            "win32-longpath",
+        )?);
+    }
+    Ok(Connection::open_with_flags(path, flags)?)
 }
 
 impl Store {
-    pub fn open(project: &Path, memory: bool) -> Result<Self> {
-        let (db, lock) = if memory {
-            (Connection::open_in_memory()?, None)
-        } else {
-            let dir = project.join(".propolis");
-            fs::create_dir_all(&dir)?;
-            // Keep a new local database out of the surrounding project's Git history.
-            if !dir.join("workspace.sqlite3").try_exists()? {
-                match File::create_new(dir.join(".gitignore")) {
-                    Ok(mut file) => std::io::Write::write_all(&mut file, b"*\n")?,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
-                }
+    pub(crate) fn persistent(&self) -> bool {
+        !matches!(self.storage, Storage::Memory)
+    }
+
+    // Opening a project and preflighting an update must agree on whether
+    // this is a new workspace or a damaged one with recoverable history.
+    pub(crate) fn database_exists(project: &Path) -> Result<bool> {
+        const SIDECARS: [&str; 3] = [
+            "workspace.sqlite3-wal",
+            "workspace.sqlite3-shm",
+            "workspace.sqlite3-journal",
+        ];
+        let dir = project.join(".propolis");
+        if !crate::local::directory(&dir)? {
+            return Ok(false);
+        }
+        if let Some(file) = crate::local::file(&project.join(DB))? {
+            ensure!(
+                file.len() != 0,
+                "Workspace database is empty. Restore a backup in a new directory."
+            );
+            // SQLite opens these alongside the database, even on a read.
+            for name in SIDECARS {
+                crate::local::file(&dir.join(name))?;
             }
-            let lock = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(dir.join("writer.lock"))?;
-            lock.try_lock_exclusive()
-                .context("Workspace already open. Connect to the running service.")?;
-            (Connection::open(dir.join("workspace.sqlite3"))?, Some(lock))
+            return Ok(true);
+        }
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+            ensure!(
+                !name.starts_with("before-schema-") && !SIDECARS.contains(&name.as_str()),
+                "Workspace database is missing but recovery files remain. Restore a backup in a new directory."
+            );
+        }
+        Ok(false)
+    }
+
+    pub fn open(project: &Path, memory: bool) -> Result<Self> {
+        if memory {
+            let db = Connection::open_in_memory()?;
+            schema::create(&db)?;
+            return Ok(Self {
+                db,
+                storage: Storage::Memory,
+            });
+        }
+        let lock = crate::local::lockfile(project, "writer.lock")?;
+        lock.try_lock_exclusive()
+            .context("Workspace already open. Connect to the running service.")?;
+        let path = project.join(DB);
+        if !Self::database_exists(project)? {
+            let path = crate::local::native_target(&path)?;
+            let dir = path.parent().context("Missing workspace directory")?;
+            match File::create_new(dir.join(".gitignore")) {
+                Ok(mut file) => std::io::Write::write_all(&mut file, b"*\n")?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            // A crash before publication leaves only an unrelated temporary file.
+            // Never create or initialize an empty database at the live path.
+            let staged = tempfile::NamedTempFile::new_in(dir)?;
+            schema::create(&connect(staged.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?)?;
+            staged.persist_noclobber(path)?;
+        }
+        let db = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // Dropping the last writer normally checkpoints and removes the WAL.
+        // A failed open must leave that recovery image to a compatible writer.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+        let store = Self {
+            db,
+            storage: Storage::Writer { _lock: lock },
         };
-        let store = Self { db, _lock: lock };
-        store.initialize()?;
+        store.initialize(project)?;
+        store
+            .db
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Ok(store)
     }
 
@@ -222,7 +326,9 @@ impl Store {
 
     // Imports preserve the original event stream instead of emitting new edits.
     fn insert_revision(&self, r: &Record) -> Result<()> {
-        let data = self.packed(r)?;
+        let data = serde_json::to_string(r)?;
+        research::check_size(data.len() + "{\"revision\":}\n".len())?;
+        let data = self.packed(data)?;
         self.db.execute(
             "INSERT INTO records(root,id,revision,version,data) VALUES(?1,?2,?3,?4,?5)",
             params![r.root, r.id, r.revision, r.version, data],
@@ -294,20 +400,7 @@ impl Store {
         let mut rows = st.query(params![root, after.unwrap_or(0), limit])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let seq: i64 = row.get(0)?;
-            let mut v: Activity = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
-            ensure!(
-                v.root == root
-                    && v.id == row.get_ref(1)?.as_str()?
-                    && v.revision == row.get::<_, i64>(2)?
-                    && seq > 0,
-                "Event identity mismatch at sequence {seq}"
-            );
-            v.kind = crate::model::primitive(&v.kind).to_owned();
-            out.push(Event {
-                seq: Some(seq),
-                data: v,
-            });
+            out.push(Event::from_row(root, row)?);
         }
         if after.is_none() {
             out.reverse()
@@ -376,10 +469,13 @@ impl Store {
         self.records(&dependency_sql(FOCUS, ""), params![root, id])
     }
 
-    /// Labels leave versions unchanged. Validate direct links and keep the
-    /// goal's proof verdict without visiting downstream consumers.
+    /// Validate the subject and its links. The reply reads any competing
+    /// proofs needed for the goal's verdict separately after commit.
     pub fn for_metadata(&self, root: &str, id: &str) -> Result<Vec<Record>> {
-        self.records(&dependency_sql(FOCUS, SUBJECT_LINKS), params![root, id])
+        self.records(
+            &dependency_sql("SELECT ?2", SUBJECT_LINKS),
+            params![root, id],
+        )
     }
 
     /// Load the old graph needed to compute exactly which dependents become

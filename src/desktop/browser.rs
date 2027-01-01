@@ -2,7 +2,8 @@
 use super::{UI, bridge};
 use anyhow::{Result, ensure};
 use std::{
-    io::{BufRead, BufReader, Read, Write, pipe},
+    collections::BTreeMap,
+    io::{Read, Write, pipe},
     path::Path,
     process::Command,
     sync::mpsc::{Receiver, RecvTimeoutError, sync_channel},
@@ -18,6 +19,31 @@ struct Viewer {
     token: Uuid,
 }
 
+// Browsers scope localStorage to the random loopback port. Only carry these
+// small display settings across launches. Credentials stay in the tab.
+#[derive(Default)]
+struct Preferences(BTreeMap<String, String>);
+
+impl Preferences {
+    fn load(path: Option<&Path>) -> Self {
+        path.and_then(|p| crate::read_bounded(p, 8192).ok())
+            .and_then(|data| Self::parse(&data))
+            .unwrap_or_default()
+    }
+
+    fn parse(data: &[u8]) -> Option<Self> {
+        let mut values: BTreeMap<String, String> = serde_json::from_slice(data).ok()?;
+        values.retain(|name, value| match name.as_str() {
+            "wrap" | "contrast" | "seconds" | "left" => matches!(value.as_str(), "0" | "1"),
+            "left-width" => value.parse::<u16>().is_ok(),
+            "grouping" => matches!(value.as_str(), "agent" | "area"),
+            "last-session" => value.len() <= 256,
+            _ => false,
+        });
+        Some(Self(values))
+    }
+}
+
 impl Viewer {
     fn bind() -> Result<Self> {
         let server = Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?;
@@ -29,7 +55,15 @@ impl Viewer {
         })
     }
 
-    fn serve(&self, mut input: impl Write, output: Receiver<String>) -> Result<()> {
+    // One renderer owns this stream. A second attach replaces it, closing
+    // the input and starting a fresh monitor before serving its first poll.
+    fn serve(
+        &self,
+        page: &mut Option<Uuid>,
+        settings: Option<&Path>,
+        mut input: impl Write,
+        output: Receiver<String>,
+    ) -> Result<bool> {
         let mut last = Instant::now();
         while last.elapsed() < Duration::from_secs(120) {
             let Some(mut req) = self.server.recv_timeout(Duration::from_secs(1))? else {
@@ -44,7 +78,7 @@ impl Viewer {
                 continue;
             }
             if req.method() != &Method::Post
-                || req.url() != "/events"
+                || !matches!(req.url(), "/events" | "/attach" | "/preferences")
                 || header(&req, "Origin") != format!("http://{}", self.host)
                 || header(&req, "Authorization") != format!("Bearer {}", self.token)
             {
@@ -65,41 +99,57 @@ impl Viewer {
                 req.respond(Response::empty(400))?;
                 continue;
             }
+            if req.url() == "/attach" {
+                let id = Uuid::new_v4();
+                let response =
+                    serde_json::json!({"page": id, "preferences":Preferences::load(settings).0});
+                req.respond(Response::from_string(response.to_string()).with_header(no_store()))?;
+                if page.replace(id).is_some() {
+                    return Ok(true);
+                }
+                last = Instant::now();
+                continue;
+            }
+            if !page.is_some_and(|id| header(&req, "X-Propolis-Page") == id.to_string()) {
+                req.respond(Response::empty(409))?;
+                continue;
+            }
+            if req.url() == "/preferences" {
+                if let (Some(path), Some(prefs)) = (settings, Preferences::parse(body.as_bytes())) {
+                    let _ = crate::transport::publish(path, &serde_json::to_vec(&prefs.0)?);
+                }
+                req.respond(Response::empty(204))?;
+                continue;
+            }
             if !body.is_empty() {
                 writeln!(input, "{body}")?;
             }
-            let mut events = String::new();
             let wait = if body.is_empty() {
                 Duration::from_millis(180)
             } else {
                 Duration::ZERO
             };
-            match output.recv_timeout(wait) {
-                Ok(line) => {
-                    for line in std::iter::once(line).chain(output.try_iter().take(15)) {
-                        if line == "@import" || line.starts_with("@export\t") {
-                            let paths = match pick(line == "@import") {
-                                Ok(paths) => paths.unwrap_or_default(),
-                                Err(error) => {
-                                    events.push_str(&serde_json::json!({"type":"transfer","message":error.to_string()}).to_string());
-                                    events.push('\n');
-                                    String::new()
-                                }
-                            };
-                            writeln!(input, "@picked\t{paths}")?;
-                        } else {
-                            events.push_str(&line);
-                            events.push('\n');
+            // A single message can be an entire investigation. Pass its
+            // allocation through instead of joining a batch of snapshots.
+            let event = match output.recv_timeout(wait) {
+                Ok(line) if line == "@import" || line.starts_with("@export\t") => {
+                    match pick(line == "@import") {
+                        Ok(paths) => writeln!(input, "@picked\t{}", paths.unwrap_or_default())?,
+                        Err(error) => {
+                            let message = error.to_string().replace(['\r', '\n'], " ");
+                            writeln!(input, "@pick-error\t{message}")?;
                         }
                     }
+                    String::new()
                 }
+                Ok(line) => line,
                 Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+                Err(RecvTimeoutError::Timeout) => String::new(),
+            };
             last = Instant::now();
-            req.respond(Response::from_string(events).with_header(no_store()))?;
+            req.respond(Response::from_string(event).with_header(no_store()))?;
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -225,18 +275,6 @@ pub(super) fn launch(
         "index.html"
     };
     let url = format!("http://{}/ui/{start}#{}", viewer.host, viewer.token);
-    let (input, writer) = pipe()?;
-    let (reader, output) = pipe()?;
-    let (tx, rx) = sync_channel(16);
-    thread::spawn(move || {
-        for line in BufReader::new(reader).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let monitor =
-        thread::spawn(move || bridge::monitor(project, library, selection, None, input, output));
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -246,30 +284,65 @@ pub(super) fn launch(
     thread::spawn(move || {
         let _ = Command::new(opener).arg(url).status();
     });
-    viewer.serve(writer, rx)?;
-    monitor
-        .join()
-        .map_err(|_| anyhow::anyhow!("Viewer monitor stopped unexpectedly"))?
+    let settings = std::env::current_exe()
+        .ok()
+        .and_then(|exe| crate::transport::catalog::catalog(&exe).ok())
+        .map(|path| path.with_extension("preferences"));
+    let mut page = None;
+    loop {
+        let (input, writer) = pipe()?;
+        let (tx, rx) = sync_channel(1);
+        let (project, library) = (project.clone(), library.clone());
+        let monitor = thread::spawn(move || {
+            bridge::monitor(project, library, selection, None, input, |message| {
+                // A reload drops the old page's receiver and closes its input.
+                let _ = tx.send(message.to_string());
+                Ok(())
+            })
+        });
+        let reload = viewer.serve(&mut page, settings.as_deref(), writer, rx);
+        monitor
+            .join()
+            .map_err(|_| anyhow::anyhow!("Viewer monitor stopped unexpectedly"))??;
+        if !reload? {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpStream;
+
     #[test]
     fn browser_restricts_access_and_keeps_native_dialogs_private() -> Result<()> {
         let _entry = launch;
         let viewer = Viewer::bind()?;
         let host = viewer.host.clone();
         let token = viewer.token.to_string();
-        let (tx, rx) = sync_channel(1);
-        tx.send(r#"{"type":"home"}"#.into())?;
-        drop(tx);
+        let settings = tempfile::tempdir()?;
         let server = thread::spawn(move || {
             let mut input = Vec::new();
-            viewer.serve(&mut input, rx).unwrap();
+            let mut page = None;
+            for expected in [true, false] {
+                let (tx, rx) = sync_channel(2);
+                tx.send(r#"{"type":"home"}"#.into()).unwrap();
+                tx.send(r#"{"type":"sessions"}"#.into()).unwrap();
+                drop(tx);
+                let reload = viewer
+                    .serve(
+                        &mut page,
+                        Some(&settings.path().join("preferences")),
+                        &mut input,
+                        rx,
+                    )
+                    .unwrap();
+                assert_eq!(reload, expected);
+            }
             input
         });
+        let page = std::cell::RefCell::new(String::new());
         let request = |method: &str,
                        path: &str,
                        key: &str,
@@ -280,7 +353,8 @@ mod tests {
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             write!(
                 stream,
-                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{origin}\r\nAuthorization: Bearer {key}\r\nX-Propolis-Page: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                page.borrow(),
                 body.len()
             )?;
             let mut response = String::new();
@@ -291,10 +365,33 @@ mod tests {
         assert!(request("GET", "/../Cargo.toml", "", "", "")?.starts_with("HTTP/1.1 404"));
         assert!(request("POST", "/events", "wrong", &host, "")?.starts_with("HTTP/1.1 403"));
         assert!(request("POST", "/events", &token, "elsewhere", "")?.starts_with("HTTP/1.1 403"));
+        let attach = || -> Result<serde_json::Value> {
+            let reply = request("POST", "/attach", &token, &host, "")?;
+            Ok(serde_json::from_str(
+                reply.split_once("\r\n\r\n").unwrap().1,
+            )?)
+        };
+        assert!(request("POST", "/events", &token, &host, "")?.starts_with("HTTP/1.1 409"));
+        *page.borrow_mut() = attach()?["page"].as_str().unwrap().into();
+        assert!(
+            request(
+                "POST",
+                "/preferences",
+                &token,
+                &host,
+                r#"{"wrap":"0","token":"ignored"}"#
+            )?
+            .starts_with("HTTP/1.1 204")
+        );
+        let replacement = attach()?;
+        assert_eq!(replacement["preferences"], serde_json::json!({"wrap":"0"}));
+        assert!(request("POST", "/events", &token, &host, "{}")?.starts_with("HTTP/1.1 409"));
+        *page.borrow_mut() = replacement["page"].as_str().unwrap().into();
         for bad in ["@picked\tfile", "{}\n@picked\tfile"] {
             assert!(request("POST", "/events", &token, &host, bad)?.starts_with("HTTP/1.1 400"));
         }
-        assert!(request("POST", "/events", &token, &host, "{}")?.contains("home"));
+        assert!(request("POST", "/events", &token, &host, "{}")?.ends_with(r#"{"type":"home"}"#));
+        assert!(request("POST", "/events", &token, &host, "")?.ends_with(r#"{"type":"sessions"}"#));
         let _ = request("POST", "/events", &token, &host, "");
         assert_eq!(server.join().unwrap(), b"{}\n");
         Ok(())

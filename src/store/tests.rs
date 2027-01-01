@@ -153,10 +153,12 @@ fn change_graph_includes_competing_proofs_and_only_required_input_chains() -> Re
     db.append(&broken, "created")?;
     db.db.execute("DELETE FROM attachments", [])?;
     let metadata = Graph::new(db.for_metadata("root", "claim")?);
-    assert_eq!(metadata.records.len(), 5);
-    for id in ["claim", "definition", "hint", "proof", "opposite"] {
+    assert_eq!(metadata.records.len(), 3);
+    for id in ["claim", "definition", "hint"] {
         metadata.get(id)?;
     }
+    assert!(metadata.get("proof").is_err());
+    assert!(metadata.get("opposite").is_err());
     let graph = Graph::new(db.for_change("root", "claim", &["added", "added"])?);
     graph.current("added")?;
     graph.current("fresh")?;
@@ -231,6 +233,40 @@ fn job(id: &str, r: &Record) -> Job {
 }
 
 #[test]
+fn program_evidence_binds_the_ordered_inputs_and_prior_output() -> Result<()> {
+    let db = Store::open(Path::new("."), true)?;
+    let goal = record("problem", "root", &[]);
+    let first = record("experiment", "@1", &[]);
+    let child = record("experiment", "@2", &[("input", "root"), ("input", "@1")]);
+    for item in [&goal, &first, &child] {
+        db.append(item, "write")?;
+    }
+    let mut prior = job("prior", &first);
+    prior.lane = Lane::Program;
+    db.submit(&mut prior, &json!({}))?;
+    db.claim_for_test(&mut prior)?;
+    db.finish_fixture(
+        &mut prior,
+        &json!({"status":"finished","output":"original"}),
+    )?;
+    let mut run = job("run", &child);
+    run.lane = Lane::Program;
+    run.timeout_ms = Some(3000);
+    let graph = Graph::new(vec![goal, first]);
+    run.request = serde_json::to_value(graph.program(&db, &child, run.timeout_ms, 100)?)?;
+    let mut inputs = run.request["inputs"].as_array().unwrap().clone();
+    let verify = |inputs: &[Value]| run.validate_program_inputs(&db, Some(&child), inputs);
+    verify(&inputs)?;
+    assert!(verify(&inputs[..1]).is_err());
+    inputs.swap(0, 1);
+    assert!(verify(&inputs).is_err());
+    inputs.swap(0, 1);
+    inputs[1]["result"]["output"] = json!("changed");
+    assert!(verify(&inputs).is_err());
+    Ok(())
+}
+
+#[test]
 fn browsing_uses_previews_but_selected_and_search_reads_require_real_objects() -> Result<()> {
     let db = Store::open(Path::new("."), true)?;
     let mut note = record("note", "note", &[]);
@@ -251,7 +287,12 @@ fn browsing_uses_previews_but_selected_and_search_reads_require_real_objects() -
     db.finish_fixture(&mut run, &result)?;
     let view = |q: Value| db.view_rows("root", &serde_json::from_value(q)?, None);
     let focus = json!({"op":"context","id":"test"});
-    assert_eq!(view(focus.clone())?[2].render()?["result"], result);
+    let focused = view(focus.clone())?;
+    assert_eq!(
+        focused.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        ["root", "test"]
+    );
+    assert_eq!(focused[1].render()?["result"], result);
     db.db.execute("DELETE FROM attachments", [])?;
     for op in ["context", "graph", "snapshot", "search", "library"] {
         let rows = view(json!({"op":op}))?;
@@ -337,18 +378,19 @@ fn area_view_follows_input_closure_and_proofs_across_areas() -> Result<()> {
     db.claim_for_test(&mut check)?;
     db.finish_fixture(
         &mut check,
-        &json!({"status":"checked","source":"x".repeat(9000),
+        &json!({"status":"checked","source":"x".repeat(9000),"proofTrace":{"steps":[]},
         "verification":{"freshReplay":true,"kernelReplay":true,"environment":"env",
         "sourceHash":crate::digest("x".repeat(9000)),"targetHash":"target","theorem":proof.lean_name()}}),
     )?;
+    let live = Some(crate::model::Live {
+        epoch: "epoch",
+        environment: &|| Ok("env"),
+    });
     let view = || {
         db.view_rows(
             "root",
             &serde_json::from_value(json!({"op":"context","area":"A"}))?,
-            Some(crate::model::Live {
-                epoch: "epoch",
-                environment: &|| "env",
-            }),
+            live,
         )
     };
     let rows = view()?;
@@ -356,15 +398,38 @@ fn area_view_follows_input_closure_and_proofs_across_areas() -> Result<()> {
     assert_eq!(rows[3].render()?["id"], "claim");
     assert_eq!(rows[3].render()?["status"], "replayed");
     assert_eq!(rows[4].render()?["certified"], true);
+    assert_eq!(
+        rows[4].render()?["check"]["verification"]["target"],
+        "claim"
+    );
     assert!(rows[4].render()?["check"].get("source").is_none());
-    assert!(db.has_checks("epoch", Some("root"))?);
-    assert!(!db.has_checks("epoch", Some("other"))?);
+    for compact in [false, true] {
+        let q = serde_json::from_value(json!({"op":"snapshot","root":"root","compact":compact}))?;
+        let rows = db.view_rows("root", &q, live)?;
+        assert!(rows[4].facts.check.is_none());
+        let snapshot = crate::views::query(&q, &rows, &[])?;
+        assert_eq!(snapshot["records"][3]["status"], "replayed");
+        let card = &snapshot["records"][4];
+        assert_eq!(card["certified"], true);
+        assert_eq!(card["job"]["id"], "check");
+        assert_eq!(card.get("proofTrace").is_some(), !compact);
+    }
+    assert!(db.has_checks("epoch", "root")?);
+    assert!(!db.has_checks("epoch", "other")?);
     base.version = 2;
     base.revision = 2;
     db.append(&base, "edited")?;
     let rows = view()?;
     assert_eq!(rows[2].render()?["status"], "stale");
     assert_eq!(rows[3].render()?["status"], "stale");
+    assert!(rows[2].render()?.get("changedInputs").is_none());
+    let read = db.read_selected("root", "claim", &Default::default(), live)?;
+    assert_eq!(
+        read["changedInputs"],
+        json!([{
+            "root":"root","id":"lemma","rel":"uses","revision":1,"version":1
+        }])
+    );
     Ok(())
 }
 
@@ -380,7 +445,7 @@ fn scratch_results_remain_history_only() -> Result<()> {
     db.claim_for_test(&mut trial)?;
     db.finish_job(&mut trial, &json!({"status":"checked"}))?;
     assert!(!db.sealed(&goal)?);
-    assert!(!db.has_checks("epoch", None)?);
+    assert!(!db.has_checks("epoch", "root")?);
     assert!(db.latest_result(&goal)?.is_none());
     assert!(db.certificate(&goal, "epoch", "env")?.is_none());
     assert_eq!(db.events("root", None, 10)?.len(), 1);
@@ -456,10 +521,26 @@ fn objective_seal_commits_and_rolls_back_with_the_successful_result() -> Result<
     db.claim_for_test(&mut j)?;
     let tx = db.transaction()?;
     let hash = "a".repeat(64);
-    db.finish_job(
-        &mut j.clone(),
-        &json!({"status":"valid","objectiveHash":hash}),
-    )?;
+    let valid = json!({"status":"valid","objectiveHash":hash,"mode":"check","environment":"env",
+        "statementOnly":true,"kernelReplay":true,"errors":[],"gaps":[],"goals":[],"axioms":[]});
+    for (field, value) in [
+        ("kernelReplay", json!(false)),
+        ("errors", json!(["failed"])),
+        ("gaps", json!(["incomplete"])),
+        ("goals", json!(["⊢ True"])),
+        ("statementOnly", json!(false)),
+        ("mode", json!("certify")),
+        ("environment", json!("other")),
+        ("axioms", json!(["sorryAx"])),
+        ("importCheck", json!({})),
+        ("error", json!("interrupted")),
+    ] {
+        let mut bad = valid.clone();
+        bad[field] = value;
+        assert!(db.finish_job(&mut j, &bad).is_err(), "{field}");
+        assert!(!db.sealed(&goal)?);
+    }
+    db.finish_job(&mut j.clone(), &valid)?;
     assert!(db.sealed(&goal)?);
     tx.rollback()?;
     assert!(!db.sealed(&goal)?);
@@ -484,6 +565,14 @@ fn objective_seal_commits_and_rolls_back_with_the_successful_result() -> Result<
         "targetHash":"target","kernelReplay":true,"freshReplay":true}})
     };
     let (mut proof, name) = submit("proof", "@1")?;
+    let mut contradictory = receipt(&name, json!(hash));
+    contradictory["kernelReplay"] = json!(false);
+    assert!(db.finish_job(&mut proof, &contradictory).is_err());
+    contradictory["kernelReplay"] = json!(true);
+    contradictory["axioms"] = json!(["propext"]);
+    contradictory["verification"]["axioms"] = json!([]);
+    assert!(db.finish_job(&mut proof, &contradictory).is_err());
+    assert!(!db.sealed(&goal)?);
     db.finish_job(&mut proof, &receipt(&name, json!(hash)))?;
     assert!(db.sealed(&goal)?);
     db.verify_objective("root", 1, &hash)?;
@@ -495,6 +584,101 @@ fn objective_seal_commits_and_rolls_back_with_the_successful_result() -> Result<
     }
     goal.version = 2;
     assert!(!db.sealed(&goal)?);
+    Ok(())
+}
+
+#[test]
+fn new_workspaces_ignore_unpublished_files_but_preserve_damaged_databases() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join(".propolis");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join(".tmp-abandoned"), b"unfinished")?;
+    let path = dir.join("workspace.sqlite3");
+    drop(Store::open(tmp.path(), false)?);
+    assert!(Store::observer(tmp.path()).is_ok());
+    fs::write(&path, b"")?;
+    assert!(Store::open(tmp.path(), false).is_err());
+    assert_eq!(path.metadata()?.len(), 0);
+    fs::remove_file(&path)?;
+    fs::write(dir.join("workspace.sqlite3-wal"), b"recovery")?;
+    assert!(Store::open(tmp.path(), false).is_err());
+    assert!(crate::portable::compatible(tmp.path(), SCHEMA_VERSION).is_err());
+    fs::remove_file(dir.join("workspace.sqlite3-wal"))?;
+    fs::create_dir(dir.join("before-schema-6-saved"))?;
+    assert!(Store::open(tmp.path(), false).is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_storage_cannot_redirect_reads_writes_or_backups() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir()?;
+    let original = tmp.path().join("original");
+    let alias = tmp.path().join("alias");
+    drop(Store::open(&original, false)?);
+    fs::create_dir(&alias)?;
+    let home = alias.join(".propolis");
+    symlink(original.join(".propolis"), &home)?;
+    let check = || {
+        assert!(Store::open(&alias, false).is_err());
+        assert!(Store::observer(&alias).is_err());
+        assert!(Store::check_layout(&alias).is_err());
+        assert!(crate::portable::compatible(&alias, SCHEMA_VERSION).is_err());
+        let archive = tmp.path().join("copy.prop");
+        assert!(crate::portable::pack(&alias, &archive).is_err());
+        assert!(!archive.exists());
+    };
+    check();
+    fs::remove_file(&home)?;
+    fs::create_dir(&home)?;
+    symlink(original.join(DB), alias.join(DB))?;
+    check();
+    fs::remove_file(alias.join(DB))?;
+    fs::copy(original.join(DB), alias.join(DB))?;
+    for suffix in ["wal", "shm", "journal"] {
+        let path = home.join(format!("workspace.sqlite3-{suffix}"));
+        symlink(tmp.path().join("missing"), &path)?;
+        check();
+        fs::remove_file(path)?;
+    }
+    Store::check_layout(&original)?;
+    Ok(())
+}
+
+#[test]
+fn restore_history_recognizes_distinct_prior_values_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(tmp.path(), false)?;
+    let mut root = record("problem", "root", &[]);
+    root.title = "Initial".into();
+    root.updated = crate::now();
+    store.append(&root, "open")?;
+    let mut note = record("note", "@1", &[]);
+    note.title = "Observation".into();
+    for (i, content) in ["A", "B", "A", "B", "C", "C", "A"].iter().enumerate() {
+        note.revision = i as i64 + 1;
+        note.version = note.revision;
+        note.content = content.to_string();
+        note.agent = format!("writer-{i}");
+        note.updated = crate::now();
+        store.append(
+            &note,
+            if matches!(i, 0 | 1 | 4) {
+                "write"
+            } else {
+                "restore"
+            },
+        )?;
+    }
+    Store::audit(tmp.path())?;
+    note.revision += 1;
+    note.version = note.revision;
+    note.content = "No prior match".into();
+    store.append(&note, "restore")?;
+    let error = Store::audit(tmp.path()).err().expect("invalid restore");
+    assert!(format!("{error:#}").contains("No matching prior revision"));
     Ok(())
 }
 
@@ -512,6 +696,29 @@ fn unsupported_workspaces_are_never_reinitialized() -> Result<()> {
         assert!(Store::observer(temp.path()).is_err());
         assert_eq!(fs::read(path)?, before);
     }
+    Ok(())
+}
+
+#[test]
+fn rejected_open_preserves_uncheckpointed_wal_history() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path(), false)?;
+    store
+        .db
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    store
+        .db
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+    drop(store);
+    let home = temp.path().join(".propolis");
+    let path = home.join("workspace.sqlite3");
+    let wal = home.join("workspace.sqlite3-wal");
+    let main = fs::read(&path)?;
+    let frames = fs::read(&wal)?;
+    assert!(!frames.is_empty());
+    assert!(Store::open(temp.path(), false).is_err());
+    assert_eq!(fs::read(path)?, main);
+    assert_eq!(fs::read(wal)?, frames);
     Ok(())
 }
 
@@ -549,14 +756,14 @@ fn rejects_misdirected_records_and_damaged_objects_before_reuse() -> Result<()> 
     assert!(db.record("root", "@2", 1).is_err());
     assert!(db.focused("root", "@2").is_err());
     assert!(db.heads("root").is_err());
-    let value = serde_json::to_value(&first)?;
-    let key = db.packed(&value)?;
-    assert_eq!(db.packed(&value)?, key);
+    let value = serde_json::to_string(&first)?;
+    let key = db.packed(value.clone())?;
+    assert_eq!(db.packed(value.clone())?, key);
     db.db.execute(
         "UPDATE attachments SET bytes=?1 WHERE hash=?2",
         params![b"damaged".as_slice(), key.strip_prefix('#').unwrap()],
     )?;
-    assert!(db.packed(&value).is_err());
+    assert!(db.packed(value).is_err());
     Ok(())
 }
 
@@ -581,16 +788,22 @@ fn recovery_preserves_all_job_states_on_failure_and_never_loads_requests() -> Re
         raw.query_row("SELECT status FROM jobs WHERE id='a'", [], |row| row.get(0))?;
     assert_eq!(status, "running");
     raw.execute(
-        "UPDATE jobs SET metadata=?1 WHERE id='b'",
+        "UPDATE jobs SET metadata=?1,result='preserve this' WHERE id='b'",
         [serde_json::to_string(&second)?],
     )?;
+    drop(raw);
+    assert!(Store::open(temp.path(), false).is_err());
+    let raw = Connection::open(&path)?;
+    let saved: String = raw.query_row("SELECT result FROM jobs WHERE id='b'", [], |r| r.get(0))?;
+    assert_eq!(saved, "preserve this");
+    raw.execute("UPDATE jobs SET result=NULL WHERE id='b'", [])?;
     drop(raw);
     let db = Store::open(temp.path(), false)?;
     for id in ["a", "b"] {
         assert_eq!(db.job(id, false)?.status.name(), "interrupted");
         assert!(db.job(id, true).is_err());
     }
-    assert!(db.pick("lean")?.is_none());
+    assert!(db.pick(Lane::Lean)?.is_none());
     let events = db.events("root", None, 20)?;
     assert_eq!(
         events.iter().filter(|e| e.status == "interrupted").count(),
@@ -614,9 +827,9 @@ fn archived_job_rejects_changed_input_and_misdirected_metadata() -> Result<()> {
     let db = Store::open(Path::new("."), true)?;
     let r = record("proof", "@1", &[("proves", "root")]);
     let mut j = job("a", &r);
-    let req = json!({"draft":"trivial"});
-    j.input_hash = Some(digest(serde_json::to_vec(&req)?));
+    let req = json!({"draft":"exact ⟨π⟩"});
     db.submit(&mut j, &req)?;
+    assert_eq!(db.request_size(&j.id)?, req.to_string().len());
     assert_eq!(db.job("a", true)?.request, req);
     db.db
         .execute("UPDATE jobs SET request='{}' WHERE id='a'", [])?;
@@ -628,9 +841,10 @@ fn archived_job_rejects_changed_input_and_misdirected_metadata() -> Result<()> {
     )?;
     assert!(db.latest(&r).is_err());
     let mut healthy = job("healthy", &r);
-    healthy.input_hash = Some(digest(serde_json::to_vec(&req)?));
+    let req = json!({"draft":"π".repeat(5000)});
     db.submit(&mut healthy, &req)?;
-    assert_eq!(db.pick("lean")?.unwrap().0.id, "healthy");
+    assert_eq!(db.request_size(&healthy.id)?, req.to_string().len());
+    assert_eq!(db.pick(Lane::Lean)?.unwrap().0.id, "healthy");
     assert!(db.job("a", true).is_err());
     Ok(())
 }
@@ -695,9 +909,8 @@ fn a_valid_result_from_another_job_cannot_be_reused_as_a_proof() -> Result<()> {
                     &db,
                     Some(crate::model::Live {
                         epoch: "epoch",
-                        environment: &|| "env"
+                        environment: &|| Ok("env")
                     }),
-                    None,
                     &crate::protocol::Query::default()
                 )
                 .is_err()
@@ -726,9 +939,9 @@ fn a_retired_job_cannot_be_revived_by_a_late_worker() -> Result<()> {
         j.input_hash.as_deref().unwrap(),
         digest(serde_json::to_vec(&req)?)
     );
-    let (mut worker, request) = db.pick("lean")?.unwrap();
+    let (mut worker, request) = db.pick(Lane::Lean)?.unwrap();
     assert_eq!(request, req);
-    assert!(db.busy()?);
+    assert_eq!(db.pending_jobs(None)?.len(), 1);
     assert!(
         db.finish_fixture(&mut j, &json!({"status":"cancelled"}))
             .is_err()
@@ -736,7 +949,7 @@ fn a_retired_job_cannot_be_revived_by_a_late_worker() -> Result<()> {
     db.mark_running(&mut worker)?;
     let mut late = worker.clone();
     db.finish_fixture(&mut worker, &json!({"status":"superseded"}))?;
-    assert!(!db.busy()?);
+    assert!(db.pending_jobs(None)?.is_empty());
     assert!(
         db.finish_fixture(&mut late, &json!({"status":"checked"}))
             .is_err()
@@ -752,6 +965,9 @@ fn a_retired_job_cannot_be_revived_by_a_late_worker() -> Result<()> {
 fn malformed_event_returns_an_error_instead_of_panicking() -> Result<()> {
     let db = Store::open(Path::new("."), true)?;
     db.append(&record("note", "@1", &[]), "created")?;
+    db.db
+        .execute("UPDATE events SET data=json_set(data,'$.seq',99)", [])?;
+    assert!(db.events("root", Some(0), 10).is_err());
     db.db.execute("UPDATE events SET data='42'", [])?;
     assert!(db.events("root", Some(0), 10).is_err());
     Ok(())
@@ -767,11 +983,38 @@ fn dependency_pages_load_only_the_affected_branch_and_its_inputs() -> Result<()>
         record("note", "child", &[("uses", "base"), ("uses", "side")]),
         record("note", "end", &[("uses", "child")]),
         record("statement", "unrelated", &[]),
+        record("proof", "competitor", &[("proves", "unrelated")]),
     ] {
         db.append(&r, "created")?;
     }
     let other = db.record("root", "unrelated", 1)?;
     db.submit(&mut job("other", &other), &json!({}))?;
+    let review = serde_json::from_value(
+        json!({"op":"context","root":"root","id":"unrelated","review":true}),
+    )?;
+    let sources = db.view_rows(
+        "root",
+        &review,
+        Some(crate::model::Live {
+            epoch: "epoch",
+            environment: &|| panic!("review consulted the live Lean environment"),
+        }),
+    )?;
+    assert_eq!(
+        sources.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        ["root", "unrelated"]
+    );
+    assert!(sources.iter().all(|r| r.facts.job.is_none()));
+    let document = db.read_selected(
+        "root",
+        "base",
+        &crate::protocol::Query::default(),
+        Some(crate::model::Live {
+            epoch: "epoch",
+            environment: &|| panic!("unrelated record triggered a Lean scan"),
+        }),
+    )?;
+    assert_eq!(document["id"], "base");
     let q = serde_json::from_value(
         json!({"op":"context","root":"root","id":"base","offset":0,"limit":1}),
     )?;
@@ -783,7 +1026,7 @@ fn dependency_pages_load_only_the_affected_branch_and_its_inputs() -> Result<()>
             environment: &|| panic!("unrelated verifier evidence reached page"),
         }),
     )?;
-    let ids: Vec<_> = rows.iter().map(|r| r.facts.id.as_str()).collect();
+    let ids: Vec<_> = rows.iter().map(|r| r.id()).collect();
     assert_eq!(ids, ["root", "base", "side", "child", "end"]);
     let page = crate::views::query(&q, &rows, &[])?;
     assert_eq!(page["total"], 2);
@@ -905,7 +1148,7 @@ fn portable_history_keeps_evidence_without_restarting_work() -> Result<()> {
     assert_eq!(history.attempt.result.unwrap().into_wire(), result);
     assert!(history.epoch.is_none());
     assert_eq!(restored.job("pending", true)?.status.name(), "interrupted");
-    assert!(restored.pick("lean")?.is_none());
+    assert!(restored.pick(Lane::Lean)?.is_none());
     assert!(restored.sealed(&root)?);
     for sql in [
         "DELETE FROM sealed",
@@ -955,17 +1198,19 @@ fn filtered_search_and_document_updates_use_the_same_indexed_links() -> Result<(
         record("statement", "claim", &[]),
         record("proof", "lemma", &[("proves", "claim")]),
         record("note", "unrelated", &[]),
+        record("note", "detached", &[("input", "root")]),
     ] {
         db.append(&r, "created")?;
     }
     let q = serde_json::from_value(json!({"op":"search","root":"root","kind":"proof"}))?;
     let data = db.view_rows("root", &q, None)?;
     assert_eq!(
-        data.iter().map(|r| r.facts.id.as_str()).collect::<Vec<_>>(),
+        data.iter().map(|r| r.id()).collect::<Vec<_>>(),
         ["root", "claim", "lemma"]
     );
-    for id in ["base", "unrelated"] {
+    for id in ["base", "unrelated", "detached"] {
         let mut r = db.record("root", id, 1)?;
+        r.links.clear();
         r.revision = 2;
         r.version = 2;
         r.content = "changed".into();
@@ -974,11 +1219,12 @@ fn filtered_search_and_document_updates_use_the_same_indexed_links() -> Result<(
     let q = serde_json::from_value(json!({"op":"snapshot","root":"root","compact":true}))?;
     assert!(db.isolated_document("root", "base", &q)?.is_none());
     assert!(db.isolated_document("root", "unrelated", &q)?.is_some());
+    assert!(db.isolated_document("root", "detached", &q)?.is_none());
     let q = serde_json::from_value(json!({"op":"context","root":"root","id":"base","limit":1}))?;
     assert!(
         !db.view_rows("root", &q, None)?
             .iter()
-            .any(|r| r.facts.id == "citation")
+            .any(|r| r.id() == "citation")
     );
     Ok(())
 }

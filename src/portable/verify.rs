@@ -4,15 +4,23 @@ use crate::{
     Record,
     evidence::{Conclusions, Resolution},
     model::{Graph, Verdict},
+    process::{Deadline, Phase},
+    publication::{self, Format, LEAN_RECEIPT, PAPER_RECEIPT},
     workspace::ReplayFailure,
 };
 use serde::Serialize;
+use std::{sync::atomic::AtomicBool, time::Instant};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProofResult {
     root: String,
     id: String,
+    revision: i64,
+    // Direct material pins keep the report linear even for long helper chains.
+    input_pins: Vec<crate::Link>,
+    // Helpers in a batch share the digest of the complete module actually replayed.
+    batch_source_hash: Option<String>,
     theorem: String,
     original_objective: bool,
     passed: bool,
@@ -34,7 +42,7 @@ impl Replay {
         &mut self,
         group: &[&'a Record],
         solved: &mut Conclusions<'a>,
-        run: &impl Fn(&Record, &[&Record]) -> Result<Option<String>, ReplayFailure>,
+        run: &impl Fn(&Record, &[&Record]) -> Result<lean::ProofIdentity, ReplayFailure>,
     ) -> Result<()> {
         if self.aborted.is_some() {
             return Ok(());
@@ -43,8 +51,8 @@ impl Replay {
             return Ok(());
         };
         self.runs += 1;
-        let (hash, error, diagnostics) = match run(proof, chain) {
-            Ok(hash) => (hash, None, Value::Null),
+        let (identity, error, diagnostics) = match run(proof, chain) {
+            Ok(identity) => (Some(identity), None, Value::Null),
             Err(ReplayFailure::Proof { .. }) if !chain.is_empty() => {
                 let (left, right) = group.split_at(group.len() / 2);
                 self.check(left, solved, run)?;
@@ -76,11 +84,14 @@ impl Replay {
             self.proofs.push(ProofResult {
                 root: member.root.clone(),
                 id: member.id.clone(),
+                revision: member.revision,
+                input_pins: member.live_inputs().cloned().collect(),
+                batch_source_hash: identity.as_ref().map(|i| i.source_hash.clone()),
                 theorem: member.lean_name(),
                 original_objective: original,
                 passed: error.is_none(),
                 verdict,
-                objective_hash: hash.clone(),
+                objective_hash: identity.as_ref().and_then(|i| i.objective_hash.clone()),
                 error: error.clone(),
                 diagnostics: diagnostics.clone(),
             });
@@ -89,94 +100,153 @@ impl Replay {
     }
 }
 
-fn rebuild_locked(dir: &Path, palomar: bool, deadline: &Deadline) -> Result<&'static str> {
-    let manifest = fs::read(dir.join("lake-manifest.json"))?;
-    let comparator = crate::publication::rebuild(dir, dir, palomar, deadline)?;
-    ensure!(
-        manifest == fs::read(dir.join("lake-manifest.json"))?,
-        "Lake changed dependency pins"
-    );
-
-    Ok(comparator)
-}
-
 #[derive(serde::Deserialize)]
 struct PaperPin {
+    id: String,
+    revision: i64,
     sha256: String,
 }
 
 #[derive(serde::Deserialize)]
-struct Publication {
-    format: String,
-    sha256: BTreeMap<String, String>,
-    paper: PaperPin,
+struct PublishedProof {
+    root: String,
+    id: String,
+    revision: i64,
+    status: Verdict,
     verification: crate::evidence::Verification,
 }
 
-fn inventory<'a>(dir: &Path, expected: impl Iterator<Item = &'a str>) -> Result<()> {
-    let expected: HashSet<_> = expected.collect();
-    for name in crate::publication::artifacts(false)
-        .chain(crate::publication::artifacts(true))
-        .chain(["Proof.json", "verification/Receipt.json"])
-        .collect::<HashSet<_>>()
-    {
+impl PublishedProof {
+    fn checked(&self) -> Result<&crate::evidence::Verification> {
         ensure!(
-            dir.join(name).try_exists()? == expected.contains(name),
-            "Missing or unexpected publication artifact {} in {}",
-            name,
+            !self.id.is_empty() && self.id != self.root && self.revision > 0,
+            "Invalid published proof revision"
+        );
+        self.verification
+            .validate_publication(&self.root, self.status)?;
+        Ok(&self.verification)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Publication {
+    #[serde(flatten)]
+    proof: PublishedProof,
+    format: Format,
+    lake_build: String,
+    comparator: String,
+    #[serde(deserialize_with = "super::inventory")]
+    sha256: BTreeMap<String, String>,
+    paper: PaperPin,
+}
+
+fn check_inventory(dir: &Path, format: Format) -> Result<()> {
+    for name in publication::filenames() {
+        let expected = name == format.receipt() || format.artifacts().any(|file| file == name);
+        ensure!(
+            dir.join(name).try_exists()? == expected,
+            "Missing or unexpected publication artifact {name} in {}",
             dir.display()
         );
     }
     Ok(())
 }
 
-fn plain(dir: &Path) -> Result<Value> {
-    #[derive(serde::Deserialize)]
-    struct Plain {
-        verification: crate::evidence::Verification,
-    }
-    inventory(dir, ["Proof.json", "Proof.lean"].into_iter())?;
-    let meta: Plain = serde_json::from_slice(&fs::read(dir.join("Proof.json"))?)?;
+fn artifact(dir: &Path, name: &str) -> Result<PathBuf> {
+    let path = dir.join(name);
     ensure!(
-        crate::digest(fs::read(dir.join("Proof.lean"))?) == meta.verification.identity.source_hash,
+        path.symlink_metadata()?.is_file() && path.canonicalize()?.starts_with(dir),
+        "Expected regular file {name} in {}",
+        dir.display()
+    );
+    Ok(path)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
+    let path = artifact(dir, name)?;
+    Ok(serde_json::from_slice(&crate::read_bounded(
+        &path,
+        publication::RECEIPT_LIMIT,
+    )?)?)
+}
+
+fn plain(dir: &Path) -> Result<Value> {
+    check_inventory(dir, Format::Lean)?;
+    let meta: PublishedProof = read_json(dir, LEAN_RECEIPT)?;
+    let identity = &meta.checked()?.identity;
+    let mut budget = LIMIT;
+    let source = File::open(artifact(dir, Format::Lean.proof())?)?;
+    ensure!(
+        transfer(source, io::sink(), &mut budget)? == identity.source_hash,
         "Lean export checksum mismatch"
     );
     Ok(
-        json!({"type":"lean","artifacts":"passed","theorem":meta.verification.identity.theorem,
+        json!({"type":"lean","artifacts":"passed","theorem":identity.theorem,
         "replay":"not run","originalObjective":"requires original workspace"}),
     )
 }
 
 fn publication(dir: &Path, replay: Option<&Deadline>) -> Result<Value> {
-    let receipt: Publication =
-        serde_json::from_slice(&fs::read(dir.join("verification/Receipt.json"))?)?;
+    let receipt: Publication = read_json(dir, PAPER_RECEIPT)?;
     let hashes = &receipt.sha256;
-    let palomar = match receipt.format.as_str() {
-        "paper" => false,
-        "palomar" => true,
-        _ => bail!("Unknown publication format"),
-    };
-    let module = if palomar {
-        "Solution.lean"
-    } else {
-        "Proof.lean"
-    };
-    let verification = &receipt.verification;
+    let format = receipt.format;
+    let palomar = format == Format::Palomar;
+    let module = format.proof();
+    let verification = receipt.proof.checked()?;
     ensure!(
-        hashes.len() == crate::publication::artifacts(palomar).count(),
+        receipt.lake_build == "passed",
+        "Missing successful Lake build"
+    );
+    let paper = &receipt.paper;
+    ensure!(
+        !paper.id.is_empty()
+            && paper.id != receipt.proof.id
+            && paper.id != receipt.proof.root
+            && paper.revision > 0,
+        "Invalid published manuscript revision"
+    );
+    ensure!(
+        matches!(
+            (format, receipt.comparator.as_str()),
+            (Format::Paper, "not applicable") | (Format::Palomar, "passed" | "unavailable")
+        ),
+        "Inconsistent Comparator status"
+    );
+    ensure!(
+        hashes.len() == format.artifacts().count(),
         "Unexpected publication inventory"
     );
-    inventory(
-        dir,
-        crate::publication::artifacts(palomar).chain(["verification/Receipt.json"]),
-    )?;
-    for name in crate::publication::artifacts(palomar) {
-        ensure!(hashes.contains_key(name), "Missing {name}");
+    check_inventory(dir, format)?;
+    // The isolated Lake project gets the same inputs as the original build.
+    // Stream all remaining artifacts, including the PDF, directly to the hash.
+    let temp = replay.map(|_| tempfile::tempdir()).transpose()?;
+    let mut budget = LIMIT;
+    for name in format.artifacts() {
+        let hash = hashes
+            .get(name)
+            .with_context(|| format!("Missing {name}"))?;
+        let source = File::open(artifact(dir, name)?)?;
+        let actual = if let Some(temp) = &temp
+            && format.build_inputs().any(|input| input == name)
+        {
+            let dest = temp.path().join(name);
+            fs::create_dir_all(parent(&dest))?;
+            transfer(source, File::create_new(dest)?, &mut budget)?
+        } else {
+            transfer(source, io::sink(), &mut budget)?
+        };
+        ensure!(actual == *hash, "Checksum mismatch for {name}");
     }
     if palomar {
         ensure!(
             hashes["Challenge.lean"] == verification.identity.target_hash,
             "Challenge digest mismatch"
+        );
+        ensure!(
+            read_json::<Value>(dir, "comparator.json")?
+                == publication::comparator(&verification.identity.theorem),
+            "Comparator settings differ from the certified theorem or permitted axioms"
         );
     }
     ensure!(
@@ -184,35 +254,28 @@ fn publication(dir: &Path, replay: Option<&Deadline>) -> Result<Value> {
             && hashes["paper/Paper.md"] == receipt.paper.sha256,
         "Proof or manuscript digest mismatch"
     );
-    let temp = tempfile::tempdir()?;
-    let mut budget = LIMIT;
-    for (name, hash) in hashes {
-        ensure!(
-            valid(&format!("dist/propolis/package/{name}")),
-            "Unexpected publication path"
-        );
-        let src = dir.join(name);
-        ensure!(
-            src.symlink_metadata()?.is_file() && src.canonicalize()?.starts_with(dir),
-            "Expected regular file {name}"
-        );
-        let dest = temp.path().join(name);
-        fs::create_dir_all(parent(&dest))?;
-        ensure!(
-            transfer(File::open(src)?, File::create_new(dest)?, &mut budget)? == *hash,
-            "Checksum mismatch for {name}"
-        );
-    }
+    let dir = temp.as_ref().map_or(dir, TempDir::path);
     ensure!(
-        verification.toolchain.as_deref() == Some(lean::toolchain(temp.path())?.as_str()),
+        verification.toolchain.as_deref() == Some(lean::toolchain(dir)?.as_str()),
         "Toolchain differs from receipt"
     );
-    lean::dependencies(temp.path(), false)?;
+    for dependency in lean::dependencies(dir, false)? {
+        dependency.publication_config()?;
+    }
     let mut report = json!({"type":"publication","externalImports":lean::EXTERNAL_IMPORTS,"artifacts":"passed","theorem":verification.identity.theorem,"replay":"not run","originalObjective":"requires original workspace","correspondence":"human review required"});
     if let Some(deadline) = replay {
-        let dir = temp.path();
-        let comparator = rebuild_locked(dir, palomar, deadline)?;
-        let source = fs::read_to_string(dir.join(module))?;
+        // The proof is checked below against the exact bytes handed to Lean.
+        let inputs = format
+            .build_inputs()
+            .filter(|name| *name != module)
+            .map(|name| (name, hashes[name].clone()));
+        let comparator = publication::rebuild(dir, dir, palomar, inputs, deadline)?;
+        let path = dir.join(module);
+        ensure!(
+            crate::local::file(&path)?.is_some(),
+            "Build removed {module}"
+        );
+        let source = String::from_utf8(crate::read_bounded(&path, lean::MAX_RESPONSE)?)?;
         ensure!(
             crate::digest(&source) == hashes[module],
             "Build changed the proof"
@@ -229,6 +292,25 @@ fn publication(dir: &Path, replay: Option<&Deadline>) -> Result<Value> {
     Ok(report)
 }
 
+// The same admission rules apply to standalone and embedded exports.
+fn verify_package(dir: &Path, replay: Option<&Deadline>) -> Result<Option<Value>> {
+    if dir.join(PAPER_RECEIPT).try_exists()? {
+        return publication(dir, replay).map(Some);
+    }
+    if dir.join(LEAN_RECEIPT).try_exists()? {
+        let report = plain(dir)?;
+        ensure!(
+            replay.is_none(),
+            "A plain Lean export has no locked build. Replay the original workspace or paper package"
+        );
+        return Ok(Some(report));
+    }
+    for name in publication::filenames() {
+        ensure!(!dir.join(name).try_exists()?, "Missing publication receipt");
+    }
+    Ok(None)
+}
+
 pub(super) fn publications(dir: &Path) -> Result<Vec<Value>> {
     let mut publications = vec![];
     let dist = dir.join("dist/propolis");
@@ -240,18 +322,9 @@ pub(super) fn publications(dir: &Path) -> Result<Vec<Value>> {
             if !package.is_dir() {
                 continue;
             }
-            let result = if package.join("verification/Receipt.json").is_file() {
-                publication(&package.canonicalize()?, None)
-            } else if package.join("Proof.json").is_file() {
-                plain(&package)
-            } else {
-                if inventory(&package, std::iter::empty()).is_ok() {
-                    continue;
-                }
-                Err(anyhow::anyhow!("Missing publication receipt"))
-            };
-            match result {
-                Ok(mut item) => {
+            match verify_package(&package.canonicalize()?, None) {
+                Ok(None) => continue,
+                Ok(Some(mut item)) => {
                     item["directory"] = json!(entry.file_name().to_str());
                     publications.push(item);
                 }
@@ -268,11 +341,11 @@ pub(super) fn publications(dir: &Path) -> Result<Vec<Value>> {
 }
 
 fn investigations(dir: &Path, summary: Summary, trust: bool, deadline: &Deadline) -> Result<Value> {
-    let mut report = serde_json::to_value(&summary)?;
+    let mut report = serde_json::to_value(summary)?;
     report["toolchain"] = json!(lean::toolchain(dir)?);
     let pins = lean::dependencies(dir, false);
     report["dependencies"] = match &pins {
-        Ok(()) => json!("passed"),
+        Ok(_) => json!("passed"),
         Err(e) => json!({"unavailable":e.to_string()}),
     };
     if trust {
@@ -284,7 +357,14 @@ fn investigations(dir: &Path, summary: Summary, trust: bool, deadline: &Deadline
     report["replay"] = json!("not run");
     report["correspondence"] = json!("human review required");
     if trust && (dir.join("lakefile.lean").is_file() || dir.join("lakefile.toml").is_file()) {
-        rebuild_locked(dir, false, deadline)?;
+        let manifest = lean::manifest(dir)?.context("Missing lake-manifest.json")?;
+        publication::rebuild(
+            dir,
+            dir,
+            false,
+            [("lake-manifest.json", crate::digest(manifest))],
+            deadline,
+        )?;
     }
     let workspace = trust.then(|| Workspace::open(dir, false)).transpose()?;
     let db = Store::observer(dir)?;
@@ -305,7 +385,7 @@ fn investigations(dir: &Path, summary: Summary, trust: bool, deadline: &Deadline
             }
             if let Some(ws) = &workspace {
                 replay.check(&group, &mut solved, &|proof, chain| {
-                    ws.replay(proof, chain, deadline)
+                    ws.replay(&graph, proof, chain, deadline)
                 })?;
             }
         }
@@ -318,10 +398,10 @@ fn investigations(dir: &Path, summary: Summary, trust: bool, deadline: &Deadline
                 "verdict":primary.verdict,"direction":primary.target.rel,"proof":primary.id,"proofs":proofs
             }),
         };
-        review["claims"] = json!(claims);
+        review["claims"] = Value::Array(claims);
         objectives.push(review);
     }
-    report["objectives"] = json!(objectives);
+    report["objectives"] = Value::Array(objectives);
     if trust {
         report["freshRuns"] = json!(replay.runs);
         report["replay"] = json!(if let Some(error) = replay.aborted {
@@ -347,20 +427,13 @@ pub fn verify(path: &Path, trust: bool) -> Result<Value> {
         cancel: &AtomicBool::new(false),
         end: Instant::now() + Duration::from_secs(600),
     };
-    if path.is_dir() && path.join("verification/Receipt.json").is_file() {
-        return publication(&path, trust.then_some(&deadline));
-    }
-    if path.is_dir() && !path.join(DB).is_file() && path.join("Proof.json").is_file() {
-        let report = plain(&path)?;
-        ensure!(
-            !trust,
-            "A plain Lean export has no locked build. Replay the original workspace or paper package"
-        );
-        return Ok(report);
+    if path.is_dir() && !Store::database_exists(&path)? {
+        return verify_package(&path, trust.then_some(&deadline))?
+            .context("No Propolis workspace or publication found");
     }
     let tmp = TempDir::new()?;
     let summary = if path.is_file() {
-        extract(&path, tmp.path())?
+        extract(&path, tmp.path(), false)?
     } else {
         let (_, budget) = capture(&path, tmp.path(), |name, src, budget| {
             let dest = tmp.path().join(name);
@@ -401,10 +474,23 @@ fn replay_isolates_failed_helpers_and_never_publishes() -> Result<()> {
     assert_eq!(report["replay"], "failed", "{report}");
     let results = report["proofs"].as_array().unwrap();
     for (id, passed) in [("@2", true), ("@3", false), ("@4", true)] {
+        let outcome = results.iter().find(|p| p["id"] == id).unwrap();
+        assert_eq!(outcome["passed"], passed, "{report}");
+        assert_eq!(outcome["revision"], 1);
+        if id == "@4" {
+            assert!(
+                outcome["inputPins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|pin| pin["rel"] == "uses" && pin["id"] == "@2" && pin["revision"] == 1)
+            );
+        }
         assert_eq!(
-            results.iter().find(|p| p["id"] == id).unwrap()["passed"],
-            passed,
-            "{report}"
+            outcome["batchSourceHash"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64),
+            passed
         );
     }
     assert_eq!(report["objectives"][0]["resolution"]["proof"], "@4");
@@ -416,6 +502,116 @@ fn replay_isolates_failed_helpers_and_never_publishes() -> Result<()> {
 mod tests {
     use super::*;
     use crate::{Kind, Link};
+
+    #[test]
+    fn intact_files_do_not_excuse_contradictory_certificates() -> Result<()> {
+        let dir = TempDir::new()?;
+        let source = "theorem answer : True := by trivial";
+        fs::write(dir.path().join("Proof.lean"), source)?;
+        let mut receipt = json!({"root":"r","id":"@1","revision":1,"status":"replayed","verification":{
+            "mode":"certify","kernelReplay":true,"freshReplay":true,"theorem":"answer",
+            "root":true,"target":"r","direction":"proves","objectiveRevision":1,"objectiveStatus":"original",
+            "toolchain":"leanprover/lean4:v4.36.0","leanVersion":"4.36.0",
+            "axioms":["Classical.choice"],"compilerSha256":crate::digest("compiler"),
+            "importCheck":{"scope":"compiledImports","rebuiltFromSource":false,
+                "projectModules":2,"sourceTimesChecked":1,"sourceHashesChecked":1},
+            "sourceHash":crate::digest(source),"targetHash":crate::digest("statement"),
+            "objectiveHash":crate::digest("goal"),"environment":crate::digest("toolchain")
+        }});
+        let check = |receipt: &Value| -> Result<Value> {
+            fs::write(dir.path().join("Proof.json"), serde_json::to_vec(receipt)?)?;
+            verify(dir.path(), false)
+        };
+        check(&receipt)?;
+        for (field, change) in [
+            ("/verification/mode", json!("check")),
+            ("/verification/kernelReplay", json!(false)),
+            ("/verification/freshReplay", json!(false)),
+            ("/verification/objectiveHash", Value::Null),
+            ("/verification/objectiveRevision", json!(2)),
+            ("/verification/leanVersion", json!("4.35.0")),
+            ("/verification/axioms", json!(["sorryAx"])),
+            ("/verification/compilerSha256", json!("incomplete")),
+            ("/verification/importCheck/rebuiltFromSource", json!(true)),
+            ("/verification/importCheck/sourceHashesChecked", json!(2)),
+            ("/root", json!("different")),
+            ("/id", json!("r")),
+            ("/revision", json!(0)),
+            ("/status", json!("refuted")),
+        ] {
+            let mut invalid = receipt.clone();
+            *invalid.pointer_mut(field).unwrap() = change;
+            assert!(check(&invalid).is_err(), "{field}");
+        }
+        receipt["status"] = json!("refuted");
+        receipt["verification"]["direction"] = json!("refutes");
+        check(&receipt)?;
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_receipts_are_rejected_before_decoding() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("Proof.json");
+        File::create(path)?.set_len(publication::RECEIPT_LIMIT + 1)?;
+        let err = read_json::<Value>(&dir.path().canonicalize()?, "Proof.json").unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_artifacts_cannot_be_symlinks() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().canonicalize()?;
+        fs::write(path.join("other.lean"), "test")?;
+        std::os::unix::fs::symlink("other.lean", path.join("Proof.lean"))?;
+        assert!(artifact(&path, "Proof.lean").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_never_refreshes_a_stale_helper_pin() -> Result<()> {
+        let dir = TempDir::new()?;
+        let ws = Workspace::open(dir.path(), false)?;
+        let root = ws.handle(json!({"op":"open","objective":"Replay","formal":"True"}))?["root"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ws.handle(json!({"op":"write","formal":"True"}))?;
+        ws.handle(json!({"op":"write","proves":"@1","name":"first","lean":"trivial"}))?;
+        ws.handle(
+            json!({"op":"write","proves":root,"name":"answer","uses":["@2"],"lean":"exact first"}),
+        )?;
+        ws.handle(json!({"op":"write","id":"@2","revision":1,"lean":"exact True.intro"}))?;
+        let db = Store::observer(dir.path())?;
+        let graph = Graph::new(db.heads(&root)?);
+        let proof = graph.get("@3")?;
+        assert!(graph.stale.contains("@3"));
+        let deadline = Deadline {
+            phase: Phase::Publication(&|| false),
+            cancel: &AtomicBool::new(false),
+            end: Instant::now() + Duration::from_secs(30),
+        };
+        let mut replay = Replay::default();
+        let mut solved = Conclusions::default();
+        replay.check(&[proof], &mut solved, &|p, c| {
+            ws.replay(&graph, p, c, &deadline)
+        })?;
+        assert!(
+            replay.proofs[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Recheck")
+        );
+        assert_eq!(db.head_revision(&root, "@3")?, 1);
+        assert!(matches!(
+            solved.resolve(graph.get(&root)?, false),
+            Resolution::Open
+        ));
+        Ok(())
+    }
 
     #[test]
     fn replay_forwards_the_remaining_budget_including_cold_start() -> Result<()> {
@@ -480,15 +676,24 @@ mod tests {
         replay.check(&[&a], &mut solved, &|_, _| {
             Err(ReplayFailure::Input(anyhow::anyhow!("stale")))
         })?;
-        replay.check(&[&a], &mut solved, &|_, _| Ok(Some("hash".into())))?;
-        replay.check(&[&b], &mut solved, &|_, _| Ok(Some("hash".into())))?;
+        let checked = |proof: &Record, _: &[&Record]| {
+            Ok(lean::ProofIdentity {
+                source_hash: "source".into(),
+                target_hash: "target".into(),
+                theorem: proof.lean_name(),
+                environment: "env".into(),
+                objective_hash: Some("hash".into()),
+            })
+        };
+        replay.check(&[&a], &mut solved, &checked)?;
+        replay.check(&[&b], &mut solved, &checked)?;
         assert!(matches!(solved.resolve(&goal, true), Resolution::Open));
         let Resolution::Resolved(first, ids) = solved.resolve(&goal, false) else {
             panic!("missing proofs")
         };
         assert_eq!(first.id, "@1");
         assert_eq!(ids, ["@1", "@2"]);
-        replay.check(&[&c], &mut solved, &|_, _| Ok(Some("hash".into())))?;
+        replay.check(&[&c], &mut solved, &checked)?;
         assert!(matches!(solved.resolve(&goal, false), Resolution::Conflict));
         assert!(replay.aborted.is_none());
         Ok(())

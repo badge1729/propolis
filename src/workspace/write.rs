@@ -1,5 +1,4 @@
 //! Record mutations and job submission share one SQLite transaction.
-use super::select_root;
 use crate::{
     Kind, Record, Workspace, lean,
     model::{self, Draft, Graph, require_revision},
@@ -57,7 +56,7 @@ impl Workspace {
     pub(super) fn mutate(&self, change: Mutation, cancelled: &dyn Fn() -> bool) -> Result<Value> {
         let shared = &self.shared;
         let env = if change.execution.uses_lean() {
-            lean::fingerprint(&shared.project)?
+            shared.fingerprint(cancelled)?
         } else {
             String::new()
         };
@@ -65,21 +64,19 @@ impl Workspace {
         let state = shared.lock();
         ensure!(!state.stopping, "Workspace closing");
         let db = &state.db;
-        let roots = db.root_ids()?;
-        ensure!(
-            !roots.is_empty(),
-            "Use open with an objective before writing"
-        );
-        let root = select_root(&roots, change.root.as_deref())?;
+        let root = db.select_root(change.root.as_deref())?.required()?;
         let tx = db.transaction()?;
+        let (graph, subject, action) = change.prepare(&state, &root)?;
+        if let Some(witness) = subject.witness() {
+            model::check_witness_depth(witness)?;
+        }
         let manuscript = match &change.subject {
             Subject::FinalProof {
                 paper: Some(request),
                 ..
-            } => Some(request.load(db, &root, &shared.project)?),
+            } => Some(request.load(db, &subject, &shared.project)?),
             _ => None,
         };
-        let (graph, subject, action) = change.prepare(db, &root)?;
         if let Some(action) = action
             && !change.scratch
         {
@@ -101,7 +98,7 @@ impl Workspace {
         };
         let job = change
             .plan(db, &graph, &subject)?
-            .map(|spec| self.enqueue(db, &subject, &env, &change.agent, &spec))
+            .map(|spec| self.enqueue(&state, &subject, &env, &change.agent, &spec))
             .transpose()?;
         let metadata = edited && !material;
         let mut draft = Value::Null;
@@ -138,11 +135,12 @@ impl Workspace {
                         revision: Some(subject.revision),
                         ..q
                     },
+                    cancelled,
                 );
             }
             None => (draft, activity),
             Some(job) if matches!(change.subject, Subject::FinalProof { .. }) => {
-                return self.finalize(&subject, &job, manuscript, cancelled);
+                return self.finalize(&subject, &job, manuscript, change.timeout_ms, cancelled);
             }
             Some(job) if change.scratch => {
                 let timeout = if change.wait { change.wait_ms } else { Some(0) };
@@ -182,8 +180,19 @@ impl Workspace {
     ) -> Result<(Value, Vec<crate::store::Event>)> {
         let outcome = self.wait(Some(&subject.root), job, timeout, false, cancelled)?;
         let shared = &self.shared;
-        let env = if subject.is_lean() {
-            lean::fingerprint(&shared.project)?
+        // A regular synchronous proof reply describes the exact job just completed.
+        // Lean checked the fingerprint before and after elaboration. Future reads
+        // and certification still require an independent observation.
+        let env = if subject.kind() == Kind::Proof
+            && outcome.status == crate::store::Phase::Finished
+            && outcome.mode == Some(lean::Mode::Check)
+        {
+            outcome
+                .environment
+                .clone()
+                .context("Missing Lean environment")?
+        } else if subject.is_lean() {
+            shared.fingerprint(cancelled)?
         } else {
             String::new()
         };
@@ -206,11 +215,14 @@ impl Workspace {
         let mut row = graph
             .subject_row(
                 &state.db,
-                Some((&shared.epoch, &env)),
+                Some(model::Live {
+                    epoch: &shared.epoch,
+                    environment: &|| Ok(&env),
+                }),
                 subject,
                 Some(outcome),
             )?
-            .render()?;
+            .render(subject)?;
         if pending {
             row["next"] = reading::next_job(&subject.root, job, q);
             return Ok((row, vec![]));
@@ -222,7 +234,12 @@ impl Workspace {
 impl Mutation {
     /// Pick just the affected records and their dependencies, including
     /// references introduced by a restore or a new pin.
-    fn prepare(&self, db: &Store, root: &str) -> Result<(Graph, Record, Option<&'static str>)> {
+    fn prepare(
+        &self,
+        state: &super::State,
+        root: &str,
+    ) -> Result<(Graph, Record, Option<&'static str>)> {
+        let db = &state.db;
         let mut pins: Vec<_> = self
             .draft
             .links
@@ -300,6 +317,11 @@ impl Mutation {
                 };
                 let base = match restore {
                     Some(r) => r,
+                    // Moving or renaming an item cannot repin other agents'
+                    // proofs. A check or proof edit can refresh stale inputs.
+                    None if self.draft.metadata_only() && !self.execution.uses_lean() => {
+                        graph.current(&at.id)?.clone()
+                    }
                     None => graph.prepare_proof(db, &at.id, Some(&self.draft))?,
                 };
                 (
@@ -319,7 +341,7 @@ impl Mutation {
             Subject::Saved(_) => {
                 let record = graph.current(&at.id)?;
                 if matches!(self.execution, Execution::Run { .. }) {
-                    self.rerun(db, record)?
+                    self.rerun(state, record)?
                 } else {
                     (record.clone(), None)
                 }
@@ -329,11 +351,15 @@ impl Mutation {
         Ok((graph, r, action))
     }
 
-    fn rerun(&self, db: &Store, record: &Record) -> Result<(Record, Option<&'static str>)> {
+    fn rerun(
+        &self,
+        state: &super::State,
+        record: &Record,
+    ) -> Result<(Record, Option<&'static str>)> {
         let mut subject = record.clone();
         let mut action = None;
         ensure!(subject.kind() == Kind::Program, "Only a program can run");
-        let prior = db.latest(&subject)?;
+        let prior = state.latest(&subject)?;
         ensure!(
             !prior.as_ref().is_some_and(|j| j.status.active()),
             "Already executing this revision"

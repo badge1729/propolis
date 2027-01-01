@@ -34,8 +34,7 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             asset: propolis-macos-x86_64
-          # Compile both Mac builds with Apple's SDK on the Intel image.
-          - runner: macos-15-intel
+          - runner: macos-15
             target: aarch64-apple-darwin
             asset: propolis-macos-aarch64
     env:
@@ -71,11 +70,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           mkdir dist
           cp "target/$TARGET/release/propolis$suffix" "dist/$ASSET"
-      - name: Verify the cross-compiled Apple Silicon executable
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: lipo "dist/$ASSET" -verify_arch arm64
       - name: Test the download and installer outside the checkout
-        if: matrix.target != 'aarch64-apple-darwin'
         run: |
           node scripts/test-release.mjs "dist/$ASSET"
           node scripts/test-install.mjs "dist/$ASSET"
@@ -94,6 +89,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,19 +111,25 @@ jobs:
           pattern: propolis-*
           merge-multiple: true
           path: dist
-      - name: Verify the complete asset set and publish
+      - name: Prepare the release assets
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           cp scripts/install.sh scripts/install.ps1 LICENSE dist/
           cd dist
           assets=(propolis-windows-x86_64.exe propolis-linux-{x86_64,aarch64}
                   propolis-macos-{x86_64,aarch64} install.sh install.ps1 LICENSE)
+          test "$(find . -type f | wc -l)" -eq "${#assets[@]}"
           sha256sum "${assets[@]}" > SHA256SUMS
-          test "$(grep -Ec '^[a-f0-9]{64}  [^ ]+$' SHA256SUMS)" -eq "${#assets[@]}"
-          sha256sum --check SHA256SUMS
-          notes="../docs/releases/$RELEASE_TAG.md"
+      - name: Attest the binaries, installers and checksums
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/$RELEASE_TAG.md"
           base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_TAG"
           {
             if [[ -f "$notes" ]]; then
@@ -138,4 +141,4 @@ jobs:
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Propolis $RELEASE_TAG" \
             --notes-file notes.md \
-            "${assets[@]}" SHA256SUMS
+            dist/*

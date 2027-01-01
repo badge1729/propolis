@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 mod change;
 mod command;
 mod schema;
-pub(crate) use command::{Command, Execution, Mutation, Query, Subject, decode};
+pub(crate) use command::{
+    Command, ContextMode, Execution, Mutation, Query, SearchOptions, SearchSources, Subject, decode,
+};
 use schema::{SPECS, describe, inline_fields, validate};
 
 mod help;
@@ -16,10 +18,10 @@ pub(crate) const MAX_GRAPH_NODES: usize = 200;
 
 /// A local record ID is only meaningful in its investigation. Use the same
 /// identity for reusable pins, projected links and their read requests.
-pub(crate) fn reference(root: &Value, row: &Value) -> Value {
-    let mut pin = json!({"root":root, "id":row["id"]});
-    if row["revision"].is_i64() {
-        pin["revision"] = row["revision"].clone();
+pub(crate) fn reference(root: impl Serialize, id: impl Serialize, revision: Option<i64>) -> Value {
+    let mut pin = json!({"root":root, "id":id});
+    if let Some(revision) = revision {
+        pin["revision"] = revision.into();
     }
     pin
 }
@@ -62,7 +64,7 @@ const PRIMARY: &[Op] = &[
     Op::Check,
     Op::Finalize,
 ];
-pub(crate) const COMPLETION: &str = "Formalize the original question on the root. Obtain an unconditional Lean proof or refutation. Save a rigorous Markdown proof. In persistent projects, add its ID as paper to finishRequest and return pdf and directory. Use Palomar only on request. Report any remaining gap.";
+pub(crate) const COMPLETION: &str = "Prove or refute the original root unconditionally in Lean. Save the written proof in Markdown. Add its ID as paper to finishRequest, or send finalize with the proof ID, revision and paper. Return pdf and directory. Use Palomar only on request. Report gaps.";
 
 const ADVANCED: &[Op] = &[
     Op::Guide,
@@ -153,11 +155,13 @@ mod tests {
         }
         assert_eq!(fields["op"]["examples"], json!(PRIMARY));
         assert!(fields.contains_key("for"));
+        assert!(fields.contains_key("name"));
+        assert!(fields.contains_key("paper"));
     }
 
     #[test]
     fn compatibility_names_reach_only_the_canonical_handlers() -> Result<()> {
-        let Command::Query(search) = decode(json!({"op":"find","query":"parity"}))? else {
+        let Command::Search(search, _) = decode(json!({"op":"find","query":"parity"}))? else {
             panic!("expected search")
         };
         assert_eq!(search.request(), json!({"op":"search","query":"parity"}));
@@ -235,6 +239,15 @@ mod tests {
             json!({"op":"finalize","id":"@1","path":"custom.lean"}),
             json!({"op":"finalize","id":"@1","certify":false}),
             json!({"op":"search","limit":101}),
+            json!({"op":"context","limit":1}),
+            json!({"op":"context","review":true,"id":"@1","offset":1}),
+            json!({"op":"context","review":true,"id":"@1","area":"Cases"}),
+            json!({"op":"context","id":"@1","limit":1,"since":3}),
+            json!({"op":"context","kind":"file"}),
+            json!({"op":"search","mathlib":true,"query":"omega","kind":"proof"}),
+            json!({"op":"search","kind":"file","area":"Geometry"}),
+            json!({"op":"library","kind":"file","projectFiles":false}),
+            json!({"op":"search","projectFiles":true}),
             json!({"op":"graph","limit":201}),
             json!({"op":"write","related":[1]}),
             json!({"op":"write","links":[{"id":"@1","rel":"related","typo":true}]}),
@@ -300,12 +313,13 @@ mod tests {
         ] {
             let mut input = request;
             input["agent"] = json!("alice");
-            let Command::Query(q) = decode(input)? else {
+            let (Command::Query(q) | Command::Search(q, _)) = decode(input)? else {
                 panic!("expected query")
             };
             let next = q.request();
             assert!(next.get("agent").is_none());
-            let Command::Query(resumed) = decode(next.clone())? else {
+            let (Command::Query(resumed) | Command::Search(resumed, _)) = decode(next.clone())?
+            else {
                 panic!("expected continuation")
             };
             assert_eq!(resumed.request(), next);

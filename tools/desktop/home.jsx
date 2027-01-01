@@ -1,6 +1,6 @@
-import {useRef,useState} from 'react';
+import {memo,useMemo,useRef,useState} from 'react';
 import {GlassButton,GlassMenu,GlassMenuTrigger,GlassMenuPopup,GlassSearchField,GlassSurface} from '@moerat/liquid-glass/react';
-import {homeSessions} from '../../src/ui/sessions.js';
+import {sessionPage} from '../../src/ui/sessions.js';
 
 function updated(at){
   if(!at||isNaN(Date.parse(at)))return '—';
@@ -25,7 +25,22 @@ function navigateSettings(event){
   buttons.at(next%buttons.length)?.focus();
 }
 
-export function Home({catalog,all,featured,recent,preview,archive,open,transfer,transferring,Icon,tint,pane,settings}){
+// The featured map updates independently of the table. Pass scalar fields
+// so unchanged rows stay mounted even when a new catalog arrives.
+const Session=memo(function Session({selector,project,title,agent,active,files,updated:at,open,archive,transferring,Icon,tint}){
+  return <tr>
+    <td><button className="session-open" onClick={()=>open(selector)}><Icon name="folder" size={19}/>
+      <span>{title||project}<small>{[title&&project,agent].filter(Boolean).join(' · ')}</small></span></button></td>
+    <td><span className={active?'session-status active':'session-status'}>{active?'Active':'Saved'}</span></td>
+    <td>{files}</td><td>{updated(at)}</td>
+    <td><GlassButton className="home-action" tint={tint} disabled={transferring} data-tip={'Export entire project · '+project}
+      aria-label={'Export entire project '+project+' as .prop'} onClick={()=>archive('export',selector)}>
+      <Icon name="download" size={15}/>.prop
+    </GlassButton></td>
+  </tr>;
+});
+
+export function Home({catalog,all,featured,recent,preview,archive,open,transfer,transferring,Icon,Pager,tint,pane,settings}){
   const [query,search]=useState('');
   const [settingsOpen,setSettingsOpen]=useState(false);
   const settingsButton=useRef(null);
@@ -34,7 +49,8 @@ export function Home({catalog,all,featured,recent,preview,archive,open,transfer,
     settingsButton.current?.focus({preventScroll:true});
   }
   const [oldest,sort]=useState(false);
-  const rows=query||oldest?homeSessions(catalog,query,oldest):all;
+  const [number,go]=useState(0);
+  const {rows,total,pager}=useMemo(()=>sessionPage(all,query,oldest,number),[all,query,oldest,number]);
   return <>
     <GlassSurface className="home-bar" material="clear" radius={0}>
       <div className="brand"><img src="mark.svg" width="23" height="29" alt=""/>Propolis</div>
@@ -70,26 +86,20 @@ export function Home({catalog,all,featured,recent,preview,archive,open,transfer,
         </GlassButton>
       </GlassSurface>}
       <div className="home-heading">
-        <h2>Sessions</h2><span className="quiet">{rows.length}</span>
-        <GlassSearchField className="searchbox" tint={tint} label="Find a session" placeholder="Find a session" onValueChange={search}/>
+        <h2>Sessions</h2><span className="quiet">{total}</span>
+        {pager&&<Pager page={pager} onPage={go}/>}
+        <GlassSearchField className="searchbox" tint={tint} label="Find a session" placeholder="Find a session"
+          onValueChange={value=>{go(0);search(value)}}/>
       </div>
       {transfer&&<p className="transfer" role="status">{transfer}</p>}
       {rows.length?<table className="sessions" aria-label="Sessions">
         <thead><tr>
           <th>Problem</th><th>Status</th><th>Files</th>
-          <th aria-sort={oldest?'ascending':'descending'}><button onClick={()=>sort(!oldest)}>Updated {oldest?'↑':'↓'}</button></th>
+          <th aria-sort={oldest?'ascending':'descending'}><button onClick={()=>{go(0);sort(!oldest)}}>Updated {oldest?'↑':'↓'}</button></th>
           <th>Export</th>
         </tr></thead>
-        <tbody>{rows.map(row=><tr key={row.selector}>
-          <td><button className="session-open" onClick={()=>open(row.selector)}><Icon name="folder" size={19}/>
-            <span>{row.title||row.project}<small>{[row.title&&row.project,row.agent].filter(Boolean).join(' · ')}</small></span></button></td>
-          <td><span className={row.active?'session-status active':'session-status'}>{row.active?'Active':'Saved'}</span></td>
-          <td>{row.files}</td><td>{updated(row.updated)}</td>
-          <td><GlassButton className="home-action" tint={tint} disabled={transferring} data-tip={'Export entire project · '+row.project}
-            aria-label={'Export entire project '+row.project+' as .prop'} onClick={()=>archive('export',row.selector)}>
-            <Icon name="download" size={15}/>.prop
-          </GlassButton></td>
-        </tr>)}</tbody>
+        <tbody>{rows.map(row=><Session key={row.selector} {...row}
+          open={open} archive={archive} transferring={transferring} Icon={Icon} tint={tint}/>)}</tbody>
       </table>:<p className="home-empty">{!catalog.sessions?'Finding sessions…':all.length?'No matching sessions.':
         'Open a project with Propolis or import a .prop archive. New sessions appear here automatically.'}</p>}
       {rows.length>0&&<p className="quiet">Each .prop export includes all investigations and eligible source files in the project.</p>}

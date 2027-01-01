@@ -1,8 +1,15 @@
-export function homeSessions({sessions=[],saved=[]},query='',oldest=false){
+import {pageAt} from './organization.js';
+
+const byDate=(a,b)=>String(a.updated||'').localeCompare(b.updated||'');
+export function homeSessions({sessions=[],saved=[]}){
+  return [...sessions.map(row=>({...row,active:true})),...saved].sort((a,b)=>byDate(b,a));
+}
+
+// Search the entire catalog, then mount only one page of glass controls.
+export function sessionPage(all,query='',oldest=false,number=0){
   const term=query.trim().toLowerCase();
-  return [...sessions.map(row=>({...row,active:true})),...saved]
-    .filter(row=>!term||[row.title,row.project,row.agent].some(value=>value?.toLowerCase().includes(term)))
-    .sort((a,b)=>(oldest?1:-1)*String(a.updated||'').localeCompare(b.updated||''));
+  const rows=term?all.filter(row=>[row.title,row.project,row.agent].some(value=>value?.toLowerCase().includes(term))):all;
+  return pageAt(oldest?[...rows].sort(byDate):rows,'home',number);
 }
 
 // A selector names a project and investigation, even when the bridge is
@@ -10,10 +17,11 @@ export function homeSessions({sessions=[],saved=[]},query='',oldest=false){
 export function workspaceTransition(previous,frame,selection){
   if(selection.paused||frame.root!==selection.root)return;
   const before=previous?.data,after=frame.data;
-  const switched=previous?.selector!==frame.selector||before?.root!==after?.root;
-  // Preserve reading position and navigation when a service reconnects,
-  // but fetch the selected document again under the new verifier.
-  return {switched,refresh:switched||before?.saved!==after?.saved};
+  // A missing snapshot is a gap in this investigation, not a new one.
+  // Drop the old evidence but keep navigation until its selector changes.
+  const switched=!previous||(previous.selector??previous.root)!==(frame.selector??frame.root)||
+    (!!before&&!!after&&before.root!==after.root);
+  return {switched,refresh:switched||!!before!==!!after||before?.saved!==after?.saved};
 }
 
 export function workspaceSections({sessions=[],saved=[]}){

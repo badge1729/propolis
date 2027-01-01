@@ -2,10 +2,11 @@ import {graph,diagnostics,activitySummary,activityEvents,changedDocuments,
   stage,mood,statusGroup} from './graph.js';
 import {reader} from './reader.js';
 import {homeSessions,mergeDocument,workspaceSections,workspaceTransition} from './sessions.js';
-import {organize,treeFor,page,revealItem,dependentLabel,workArea,withinArea,sidebarTitle} from './organization.js';
+import {organize,treeFor,page,pageSize,revealItem,dependentLabel,workArea,withinArea,sidebarTitle} from './organization.js';
 import {connections as mapConnections} from './map.js';
 import {initialMap,proofRoute} from './proof.js';
 import {mapViewport} from './viewport.js';
+import {browserHost} from './browser.js';
 import {mountControls,followSelection} from './controls.js';
 
 import {setupSidebar,setupHints,transitionFolders} from './panels.js';
@@ -46,8 +47,16 @@ function icon(name,n=18){
 }
 const slot=(name,id='')=>`<span data-slot="${name}" data-id="${esc(id)}"></span>`;
 
-const get=(name,initial='')=>{try{return localStorage.getItem('propolis-'+name)??initial}catch{return initial}};
-function set(name,value){try{localStorage.setItem('propolis-'+name,value)}catch{}}
+const host=window.chrome?.webview??await browserHost();
+const generation=crypto.randomUUID();
+const get=(name,initial='')=>{
+  if(host?.preferences)return host.preferences[name]??initial;
+  try{return localStorage.getItem('propolis-'+name)??initial}catch{return initial}
+};
+function set(name,value){
+  if(host?.preferences)return host.setPreference(name,value);
+  try{localStorage.setItem('propolis-'+name,value)}catch{}
+}
 const state={root:'',goal:'',mapMode:'',proofId:'',inspect:'',agent:'',area:'',type:'',status:'',groupBy:get('grouping')==='agent'?'agent':'area',mode:'document',paused:false,
   left:get('left')!=='0',wrap:get('wrap')!=='0',
   contrast:get('contrast')!=='0',seconds:get('seconds')==='1',reverse:false};
@@ -64,9 +73,7 @@ function listPage(rows,key,format,size){
 }
 let data,info,catalog={},items=[],goals=[],agents=[],index,selected,drawer,paneHistory=[];
 let home=false,transfer='',transferring=false;
-import {browserHost} from './browser.js';
-const host=window.chrome?.webview??browserHost();
-const documents=reader(message=>host.postMessage(message));
+const documents=reader(message=>host.postMessage({...message,generation}));
 let opened,readingPosition;
 const controls=mountControls($('#controls'),{
   paths,matches(query){if(drawer?.type==='search'){matches(query);paintControls()}},
@@ -150,7 +157,7 @@ function prepare(){
 function resolveSelection(){
   const goal=index.byId.get(state.goal);
   selected=goal?.kind==='statement'?goal:index.byId.get(data.root)||goals[0];
-  if(!index.byId.has(state.inspect)){state.inspect='';state.pin=undefined}
+  if(data.root&&!index.byId.has(state.inspect)){state.inspect='';state.pin=undefined}
 }
 
 const reduceMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -168,15 +175,19 @@ function updateSection(el,html){
   el.scrollTop=scroll;
   if(offset&&el.querySelector('.lines'))el.querySelector('.lines').scrollLeft=offset;
 }
-function followFeatured(){
+function followFeatured(current){
   const last=get('last-session');
   const all=homeSessions(catalog);
   const featured=all.find(row=>row.selector===last)||all[0];
-  if(home.featured?.selector!==featured?.selector){
-    home={};
-    host.postMessage({type:'observe',root:featured?.selector||'home'});
-  }
+  const changed=!home.all||home.featured?.selector!==featured?.selector;
+  if(changed)home={};
   Object.assign(home,{all,featured,recent:!!featured&&featured.selector===last});
+  if(changed){
+    const root=featured?.selector||'home';
+    // Keep the live cursor when Home previews the workspace already on screen.
+    if(current?.root===root)return receive(current);
+    host.postMessage({type:'observe',root});
+  }
   paintControls();
 }
 function showHome(){
@@ -184,12 +195,13 @@ function showHome(){
   hideHint();
   documents.refresh(true);
   view.disconnect();
+  const current=!home&&!state.paused&&info?.root===state.root&&info;
   home={};
   $('#app').inert=true;
   $('#home').hidden=false;
   document.title='Propolis Workspace — Home';
   host.postMessage({type:'sessions'});
-  followFeatured();
+  followFeatured(current);
   $('#home button')?.focus();
 }
 function archive(type,root){
@@ -202,20 +214,21 @@ function archive(type,root){
 function switchRoot(root){
   close();
   state.root=root;state.paused=false;
-  const frame=home&&home.frame;
+  const waiting=!!home||info?.selector!==root;
   if(home){
+    const {frame}=home;
     home=false;
     $('#home').hidden=true;
     $('#app').inert=false;
-    if(frame?.selector===root&&frame.data?.root)return receive(frame);
-    if(info?.selector===root)render();
+    if(frame?.root===root)return receive(frame);
   }
-  if(info?.selector!==root)receive({type:'state',root,selector:root,data:null,connecting:true});
+  if(waiting)receive({type:'state',root,selector:root,data:null,connecting:true});
   host.postMessage({type:'observe',root});
 }
 function historyEntry(){
-  return {id:chosen(),pin:state.pin,mode:state.mode,mapMode:state.mapMode,proofId:state.proofId,
-    goal:state.goal,top:$('#document').scrollTop,left:$('.lines')?.scrollLeft||0};
+  return {id:requested(),pin:state.pin,mode:state.mode,mapMode:state.mapMode,proofId:state.proofId,
+    goal:state.goal,top:readingPosition?.top??$('#document').scrollTop,
+    left:readingPosition?.left??$('.lines')?.scrollLeft??0};
 }
 function navigate(id,mode='document',remember=true,goal,position){
   if(drawer)close(false);
@@ -228,7 +241,7 @@ function navigate(id,mode='document',remember=true,goal,position){
   const overview=mode==='objective'||mode==='activity';
   if(state.mode===mode&&id===chosen()&&pin===state.pin&&remember&&goal===undefined&&
     (overview||mode==='document'&&$('.leaf.selected')&&!$('.leaf.selected').closest('.collapsed')))return;
-  if(remember&&(id!==chosen()||pin!==state.pin||state.mode!==mode||state.mapMode!==mapMode||state.proofId!==proofId)){
+  if(remember&&(id!==requested()||pin!==state.pin||state.mode!==mode||state.mapMode!==mapMode||state.proofId!==proofId)){
     past.push(historyEntry());
     if(past.length>120)past.shift();
     future.length=0;
@@ -283,7 +296,7 @@ function render(){
   sizeSidebar();
   $('#explorer').inert=!state.left;
   if(!painted)requestAnimationFrame(()=>app.classList.add('ready'));
-  $('#notice').textContent=info.connecting?'Connecting…':info.unavailable?'Source unavailable. Reconnecting… Choose another workspace to switch.':data.fault||
+  $('#notice').textContent=info.connecting?'Connecting…':info.unavailable?'Source unavailable. Reconnecting… Choose another workspace to switch.':data.fault||data.environmentWarning||
     (data.truncated?'Some earlier records are unavailable.':'');
   // Reuse the filtered index across navigation and page changes.
   const key=JSON.stringify([state.groupBy,state.area,state.type,state.agent,state.status]);
@@ -294,31 +307,32 @@ function render(){
       followItem=true;
     }
     const visible=items.filter(matching),groups=organize(visible,state.groupBy);
-    index.list={key,visible,groups,tree:treeFor(groups),large:visible.length>80};
+    index.list={key,visible,groups,tree:treeFor(groups)};
   }
-  index.route=state.mode==='map'&&state.mapMode==='proof'&&items.length?
-    proofRoute(index,data.root,chosen(),state.proofId,documents.open):null;
+  const mode=data.root?state.mode:'document';
+  index.route=mode==='map'&&state.mapMode==='proof'&&items.length?
+    proofRoute(index,data.root,requested(),state.proofId,documents.open):null;
   if(index.route){
-    state.inspect=index.route.id;
+    state.inspect=index.route.selection;
     state.goal=index.route.goalId;
     resolveSelection();
-  }else if(state.mode==='map'&&!matching(index.byId.get(chosen())||{})){
+  }else if(mode==='map'&&!matching(index.byId.get(chosen())||{})){
     state.inspect=index.list.visible[0]?.id||'';
   }
-  if(followItem){
-    revealItem(index.list.tree,chosen(),expanded,pages);
+  if(followItem&&data.root){
+    revealItem(index.list.tree,requested(),expanded,pages);
     followItem=false;
   }
   explorer();
-  if(state.mode==='document'&&!state.inspect)state.inspect=chosen()||'';
+  if(mode==='document'&&!state.inspect)state.inspect=chosen()||'';
   const doc=$('#document');
-  if(doc.className!==state.mode)view.disconnect();
-  doc.className=state.mode;
-  opened=state.mode==='document'?documents.open(index.byId.get(chosen()),state.pin):null;
-  if(state.mode==='map'){
+  if(doc.className!==mode)view.disconnect();
+  doc.className=mode;
+  opened=mode==='document'?documents.open(index.byId.get(chosen()),state.pin):null;
+  if(mode==='map'){
     renderMap(doc);
   }else{
-    const content=state.mode==='activity'?activity():state.mode==='objective'?objective():documentPage(opened);
+    const content=mode==='activity'?activity():mode==='objective'?objective():documentPage(opened);
     updateSection(doc,content);
     if(readingPosition&&opened&&!opened.loading){
       doc.scrollTop=readingPosition.top;
@@ -344,7 +358,7 @@ function matchesFilters(i,agent){
     (!state.agent||state.agent===agent)&&(!state.status||statusGroup(i)===state.status);
 }
 let moveSelection,moveNavigation;
-const isExpanded=id=>Boolean(expanded.get(id)??(!index.list.large||id==='objective'));
+const isExpanded=id=>Boolean(expanded.get(id)??(!index.list.tree.large||id==='objective'));
 function folders(nodes,parent=''){
   return listPage(nodes,'groups:'+parent,node=>{
     const {id,name,path,count}=node;
@@ -354,7 +368,7 @@ function folders(nodes,parent=''){
     const group=button('group',icon('down',14)+symbol+'<span>'+esc(label)+'</span><small>'+count+'</small>',path,'folder',id);
     if(!isExpanded(id))return '<section class="tree-group collapsed">'+group+'</section>';
     return '<section class="tree-group">'+group+branch(node)+'</section>';
-  });
+  },index.list.tree.folderSize);
 }
 function branch({id,rows,children}){
   const byAgent=id.startsWith('agent:');
@@ -394,7 +408,7 @@ function explorer(){
     <div class="tree-heading"><span>Workspace</span>${slot('tree')}</div>
     ${slot('grouping')}
     <div id="filter" data-slot="filter"></div>
-    <div class="tree"><div class="tree-body"><div id="selection" class="selection" data-slot="sidebar" aria-hidden="true"></div><div id="folders"></div></div></div>
+    <div class="tree"><div class="tree-body"><div id="tree-selection" class="selection" data-slot="sidebar" aria-hidden="true"></div><div id="folders"></div></div></div>
     <div class="sidebar-foot" data-slot="foot"></div>`);
   const active=$('nav [data-act="'+state.mode+'"]');
   for(const row of document.querySelectorAll('nav .navitem')){
@@ -420,15 +434,18 @@ function syncTree(){
     current.classList.add('selected');
     current.setAttribute('aria-current','true');
   }
-  moveSelection??=followSelection($('#selection'));
+  moveSelection??=followSelection($('#tree-selection'));
   for(const folder of document.querySelectorAll('#folders .folder')){
     folder.setAttribute('aria-expanded',String(isExpanded(folder.dataset.id)));
   }
   moveSelection($('.leaf.selected'));
 }
 
-function chosen(){
+function requested(){
   return state.inspect||selected?.id||items[0]?.id;
+}
+function chosen(){
+  return index.route?.id??requested();
 }
 function selectStep(id){
   const route=index.route;
@@ -459,16 +476,16 @@ function mapCard(model,id,relation){
 function homeMap(snapshot){
   return plane=>{
     if(!plane)return;
-    const model=workspaceIndex(snapshot);
-    model.network=mapConnections(model);
+    const model=snapshot===data?{...index,route:null}:workspaceIndex(snapshot);
+    model.network??=mapConnections(model);
     const viewport=mapViewport();
-    viewport.show(plane,{items:model.items,by:state.groupBy,root:snapshot.root,id:snapshot.root,
-      links:model.network.links,card:mapCard.bind(null,model)});
+    const groups=model.list?.visible.length===model.items.length?model.list.groups:organize(model.items,state.groupBy);
+    viewport.show(plane,{groups,id:snapshot.root,links:model.network.links,card:mapCard.bind(null,model)});
     return viewport.disconnect;
   };
 }
 function renderMap(doc){
-  const {visible,key}=index.list;
+  const {visible,groups,key}=index.list;
   const route=index.route,focus=state.mapMode==='links';
   if(!route&&!visible.length){
     view.disconnect();
@@ -487,7 +504,7 @@ function renderMap(doc){
     (count?count+' linked document'+(count===1?'':'s'):'No direct links for this document'):
     visible.length+' of '+items.length+' documents · '+(state.groupBy==='agent'?'By agent':'By work area');
   $('.map-caption').textContent=network.links.length&&(!focus||count)?direction+' · '+summary:summary;
-  view.show($('#plane'),{items:visible,by:state.groupBy,root:data.root,id,focus,card:mapCard.bind(null,index),
+  view.show($('#plane'),{groups,by:state.groupBy,id,focus,card:mapCard.bind(null,index),
     filter:route?'proof:'+(route.proof?.id||route.goalId):key,links:network.links,nodes:route?.nodes});
 }
 
@@ -588,17 +605,18 @@ function sourceBlock(i){
   if(!i)return '';
   if(i.loading)return '<div class="document-loading" role="status" aria-label="Loading document">'+
     '<i></i><i></i><i></i><i></i></div>';
-  if(i.unavailable)return '<p class="flag">This revision is unavailable.</p>'+button('reload','Retry','Reload this revision','small');
+  const retry=i.unavailable||i.changed?button('reload','Retry','Reload this revision','small'):'';
+  if(i.unavailable)return '<p class="flag">This revision is unavailable.</p>'+retry;
   const diagnostic=diagnostics(i);
   const note=i.kind==='document'||i.kind==='statement';
   const label=i.kind==='program'?language(i):'Lean 4';
   const text=String(i.content??'');
-  const claim=i.kind==='program'&&i.tag==='counterexample'&&i.links?.find(link=>link.rel==='input');
+  const claim=i.kind==='program'&&(i.witnessText!=null||i.tag==='counterexample')&&i.links?.find(link=>link.rel==='input');
   return `${i.stale?'<p class="flag">An input changed. This item is stale.</p>':''}
-    ${i.changed?'<p class="flag">The run or its inputs changed. Showing the selected revision without its receipt.</p>':''}
+    ${i.changed?'<p class="flag">The receipt does not match this view. Showing the selected revision.</p>'+retry:''}
     ${claim?'<h3>Tested statement</h3>'+referenceButton(claim,index.byId.get(claim.id),'small'):''}
     ${i.scope?'<h3>Scope</h3>'+prose(i.scope,index.byId,i.links):''}
-    ${i.witness!=null?'<h3>Witness</h3><pre>'+esc(JSON.stringify(i.witness,null,2))+'</pre>':''}
+    ${i.witnessText!=null?'<h3>Witness</h3><pre>'+esc(i.witnessText)+'</pre>':''}
     ${i.modules?.length?'<h3>Modules</h3><p>'+list(i.modules)+'</p>':''}
     ${text&&text!==i.formal?`<section class="editor">${note?prose(text,index.byId,i.links,i.title):
       `<div class="editorbar">${fileIcon(i)}<span>${esc(label)}</span>${slot('code',i.id)}</div>${renderSource(text,i.language||'lean')}`}</section>`:''}
@@ -608,18 +626,20 @@ function sourceBlock(i){
     ${i.check?.goals?.length?'<h3>Open goals</h3><pre>'+esc(i.check.goals.join('\n\n'))+'</pre>':''}
     ${diagnostic?'<h3>Diagnostic</h3><pre>'+esc(diagnostic)+'</pre>':''}
     ${i.check?.exports?.length?'<h3>Exports</h3><p>'+list(i.check.exports)+'</p>':''}
-    ${objectiveReview(i.objectiveReview)}
+    ${objectiveReview(i)}
     ${evidence(i)}`;
 }
-function objectiveReview(review){
+function objectiveReview({objectiveReview:review,title,content,formal}){
   if(!review)return '';
-  const opening=review.opening;
+  const {opening,acceptedRevision}=review;
+  const original=opening.title===title&&opening.text===content?'':'<h3>Opening question</h3>'+
+    prose([opening.title,opening.text].filter(Boolean).join('\n\n'),index.byId);
   const changes=review.changes.filter(c=>c.previous).map(c=>
-    '<h3>Revision '+esc(c.to)+'</h3><p>'+esc(c.review.join(', '))+'</p><pre>'+esc(c.previous)+'\n\u2193\n'+esc(c.formal)+'</pre>').join('');
-  return '<h3>Opening question</h3>'+prose([opening.title,opening.text].filter(Boolean).join('\n\n'),index.byId)+
-    (review.acceptedFormal?'<h3>Accepted statement</h3>'+renderSource(review.acceptedFormal,'lean'):
-      review.current?'<p class="flag">Revised statement awaiting review.</p>':'')+
-    changes+'<p>'+esc(review.correspondence)+'</p>';
+    '<h3>Revision '+esc(c.to)+'</h3><p>'+esc(c.review.join(', '))+'</p>'+
+    (c.previous===c.formal?'':'<pre>'+esc(c.previous)+'\n\u2193\n'+esc(c.formal)+'</pre>')).join('');
+  if(!original&&!changes)return '';
+  return original+changes+(acceptedRevision?'<p>Statement accepted at revision '+esc(acceptedRevision)+'.</p>':
+    formal?'<p class="flag">Revised statement awaiting review.</p>':'')+'<p>'+esc(review.correspondence)+'</p>';
 }
 function evidence(i){
   const verification=i.kind==='proof'&&i.check?.verification,env=i.result?.environment;
@@ -654,14 +674,15 @@ function objective(){
     <div class="proposition">${prose(data.objective||'No objective yet.',index.byId)}</div>
     ${root?slot('open-goal',data.root):''}${sections}</article>`;
 }
-function workspaceList(){
+function workspaceList(prefix='waiting:'){
   const today=date(new Date());
-  return workspaceSections(catalog).map(([title,rows])=>'<h3>'+title+'</h3>'+rows.map(row=>{
+  const entry=row=>{
     const updated=date(row.updated);
     const when=updated===today?time(row.updated):updated;
     const details=[row.project,row.agent,when].filter(Boolean).join(' · ');
     return link('root',row.selector,row.title||row.project,details,row.selector===info.selector);
-  }).join('')).join('');
+  };
+  return workspaceSections(catalog).map(([title,rows])=>'<h3>'+title+'</h3>'+listPage(rows,prefix+title,entry)).join('');
 }
 function documentPage(i){
   if(!data.root){
@@ -768,7 +789,13 @@ function arrange(){
 }
 function show(type,id='',trigger){
   if(type==='search'&&drawer?.type==='search')return $('#find').focus();
-  if(type==='sessions')host.postMessage({type:'sessions'});
+  if(type==='sessions'){
+    for(const [title,rows] of workspaceSections(catalog)){
+      const current=rows.findIndex(row=>row.selector===info.selector);
+      pages.set('picker:'+title,Math.floor(Math.max(current,0)/pageSize));
+    }
+    host.postMessage({type:'sessions'});
+  }
   const nested=drawer&&sheet.contains(trigger);
   if(nested)paneHistory.push(drawer);
   else{
@@ -799,7 +826,7 @@ function showDrawer(){
       break;
     case 'sessions':
       title='Workspaces';
-      body=workspaceList()||'<p class="quiet">No workspaces yet. New sessions appear here automatically.</p>';
+      body=workspaceList('picker:')||'<p class="quiet">No workspaces yet. New sessions appear here automatically.</p>';
       break;
     case 'goals':
       title='Statements';
@@ -807,7 +834,8 @@ function showDrawer(){
       break;
     case 'filters':
       title='Filter workspace';
-      const areas=index.areaOptions??=[...treeFor(organize(items)).byId.values()]
+      const byArea=state.groupBy==='area'&&index.list.visible.length===items.length;
+      const areas=index.areaOptions??=[...(byArea?index.list.tree:treeFor(organize(items))).byId.values()]
         .filter(node=>node.id.startsWith('area:')).map(node=>node.path);
       function options(title,act,values,active){
         if(!values.length)return '';
@@ -898,8 +926,8 @@ document.addEventListener('click',async e=>{
     }
     case 'group':return setFolders([index.list.tree.byId.get(id)],!isExpanded(id));
     case 'fold':{
-      const {tree,large}=index.list;
-      const nodes=large?page(tree.roots,'groups:',pages).rows:[...tree.byId.values()];
+      const {tree}=index.list;
+      const nodes=tree.large?page(tree.roots,'groups:',pages,tree.folderSize).rows:[...tree.byId.values()];
       return setFolders(nodes,nodes.some(node=>!isExpanded(node.id)));
     }
     case 'agent':
@@ -1025,6 +1053,7 @@ function receive(snapshot){
   if(snapshot.type==='select')return switchRoot('');
   if(home&&snapshot.type==='lookup')return;
   if(snapshot.type==='lookup'){
+    if(snapshot.generation!==generation||snapshot.selector!==info?.selector)return;
     if(documents.accept(snapshot)){
       render();
       notifyPainted();
@@ -1036,10 +1065,6 @@ function receive(snapshot){
     if(home)return followFeatured();
     if(info&&(drawer?.type==='sessions'||!data.root))render();
     return;
-  }
-  if(snapshot.type==='offline'){
-    if(state.paused||snapshot.root!=null&&snapshot.root!==state.root)return;
-    snapshot={...info,type:'state',root:state.root,data:null,connecting:false,unavailable:true};
   }
   const root=home?home.featured?.selector:state.root;
   if(snapshot.type!=='state'||(!home&&state.paused)||snapshot.root!==root)return;
@@ -1074,7 +1099,9 @@ function receive(snapshot){
     clearFilters();
     Object.assign(state,{inspect:'',pin:undefined,mapMode:'',proofId:'',goal:'',mode:'document'});
     view.disconnect();
-  }else if(transition.refresh&&state.mode==='document'){
+  }else if(opened&&!opened.loading){
+    // A revision or job change can replace a long document with a short
+    // loading view. Preserve its position until the new detail arrives.
     readingPosition??=historyEntry();
   }
   const activeLeaf=$('.leaf.selected');

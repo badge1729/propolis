@@ -3,6 +3,11 @@
 .propolis-sessions/
 .propolis.previous
 .propolis.rollback
+# Research archives include private history. Only ship the curated cases.
+*.prop
+!/docs/markov-descent.prop
+!/tests/fixtures/evidence-v2.prop
+!/tests/fixtures/research-v2.prop
 /target/
 .lake/
 .runtime/

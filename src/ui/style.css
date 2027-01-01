@@ -365,6 +365,9 @@ h1 code{font-size:.75em}
 #plane:has(>.glide){transition:background-position var(--glide),background-size var(--glide)}
 .map-layer.glide{transition:transform var(--glide)}
 .map-layer{position:absolute;left:0;top:0;transform-origin:0 0}
+#plane:has(.map-overview){cursor:zoom-in}
+.map-overview~.node{pointer-events:none}
+#plane:has(.map-overview)+.map-caption:after{content:' · Click to zoom in';color:var(--glass-label)}
 .map-heading{position:absolute;display:flex;align-items:center;gap:10px;top:0;height:27px;white-space:nowrap;color:#c9c9ce;font-size:13px;font-weight:500}
 .map-heading span{overflow:hidden;text-overflow:ellipsis}
 .map-heading:after{content:'';height:1px;background:#ffffff20;flex:1;order:1}

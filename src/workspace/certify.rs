@@ -1,7 +1,9 @@
 //! Only this path promotes checked evidence to a current, exportable theorem.
 use crate::{
-    Record, Workspace, lean,
-    model::{Graph, Verdict, require_revision},
+    Record, Workspace,
+    evidence::VerifiedProof,
+    lean,
+    model::{Graph, Live, Verdict, require_revision},
     protocol::Query,
     store::Store,
 };
@@ -17,7 +19,11 @@ pub(crate) enum ReplayFailure {
 
 impl From<anyhow::Error> for ReplayFailure {
     fn from(error: anyhow::Error) -> Self {
-        Self::System(error)
+        if Store::objective_rejected(&error) {
+            Self::Input(error)
+        } else {
+            Self::System(error)
+        }
     }
 }
 
@@ -58,28 +64,33 @@ pub(crate) struct Export {
 
 impl Store {
     pub(super) fn export(&self, root: &str, q: &Query, epoch: &str, env: &str) -> Result<Value> {
-        let published = self.certified(
+        let published = self.with_certificate(
             root,
             q.id()?,
             q.revision.context("Provide revision")?,
-            epoch,
-            env,
-            q.job.as_deref(),
+            Live {
+                epoch,
+                environment: &|| Ok(env),
+            },
+            None,
+            Self::render_export,
         )?;
         let mut reply = serde_json::to_value(published.receipt)?;
         reply["source"] = published.source.into();
         Ok(reply)
     }
 
-    pub(super) fn certified(
+    // The first read materializes an export. Rechecks validate the same
+    // evidence and conflict rules without rebuilding the objective history.
+    pub(super) fn with_certificate<T>(
         &self,
         root: &str,
         id: &str,
         revision: i64,
-        epoch: &str,
-        env: &str,
+        live: Live<'_>,
         job: Option<&str>,
-    ) -> Result<Certificate> {
+        read: impl FnOnce(&Self, &Record, VerifiedProof, Option<Record>) -> Result<T>,
+    ) -> Result<T> {
         // Finalization also needs competing conclusions about the root.
         let publish = job.is_some();
         let focus = if publish { root } else { id };
@@ -89,31 +100,24 @@ impl Store {
         // A later ordinary check can affect the display but never supply
         // publication data. A newer certification supersedes an older one.
         let cert = record
-            .verified_certificate(self, epoch, env)?
+            .verified_certificate(
+                self,
+                live.epoch,
+                (live.environment)().map_err(|e| anyhow::anyhow!("{e}"))?,
+            )?
             .context("Check this proof revision with certify:true before export")?;
         ensure!(
             job.is_none_or(|id| cert.id == id),
             "A newer certification superseded this request. Inspect it before publishing."
         );
-        let mut receipt = cert.verification;
-        let conclusion = record.conclusion(true)?;
-        receipt.claim = Some(conclusion.claim());
-        let (link, verdict) = (conclusion.target, conclusion.verdict);
-        let accepted = if let Some((status, revision)) =
-            record.accepted_evidence(self, &receipt.identity)?
-        {
+        let link = record.target().context("Proof without target")?;
+        let accepted = if let Some((_, revision)) = cert.accepted {
             let goal = self.record(root, root, revision)?;
             ensure!(
                 goal.version == link.version,
                 "Accepted objective version mismatch"
             );
-            receipt.objective_status = Some(status.into());
-            receipt.objective_revision = Some(revision);
-            Some(json!({
-                "root":root,"id":root,"revision":revision, "version":goal.version, "title":goal.title,
-                "content":goal.content, "formal":goal.formal(), "modules":goal.modules(),
-                "links":goal.references()
-            }))
+            Some(goal)
         } else {
             None
         };
@@ -134,22 +138,44 @@ impl Store {
                     continue;
                 }
                 ensure!(
-                    other.live_proof(self, epoch, env)?.is_none(),
+                    other.live_proof(self, live)?.is_none(),
                     "Conflicting Lean result on {}. Review it before finalizing.",
                     other.id
                 );
             }
         }
+        read(self, record, cert, accepted)
+    }
+
+    pub(super) fn render_export(
+        &self,
+        record: &Record,
+        cert: VerifiedProof,
+        accepted: Option<Record>,
+    ) -> Result<Certificate> {
+        let root = &record.root;
+        let mut receipt = cert.verification;
+        let conclusion = record.conclusion(true)?;
+        receipt.claim = Some(conclusion.claim());
+        let accepted = accepted.map(|goal| {
+            receipt.objective_status = cert.accepted.map(|(status, _)| status.into());
+            receipt.objective_revision = Some(goal.revision);
+            json!({
+                "root":root,"id":root,"revision":goal.revision, "version":goal.version, "title":goal.title,
+                "content":goal.content, "formal":goal.formal(), "modules":goal.modules(),
+                "links":goal.references()
+            })
+        });
         let original = self.record(root, root, 1)?;
         Ok(Certificate {
             source: cert.source,
             challenge: cert.challenge,
             receipt: Export {
                 root: root.to_owned(),
-                id: id.to_owned(),
-                revision,
+                id: record.id.clone(),
+                revision: record.revision,
                 version: record.version,
-                status: verdict,
+                status: conclusion.verdict,
                 verification: receipt,
                 original_objective: json!({"title":original.title,"content":original.content,"formal":original.formal(),"modules":original.modules()}),
                 review: accepted
@@ -170,23 +196,16 @@ impl Workspace {
         &self,
         proof: &Record,
         job: &str,
+        wait_ms: u64,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<crate::evidence::Verification, ReplayFailure> {
-        // Queue time is independent of the Lean execution timeout.
-        let mut done = self.wait(
-            Some(&proof.root),
-            job,
-            Some(60 * 60 * 1000),
-            false,
-            cancelled,
-        )?;
-        let completed = &done;
-        if completed.status.active() {
+    ) -> Result<lean::ProofIdentity, ReplayFailure> {
+        let mut done = self.wait(Some(&proof.root), job, Some(wait_ms), false, cancelled)?;
+        if done.status.active() {
             return Err(ReplayFailure::System(anyhow::anyhow!(
                 "Certification wait ended. Inspect job {job} before retrying."
             )));
         }
-        if !completed.checked() {
+        if !done.checked() {
             let result = done
                 .result
                 .as_deref()
@@ -201,7 +220,7 @@ impl Workspace {
                 "Certification of {} failed ({reason:.512}, job {job}).",
                 proof.id
             );
-            return Err(if completed.needs_proof_work() {
+            return Err(if done.needs_proof_work() {
                 ReplayFailure::Proof {
                     message,
                     diagnostics: errors.clone(),
@@ -212,70 +231,108 @@ impl Workspace {
         }
 
         let shared = &self.shared;
-        let env = lean::fingerprint(&shared.project)?;
+        let env = shared.fingerprint(cancelled)?;
         (!cancelled()).then_some(()).context("Call cancelled")?;
         let check = done.take_result()?;
         let verified = check.validated(proof, &env, lean::Mode::Certify)?;
-        verified
-            .fresh_replay
-            .then_some(())
-            .context("Missing fresh replay")?;
         let state = shared.lock();
         (!state.stopping)
             .then_some(())
             .context("Workspace closing")?;
         proof.accepted_evidence(&state.db, &verified.identity)?;
-        check
-            .verification
-            .context("Missing verification")
-            .map_err(ReplayFailure::System)
+        Ok(verified.identity.clone())
     }
 
     /// The caller owns a disposable snapshot. No publication or UI operation.
     pub(crate) fn replay(
         &self,
+        graph: &Graph,
         proof: &Record,
         chain: &[&Record],
         deadline: &crate::process::Deadline<'_>,
-    ) -> Result<Option<String>, ReplayFailure> {
+    ) -> Result<lean::ProofIdentity, ReplayFailure> {
         let expired = || std::time::Instant::now() >= deadline.end;
         if expired() {
             return Err(ReplayFailure::System(anyhow::anyhow!(
                 "Independent verification deadline exceeded"
             )));
         }
-        let env = lean::fingerprint(&self.shared.project)?;
-        let (saved, job) = {
+        // Replay the immutable snapshot. Interactive checks can refresh a tactic-only
+        // edit, but a verifier must never certify a revision absent from its input.
+        let saved = graph
+            .current(&proof.id)
+            .with_context(|| {
+                format!(
+                    "{} revision {} is stale. Recheck the proof in the workspace and export again.",
+                    proof.id, proof.revision
+                )
+            })
+            .map_err(ReplayFailure::Input)?;
+        let env = lean::fingerprint_for(&self.shared.project, &expired)?;
+        let job = {
             let state = self.shared.lock();
             let db = &state.db;
             let tx = db.transaction().context("Starting replay transaction")?;
-            let mut graph = Graph::new(db.inputs(&proof.root, &[&proof.id])?);
-            let saved = graph
-                .prepare_proof(db, &proof.id, None)
-                .map_err(ReplayFailure::Input)?;
             if let Some(link) = saved.objective_target() {
-                db.require_opening(&saved.root, link.version)
-                    .map_err(ReplayFailure::Input)?;
+                db.require_opening(&saved.root, link.version)?;
             }
-            let mut spec = graph
-                .plan(
+            let spec = graph
+                .plan_with_references(
                     db,
-                    &saved,
+                    saved,
                     Some(deadline.remaining_ms()?),
                     lean::Mode::Certify,
+                    chain,
                 )
                 .map_err(ReplayFailure::Input)?;
-            if !chain.is_empty() {
-                spec.references = graph.references(chain)?;
-            }
-            let id = self.enqueue(db, &saved, &env, "verify", &spec)?;
+            let id = self.enqueue(&state, saved, &env, "verify", &spec)?;
             tx.commit().map_err(anyhow::Error::from)?;
-            (saved, id)
+            id
         };
         self.shared.ready.notify_all();
-        Ok(self
-            .await_certificate(&saved, &job, &expired)?
-            .identity
-            .objective_hash)
+        self.await_certificate(saved, &job, deadline.remaining_ms()?, &expired)
     }
+}
+
+#[test]
+fn replay_isolates_unaccepted_claims_but_stops_on_missing_history() -> Result<()> {
+    use crate::process::{Deadline, Phase};
+    use std::{
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(dir.path(), true)?;
+    let opened = ws.handle(json!({"op":"open","objective":"A question in prose"}))?;
+    let root = opened["root"].as_str().unwrap();
+    for (revision, formal) in [(1, "False"), (2, "True")] {
+        ws.handle(json!({"op":"write","id":root,"revision":revision,"formal":formal}))?;
+    }
+    ws.handle(json!({"op":"write","proves":{"id":root,"revision":3},"lean":"trivial"}))?;
+    let graph = Graph::new(ws.shared.lock().db.heads(root)?);
+    let proof = graph.current("@1")?;
+    let deadline = Deadline {
+        phase: Phase::Publication(&|| false),
+        cancel: &AtomicBool::new(false),
+        end: Instant::now() + Duration::from_secs(30),
+    };
+    assert!(matches!(
+        ws.replay(&graph, proof, &[], &deadline),
+        Err(ReplayFailure::Input(error)) if error.to_string().contains("pin:true")
+    ));
+    assert!(
+        ws.handle(json!({"op":"jobs"}))?["jobs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // A second in-memory store has no copy of the opening revision.
+    let empty = Workspace::open(dir.path(), true)?;
+    assert!(matches!(
+        empty.replay(&graph, proof, &[], &deadline),
+        Err(ReplayFailure::System(_))
+    ));
+    Ok(())
 }

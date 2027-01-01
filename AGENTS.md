@@ -4,11 +4,12 @@ Work entirely in Propolis. Share one project and root with collaborators. Choose
 
 ## Start or resume
 
-Use `propolis` on PATH or in `~/.local/bin`. If missing, [install the release](docs/getting-started.md#published-releases). Check `propolis guide` for the installed version. Use trusted projects. Lean, Lake and programs run with your privileges.
+Use the supplied executable, then check PATH and `~/.local/bin`. If missing, [install Propolis](docs/getting-started.md#published-releases). See `propolis guide` for examples. Lean, Lake and programs run with your privileges. Use trusted projects.
 
 - Reuse the supplied project and root. Locate prior work with `propolis sessions --recent`.
-- Run `propolis agent "Question" --project DIR --agent NAME`. Use `--distinct` only for a different problem.
-- To resume, use the returned `agentArgs` or replace the title with `--root UUID`. Keep the stream or MCP connection open. Send one JSON object per line. Request context with `{}` if none arrived.
+- By title, run `propolis agent "Question" --project DIR --agent NAME` and read the first reply. Use `--distinct` only for a different problem.
+- By root, replace the title with `--root UUID` and send `{}`. Collaborators can append `--agent NAME` to the returned `agentArgs`.
+- Keep the stream or MCP connection open. Send one JSON object per line on the CLI.
 
 ```jsonl
 {}
@@ -27,10 +28,10 @@ Use `scratch:true` for trial checks and runs. Follow `next` for pending jobs. Re
 
 ## Finish
 
-Formalize the original question on the root. Obtain an unconditional Lean proof or refutation. Save a rigorous Markdown proof. In persistent projects, add its ID as paper to finishRequest and return pdf and directory. Use Palomar only on request. Report any remaining gap.
+For [Palomar](docs/operations.md#palomar) only, check `palomar.supported` in `propolis doctor --project DIR` before Lean setup. Use a compatible toolchain (tested Lean 4.36.0) and matching dependencies. Confirm attribution and licensing, and report Comparator status.
 
-Run `propolis setup lean --project DIR` if needed. Check `formal` against the original definitions, assumptions and quantifiers. Keep variants separate. Save a named Lean proof targeting the root with `proves` or `refutes` and discharge every premise.
+Run `propolis setup lean --project DIR` if needed. Check `formal` against the original definitions, assumptions and quantifiers. Keep variants separate. Save an unconditional named Lean proof targeting the original root with `proves` or `refutes`. Report gaps.
 
-For the [standard package](docs/operations.md#publish-a-paper), add `"paper":"@4"` using the actual manuscript ID. For Lean alone, send the request unchanged. In memory, [certify and export](docs/operations.md#verify-a-result). For [Palomar](docs/operations.md#palomar), check `propolis doctor` before starting (tested Lean 4.36.0), confirm attribution and licensing, and report Comparator status.
+Save a rigorous written proof in Markdown. For the [standard package](docs/operations.md#publish-a-paper), add its ID as `paper` to `finishRequest` or send `finalize` with proof ID, revision and `paper`. Return `pdf` and `directory`. Use Palomar only on request. Omit `paper` for Lean alone. In memory, [certify and export](docs/operations.md#verify-a-result).
 
 See [operations](docs/operations.md) for collaboration, review and recovery. Respect a closed viewer and update only on request. For source changes, follow [CONTRIBUTING.md](CONTRIBUTING.md).

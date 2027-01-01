@@ -4,6 +4,7 @@ use std::env;
 
 /// Inspect an installed toolchain and project without starting the service.
 pub fn diagnose(project: &Path) -> Result<Value> {
+    let location = serde_json::to_value(project)?;
     let mut findings = Vec::new();
     let mut issue = |code: &str, detail: String, fix: &str| {
         findings.push(json!({"code":code,"detail":detail,"action":fix}))
@@ -19,6 +20,7 @@ pub fn diagnose(project: &Path) -> Result<Value> {
         }
     };
     let executable = env::current_exe()?.canonicalize()?;
+    let binary = serde_json::to_value(&executable)?;
     let mut binaries = std::collections::BTreeSet::new();
     for dir in
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|d| d.is_absolute())
@@ -45,7 +47,7 @@ pub fn diagnose(project: &Path) -> Result<Value> {
         );
     }
     let home = project.join(".propolis");
-    let dir = if home.exists() {
+    let dir = if crate::local::directory(&home).unwrap_or(false) {
         home.as_path()
     } else {
         project
@@ -72,6 +74,14 @@ pub fn diagnose(project: &Path) -> Result<Value> {
             "Review dependency pins and run lake build in the trusted project.",
         );
     }
+    let database = Store::check_layout(project).unwrap_or_else(|e| {
+        issue(
+            "database",
+            format!("{e:#}"),
+            "Keep the project intact. Check the Propolis version and verify a copy before editing.",
+        );
+        false
+    });
     let service = transport::service_running(project).unwrap_or_else(|e| {
         issue(
             "service",
@@ -81,7 +91,7 @@ pub fn diagnose(project: &Path) -> Result<Value> {
         false
     });
     // The lease proves ownership even when reading the catalog fails.
-    let readable = service && transport::observe(project, json!({"op":"list"}))
+    let readable = service && transport::observe(project, json!({"op":"list","limit":1}))
         .map(|_| true)
         .unwrap_or_else(|e| {
             issue("catalog", format!("{e:#}"), "Check the service connection and run propolis verify on the project before editing.");
@@ -96,8 +106,8 @@ pub fn diagnose(project: &Path) -> Result<Value> {
         None
     });
     Ok(
-        json!({"palomar":palomar,"propolis":env!("CARGO_PKG_VERSION"),"project":project,"toolchain":toolchain,"executable":executable,
-        "database":project.join(DB).is_file(),"environment":environment,"runtimes":crate::experiment::runtimes(),
+        json!({"palomar":palomar,"propolis":env!("CARGO_PKG_VERSION"),"project":location,"toolchain":toolchain,"executable":binary,
+        "database":database,"environment":environment,"runtimes":crate::experiment::runtimes(),
         "externalImports":lean::EXTERNAL_IMPORTS,"leanChecked":false,"leanVersion":compiler["leanVersion"],"serviceRunning":service,"catalogReadable":readable,"findings":findings}),
     )
 }

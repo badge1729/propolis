@@ -1,6 +1,10 @@
 //! Convert a pinned dependency graph into a single reproducible job.
 //! Conditional proofs prove an implication. Open premises never become axioms.
-use crate::{Kind, Record, lean, model::Graph, store::Store};
+use crate::{
+    Kind, Record, lean,
+    model::Graph,
+    store::{InputSize, Store, check_entry_size},
+};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::Value;
@@ -21,11 +25,14 @@ impl Record {
         let link = self.target().context("Expected a proof")?;
         let mut target = String::new();
         for p in self.refs("requires") {
+            let premise = formal(p)?;
+            check_entry_size(target.len() + premise.as_ref().len())?;
             target.push_str("(\n");
-            target.push_str(formal(p)?.as_ref());
+            target.push_str(premise.as_ref());
             target.push_str("\n) →\n");
         }
         let goal = formal(link)?;
+        check_entry_size(target.len() + goal.as_ref().len())?;
         if link.rel == "refutes" {
             target.push_str("¬ (\n");
             target.push_str(goal.as_ref());
@@ -54,11 +61,23 @@ pub(crate) struct Plan<'a> {
     pub palomar: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare_to: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub references: Vec<HelperTarget>,
 }
 
 impl<'a> Plan<'a> {
+    /// Compare borrowed inputs before serialization. The draft itself may change.
+    pub fn matches_proof(&self, prior: &lean::Submission<'_>) -> bool {
+        let Task::Lean {
+            subject: Subject::Proof { theorem, .. },
+            definitions,
+            helpers,
+            ..
+        } = &self.task
+        else {
+            return false;
+        };
+        prior.matches_inputs(&theorem.target, &theorem.modules, definitions, helpers)
+    }
+
     pub fn mode(&self) -> Option<lean::Mode> {
         match self.task {
             Task::Lean { mode, .. } => Some(mode),
@@ -81,7 +100,6 @@ impl<'a> Plan<'a> {
             pin: false,
             palomar: false,
             compare_to: None,
-            references: Vec::new(),
         }
     }
 }
@@ -95,6 +113,8 @@ enum Task<'a> {
         mode: lean::Mode,
         definitions: Vec<SourcePin>,
         helpers: Vec<SourcePin>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        references: Vec<HelperTarget>,
     },
     Program {
         language: &'a str,
@@ -136,11 +156,96 @@ struct ProgramInput {
     content: String,
     formal: String,
     scope: String,
-    result: Value,
+    result: Option<crate::store::WorkerResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     witness: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_scope: Option<String>,
+}
+
+impl ProgramInput {
+    /// Execution and historical verification use the same pinned snapshot.
+    fn capture(
+        db: &Store,
+        parent: &Record,
+        link: &crate::Link,
+        witness: Option<&Value>,
+        scope: &str,
+    ) -> Result<Self> {
+        ensure!(
+            parent.version == link.version,
+            "Experiment input version mismatch"
+        );
+        let result = if parent.kind() == Kind::Program {
+            let mut job = db.latest_result(parent)?.context("Missing input job")?;
+            ensure!(
+                job.program_finished(),
+                "Experiment {} has no completed result",
+                link.id
+            );
+            Some(job.take_result()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            root: parent.root.clone(),
+            id: parent.id.clone(),
+            revision: parent.revision,
+            version: parent.version,
+            kind: parent.kind().as_str(),
+            content: parent.effective_content().to_owned(),
+            formal: parent.formal().to_owned(),
+            scope: parent.scope.clone(),
+            result,
+            witness: witness.cloned(),
+            test_scope: witness.map(|_| scope.to_owned()),
+        })
+    }
+}
+
+impl crate::store::Job {
+    pub(crate) fn validate_program_inputs(
+        &self,
+        db: &Store,
+        record: Option<&Record>,
+        inputs: &[Value],
+    ) -> Result<()> {
+        let scope = self
+            .request
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        ensure!(
+            self.scratch == self.pins.is_some()
+                && self.scratch == (self.request["scratch"] == true)
+                && self.scoped != scope.is_empty()
+                && self.timeout_ms == self.request["timeoutMs"].as_u64(),
+            "Inconsistent program metadata"
+        );
+        // Scratch runs have no subject revision. Their ordered pins live on the job.
+        let mut pins = record.into_iter().flat_map(|r| r.refs("input")).chain(
+            self.pins
+                .iter()
+                .flatten()
+                .map(|p| &p.link)
+                .filter(|l| l.rel == "input"),
+        );
+        for (i, input) in inputs.iter().enumerate() {
+            let pin = pins.next().context("Unexpected program input")?;
+            let parent = db.record(&self.root, &pin.id, pin.revision)?;
+            let witness = input.get("witness").filter(|_| i == 0);
+            let expected = ProgramInput::capture(db, &parent, pin, witness, scope)?;
+            ensure!(
+                (witness.is_none() || parent.is_goal() && !scope.is_empty())
+                    && *input == serde_json::to_value(expected)?,
+                "Program input differs from {} revision {}",
+                pin.id,
+                pin.revision
+            );
+        }
+        ensure!(pins.next().is_none(), "Missing program input");
+        Ok(())
+    }
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -158,6 +263,16 @@ struct SourcePin {
     revision: i64,
     version: i64,
     content: String,
+}
+
+impl PartialEq<SourcePin> for lean::Dependency<'_> {
+    fn eq(&self, pin: &SourcePin) -> bool {
+        self.id == pin.id
+            && self.root == Some(pin.root.as_str())
+            && i64::try_from(self.revision).ok() == Some(pin.revision)
+            && self.version.and_then(|v| i64::try_from(v).ok()) == Some(pin.version)
+            && self.content == pin.content
+    }
 }
 
 impl Record {
@@ -343,18 +458,21 @@ impl Graph {
         groups
     }
 
-    pub(crate) fn references(&self, chain: &[&Record]) -> Result<Vec<HelperTarget>> {
+    fn references(&self, chain: &[&Record], size: &mut InputSize) -> Result<Vec<HelperTarget>> {
         let mut refs = Vec::with_capacity(chain.len());
         for proof in chain {
             let mut theorem = self.statement(self.current(&proof.id)?)?;
             theorem.draft = "sorry";
             let challenge = theorem.source()?;
-            refs.push(HelperTarget {
-                id: proof.id.clone(),
-                name: theorem.name,
-                target: theorem.target,
-                challenge,
-            });
+            size.push(
+                &mut refs,
+                HelperTarget {
+                    id: proof.id.clone(),
+                    name: theorem.name,
+                    target: theorem.target,
+                    challenge,
+                },
+            )?;
         }
         Ok(refs)
     }
@@ -364,6 +482,7 @@ impl Graph {
         db: &Store,
         r: &Record,
         visited: &mut HashMap<String, i64>,
+        size: &mut InputSize,
         out: &mut Vec<SourcePin>,
     ) -> Result<()> {
         // Visit each declaration after its ordered inputs. Keep the current
@@ -411,13 +530,16 @@ impl Graph {
                     Kind::Proof => self.statement(node)?.source()?,
                     _ => anyhow::bail!("Non-Lean dependency {}", node.id),
                 };
-                out.push(SourcePin {
-                    root: node.root.clone(),
-                    id: node.id.clone(),
-                    revision: node.revision,
-                    version: node.version,
-                    content: source,
-                });
+                size.push(
+                    out,
+                    SourcePin {
+                        root: node.root.clone(),
+                        id: node.id.clone(),
+                        revision: node.revision,
+                        version: node.version,
+                        content: source,
+                    },
+                )?;
             }
             stack.pop();
         }
@@ -435,6 +557,7 @@ impl Graph {
             anyhow::bail!("Only a program can run");
         };
         let mut inputs = Vec::new();
+        let mut size = InputSize::default();
         for link in r.refs("input") {
             // Only read the pinned parent and its result. No other proof,
             // job or graph projection participates in program input.
@@ -446,35 +569,11 @@ impl Graph {
                 snapshot = db.record(&r.root, &link.id, link.revision)?;
                 &snapshot
             };
-            ensure!(
-                parent.version == link.version,
-                "Experiment input version mismatch"
-            );
-            let result = if parent.kind() == Kind::Program {
-                let mut job = db.latest_result(parent)?.context("Missing input job")?;
-                ensure!(
-                    job.program_finished(),
-                    "Experiment {} has no completed result",
-                    link.id
-                );
-                job.take_result()?.into_wire()
-            } else {
-                Value::Null
-            };
             let witness = witness.as_ref().filter(|_| inputs.is_empty());
-            inputs.push(ProgramInput {
-                root: r.root.clone(),
-                id: link.id.clone(),
-                revision: link.revision,
-                version: link.version,
-                kind: parent.kind().as_str(),
-                content: parent.effective_content().to_owned(),
-                formal: parent.formal().to_owned(),
-                scope: parent.scope.clone(),
-                result,
-                witness: witness.cloned(),
-                test_scope: witness.map(|_| r.scope.clone()),
-            });
+            size.push(
+                &mut inputs,
+                ProgramInput::capture(db, parent, link, witness, &r.scope)?,
+            )?;
         }
         Ok(Plan::new(
             Task::Program {
@@ -495,9 +594,21 @@ impl Graph {
         timeout_ms: Option<u64>,
         mode: lean::Mode,
     ) -> Result<Plan<'a>> {
+        self.plan_with_references(db, r, timeout_ms, mode, &[])
+    }
+
+    pub(crate) fn plan_with_references<'a>(
+        &self,
+        db: &Store,
+        r: &'a Record,
+        timeout_ms: Option<u64>,
+        mode: lean::Mode,
+        chain: &[&Record],
+    ) -> Result<Plan<'a>> {
         let mut visited = HashMap::new();
+        let mut size = InputSize::default();
         let mut include = |record: &Record, sources: &mut Vec<SourcePin>| {
-            self.donors(db, record, &mut visited, sources)
+            self.donors(db, record, &mut visited, &mut size, sources)
         };
         let mut defs = vec![];
         let mut helpers = vec![];
@@ -541,6 +652,7 @@ impl Graph {
                 mode,
                 definitions: defs,
                 helpers,
+                references: self.references(chain, &mut size)?,
             },
             timeout_ms,
         ))
@@ -631,6 +743,10 @@ mod tests {
         assert!(plan.get("timeoutMs").is_none());
         let timed = graph.plan(&db, &last, Some(50), lean::Mode::Check)?;
         assert_eq!(timed.timeout_ms, Some(50));
+        let mut prior: lean::Submission<'_> = serde::Deserialize::deserialize(&plan)?;
+        assert!(timed.matches_proof(&prior));
+        prior.helpers[2047].revision += 1;
+        assert!(!timed.matches_proof(&prior));
         let helpers = plan["helpers"].as_array().unwrap();
         assert_eq!(helpers.len(), 2048);
         for (index, helper) in helpers.iter().enumerate() {

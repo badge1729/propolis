@@ -3,63 +3,61 @@ use std::{fs, path::Path};
 use tempfile::tempdir;
 
 fn fixtures(values: &[Value]) -> Result<Vec<ViewRecord>> {
+    let root = values
+        .iter()
+        .find(|r| r["kind"] == "problem")
+        .map_or("root", |r| text(r, "id"));
     values
         .iter()
         .map(|data| {
             let kind = Kind::parse(text(data, "kind"))?;
-            let state = match text(data, "status") {
-                _ if data["stale"] == true => State::Stale,
-                "open" => State::Open,
-                "conditional" => State::Conditional,
-                "stale" => State::Stale,
-                "pending" | "queued" | "running" | "starting" | "checking" => State::Active,
-                "replayed" => State::Replayed,
-                "refuted" => State::Refuted,
-                "checked" => State::Checked,
-                _ if crate::reading::program_finished(&data["status"]) => State::Finished,
-                "saved"
-                    if kind == Kind::Program
-                        && crate::reading::program_finished(&data["result"]["status"]) =>
-                {
-                    State::Finished
-                }
-                "saved" => State::Saved,
-                "repair" | "error" | "failed" | "conflict" | "blocked" | "interrupted"
-                | "cancelled" | "timeout" | "limited" => State::NeedsAttention,
-                _ => State::Other,
+            let status = &data["status"];
+            let state = if data["stale"] == true || status == "stale" {
+                State::Stale
+            } else if status == "conflict" {
+                State::Conflict
+            } else if status == "pending" {
+                State::Active(crate::store::Phase::Queued)
+            } else if status == "open" {
+                State::Open
+            } else if let Ok(verdict) = serde_json::from_value(status.clone()) {
+                State::Verdict(verdict)
+            } else if let Ok(outcome) = serde_json::from_value(status.clone()) {
+                State::Completed(outcome)
+            } else if let Ok(phase) = serde_json::from_value(status.clone()) {
+                State::Active(phase)
+            } else {
+                State::initial(kind)
             };
 
+            let mut data = data.clone();
+            let fields = data.as_object_mut().unwrap();
+            fields.entry("root").or_insert(json!(root));
+            fields.entry("revision").or_insert(json!(1));
+            fields.entry("version").or_insert(json!(1));
+            if let Some(pins) = data.get_mut("links").and_then(Value::as_array_mut) {
+                for pin in pins {
+                    let pin = pin.as_object_mut().unwrap();
+                    pin.entry("revision").or_insert(json!(1));
+                    pin.entry("version").or_insert(json!(1));
+                }
+            }
+            if let Some(result) = data.get_mut("result").and_then(Value::as_object_mut) {
+                result.entry("status").or_insert(json!("finished"));
+            }
+            let record: crate::Record = serde_json::from_value(data.clone())?;
             let mut facts: crate::model::Facts = serde_json::from_value(data.clone())?;
+            facts.state = state;
             if let Some(id) = data["job"]["id"].as_str()
                 && let Ok(phase) =
                     serde_json::from_value::<crate::store::Phase>(data["job"]["status"].clone())
             {
                 facts.job = Some(serde_json::from_value(json!({
-                    "id":id,"status":phase,"root":facts.root,"subject":facts.id,
+                    "id":id,"status":phase,"root":record.root,"subject":record.id,
                     "version":1,"revision":1,"lane":if kind==Kind::Program{"program"}else{"lean"}
                 }))?);
             }
-            facts.has_witness = !data["witness"].is_null();
-            facts.warning = !text(&data["result"], "warning").is_empty();
-            facts.validation_failed = matches!(
-                text(data, "validation"),
-                "repair"
-                    | "failed"
-                    | "error"
-                    | "limited"
-                    | "cancelled"
-                    | "interrupted"
-                    | "timeout"
-                    | "blocked"
-            );
-            let mut fields = crate::model::Fields::default();
-            fields.fixture = Some(data.clone());
-            Ok(ViewRecord {
-                facts,
-                kind,
-                state,
-                fields,
-            })
+            Ok(ViewRecord { record, facts })
         })
         .collect()
 }
@@ -68,7 +66,7 @@ fn query(project: &Path, q: &Value, records: &[Value], events: &[Value]) -> Resu
     let request: Query = serde_json::from_value(q.clone())?;
     if matches!(request.op, Op::Search | Op::Library) {
         let mut search = Search::new(&request)?;
-        search.scan(records, |_| Ok(()))?;
+        search.scan(records, None, |_| Ok(None))?;
         return Ok(search.finish(project));
     }
     let events = events
@@ -228,6 +226,11 @@ fn only_explicit_counterexamples_are_flagged_and_warnings_remain_visible() -> Re
     let q = json!({"op":"context","root":"root","id":"@2"});
     let proof = query(Path::new("."), &q, &records, &[])?;
     assert_eq!(proof["negativeFindings"][0]["id"], "@8");
+    records[8]["tag"] = json!("boundary");
+    let proof = query(Path::new("."), &q, &records, &[])?;
+    assert!(proof["negativeFindings"].is_null());
+    assert!(array(&proof, "experiments").iter().any(|r| r["id"] == "@8"));
+    records[8]["tag"] = json!("counterexample");
     records[8]["links"][0]["version"] = json!(2);
     assert!(query(Path::new("."), &q, &records, &[])?["negativeFindings"].is_null());
     records[8]["links"] =
@@ -285,7 +288,7 @@ fn downstream_pages_cover_the_graph_and_guard_only_affected_rows() -> Result<()>
 #[test]
 fn dependency_impact_counts_each_consumer_once_and_excludes_frozen_inputs() -> Result<()> {
     let rows = [
-        json!({"id":"r","kind":"problem","links":[{"id":"@1","rel":"uses","pinned":true}]}),
+        json!({"id":"r","kind":"problem","formal":"True","links":[{"id":"@1","rel":"uses"}]}),
         json!({"id":"@1","kind":"definition","status":"checked"}),
         json!({"id":"@2","kind":"proof","status":"replayed","links":[{"id":"@1","rel":"uses"}]}),
         json!({"id":"@3","kind":"proof","status":"conditional","links":[{"id":"@1","rel":"uses"}]}),
@@ -455,11 +458,20 @@ fn independent_review_cannot_detach_a_result_from_its_scope() -> Result<()> {
     assert!(c["inputs"][0]["output"].is_null());
 
     rows[5]["scope"] = json!("x = 9");
+    rows[5]["witness"] = json!("9".repeat(4090));
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    assert_eq!(c["inputs"][0]["truncated"], true);
+    assert!(c["inputs"][0]["output"].is_null());
+
+    rows[5]["witness"] = json!({"x":9});
     let c = query(Path::new("."), &q, &rows, &[])?;
     assert_eq!(c["inputs"][0]["scope"], "x = 9");
     assert_eq!(c["inputs"][0]["witness"]["x"], 9);
     assert_eq!(c["inputs"][0]["output"], "example output");
     assert!(!c.to_string().contains("previous judgment"));
+    rows[5]["result"]["status"] = json!("interrupted");
+    let partial = query(Path::new("."), &q, &rows, &[])?;
+    assert!(partial["inputs"][0]["output"].is_null());
     Ok(())
 }
 
@@ -527,6 +539,14 @@ fn retesting_a_witness_requires_one_changed_claim_and_no_other_stale_inputs() ->
     rows[3]["version"] = json!(2);
     let c = query(Path::new("."), &q, &rows, &[])?;
     assert!(c["needsAttention"][0]["retestRequest"].is_null());
+
+    // Restoring a statement's original prose removes the claim to test.
+    rows[3]["version"] = json!(1);
+    rows[1] =
+        json!({"id":"@1","kind":"document","revision":3,"version":3,"content":"Original prose"});
+    let c = query(Path::new("."), &q, &rows, &[])?;
+    assert_eq!(c["needsAttention"][0]["id"], "@8");
+    assert!(c["needsAttention"][0]["retestRequest"].is_null());
     Ok(())
 }
 
@@ -535,7 +555,9 @@ fn context_never_overruns_a_character_budget() -> Result<()> {
     let mut records = example();
     for r in &mut records {
         for k in ["title", "content", "formal", "scope"] {
-            r[k] = json!("∀∃\n\t\u{1}💡".repeat(4000));
+            if k != "formal" || r.get(k).is_some() {
+                r[k] = json!("∀∃\n\t\u{1}💡".repeat(4000));
+            }
         }
     }
     for budget in [1024, 1500, 2191, 4096, 8192] {
@@ -668,6 +690,7 @@ fn only_fresh_replays_offer_an_export() -> Result<()> {
     let pending = query(Path::new("."), &q, &records, &[])?;
     assert!(pending["solutions"].is_null());
     records[8]["certified"] = json!(true);
+    records[8]["signatureTruncated"] = json!(true);
     records[8]["check"] = json!({"verification":{"freshReplay":true,"root":true}});
     let ready = query(Path::new("."), &q, &records, &[])?;
     assert_eq!(
@@ -788,6 +811,12 @@ fn source_search_ranks_names_and_signatures_ahead_of_mentions() -> Result<()> {
     assert_eq!(signature["hits"][0]["name"], "twice");
     assert_eq!(signature["hits"][0]["line"], 11);
     assert_eq!(find("nat -> nat")?["hits"][0]["name"], "twice");
+
+    // The path, line and name can all survive a changed proposition.
+    let path = dir.path().join("Local/Arithmetic.lean");
+    fs::write(&path, fs::read_to_string(&path)?.replace("b + a", "a + b"))?;
+    let changed = query(dir.path(), &first["pageRequest"], &[], &[])?;
+    assert_eq!(changed["status"], "changed");
     Ok(())
 }
 
@@ -842,21 +871,26 @@ fn cross_investigation_library_and_stale_search_never_issue_pins() -> Result<()>
 #[test]
 fn every_local_view_rejects_a_foreign_head_and_search_checks_expansion() -> Result<()> {
     let mut rows = example();
-    rows[2]["root"] = json!("other");
-    for op in ["context", "graph", "snapshot", "search"] {
-        let q = json!({"op":op,"root":"root","projectFiles":false});
-        assert!(query(Path::new("."), &q, &rows, &[]).is_err(), "{op}");
+    for root in ["other", ""] {
+        rows[2]["root"] = json!(root);
+        for op in ["context", "graph", "snapshot", "search"] {
+            let q = json!({"op":op,"root":"root","projectFiles":false});
+            assert!(query(Path::new("."), &q, &rows, &[]).is_err(), "{op}");
+        }
     }
     rows[2]["root"] = json!("root");
     rows[2]["preview"] = json!(true);
     let q = serde_json::from_value(json!({"op":"search","root":"root","query":"intro"}))?;
-    for key in ["root", "id", "version", "revision", "status"] {
-        let result = Search::new(&q)?.scan(fixtures(&rows)?, |summary| {
-            summary.fields.fixture.as_mut().unwrap()[key] = json!("different");
-            Ok(())
-        });
-        assert!(result.is_err(), "accepted a changed {key}");
-    }
+    let result = Search::new(&q)?.scan(fixtures(&rows)?, None, |row| {
+        assert_eq!(row.id(), "@2");
+        Ok(Some(crate::model::Detail {
+            body: Kind::Definition.into(),
+            content: String::new(),
+            signature: None,
+            result: None,
+        }))
+    });
+    assert!(result.is_err(), "accepted a changed kind");
     Ok(())
 }
 
@@ -888,21 +922,24 @@ fn pending_jobs_have_one_classification_across_views() -> Result<()> {
 
 #[test]
 fn rendering_cannot_change_identity_dependencies_or_evidence() -> Result<()> {
-    let rows = fixtures(&example())?;
-    let mut rendered = example();
+    let mut rows = fixtures(&example())?;
     let q = serde_json::from_value(json!({"op":"snapshot","root":"root"}))?;
-    // Simulate a presentation layer replacing labels or hiding pin details.
-    rendered[2] = json!({"id":"elsewhere","kind":"statement","status":"replayed",
-        "certified":true,"links":[]});
-    rendered[1]["version"] = 99.into();
-    let index = Index::new(&q, &rows, &rendered)?;
+    // Opaque worker diagnostics cannot replace the selected identity or pins.
+    rows[2].facts.check = Some(
+        json!({"id":"elsewhere","kind":"statement","status":"replayed",
+        "certified":true,"links":[]}),
+    );
+    rows[1].facts.trace = Some(json!({"version":99}));
+    let index = Index::new(&q, &rows, None)?;
     let proof = index.by_id["@2"];
+    assert_eq!(proof.card()["status"], "conditional");
+    assert_eq!(proof.card()["id"], "@2");
     assert!(!proof.checked());
     assert_ne!(proof.facts.certified, Some(true));
     assert_eq!(proof.links().len(), 2);
     assert_eq!(index.direct_count(index.by_id["@1"]), 1);
     assert!(matches!(
-        index.target(&proof.links()[1]),
+        index.target(proof, &proof.links()[1]),
         Target::Current(_)
     ));
     Ok(())

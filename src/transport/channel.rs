@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{
     io::{self, Read, Write},
     path::Path,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -17,10 +18,11 @@ const BUFFER: usize = 64 * 1024;
 #[cfg(unix)]
 mod local {
     use super::*;
+    use crate::transport::require_private;
     use std::{
         fs,
         os::unix::{
-            fs::{DirBuilderExt, MetadataExt},
+            fs::DirBuilderExt,
             net::{UnixListener, UnixStream},
         },
     };
@@ -34,20 +36,17 @@ mod local {
     }
     pub fn cleanup(inbox: &Path) {
         let dir = directory(inbox);
-        if private(&dir).is_ok() {
+        if require_private(&dir).is_ok() {
             let _ = fs::remove_file(dir.join("s"));
             let _ = fs::remove_dir(dir);
         }
     }
-    fn private(dir: &Path) -> Result<()> {
-        let m = fs::symlink_metadata(dir)?;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        ensure!(
-            m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0,
-            "Unsafe service directory"
-        );
-        Ok(())
+    // Give active handlers a chance to release descriptors. Retiring the
+    // whole workspace on a temporary accept failure would cancel their jobs.
+    fn retry_accept(error: &io::Error) -> bool {
+        pending(error)
+            || error.kind() == io::ErrorKind::ConnectionAborted
+            || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
     }
     pub struct Listener(UnixListener);
     impl Listener {
@@ -64,17 +63,90 @@ mod local {
                     s.set_nonblocking(true)?;
                     Ok(Some(s))
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) if retry_accept(&e) => Ok(None),
                 Err(e) => Err(e.into()),
             }
         }
     }
-    pub fn connect(inbox: &Path, _: Instant) -> Result<Stream> {
+    pub fn connect(inbox: &Path, until: Instant) -> Result<Stream> {
+        use rustix::{
+            event::{PollFd, PollFlags, poll},
+            io::Errno,
+            net::{self, AddressFamily, SocketAddrUnix, SocketType},
+        };
         let dir = directory(inbox);
-        private(&dir)?;
-        let s = UnixStream::connect(dir.join("s"))?;
-        s.set_nonblocking(true)?;
-        Ok(s)
+        require_private(&dir)?;
+        let addr = SocketAddrUnix::new(dir.join("s"))?;
+        // A full accept queue can block even the initial connect. No request
+        // bytes are sent until the connection succeeds within its deadline.
+        loop {
+            ensure!(
+                Instant::now() < until,
+                "Timed out connecting to project service"
+            );
+            #[cfg(target_os = "linux")]
+            let fd = net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK,
+                None,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            let fd = {
+                let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+                rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                rustix::io::ioctl_fionbio(&fd, true)?;
+                fd
+            };
+            match net::connect(&fd, &addr) {
+                Ok(()) => return Ok(fd.into()),
+                Err(Errno::AGAIN) => thread::sleep(Duration::from_millis(2)),
+                Err(Errno::INPROGRESS) => {
+                    let timeout = until.saturating_duration_since(Instant::now()).try_into()?;
+                    let mut poll_fd = [PollFd::new(&fd, PollFlags::OUT)];
+                    ensure!(
+                        poll(&mut poll_fd, Some(&timeout))? > 0,
+                        "Timed out connecting to project service"
+                    );
+                    net::sockopt::socket_error(&fd)??;
+                    return Ok(fd.into());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn transient_accept_failures_pause_admission() {
+        for code in [libc::EINTR, libc::ECONNABORTED, libc::EMFILE, libc::ENFILE] {
+            assert!(retry_accept(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!retry_accept(&io::Error::from_raw_os_error(libc::EBADF)));
+    }
+
+    #[test]
+    fn a_redirected_owner_is_not_a_missing_lease() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let owner = dir.path().join("owner");
+        assert!(!crate::transport::locked(&owner)?);
+        std::os::unix::fs::symlink("missing", &owner)?;
+        assert!(crate::transport::locked(&owner).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_socket_queue_respects_the_connect_deadline() -> Result<()> {
+        let inbox = std::path::PathBuf::from(uuid::Uuid::new_v4().to_string());
+        let mut listener = Listener::bind(&inbox)?;
+        rustix::net::listen(&listener.0, 0)?;
+        let _first = connect(&inbox, Instant::now() + STARTUP)?;
+        let blocked = connect(&inbox, Instant::now() + Duration::from_millis(25));
+        assert!(blocked.unwrap_err().to_string().contains("Timed out"));
+        assert!(listener.accept()?.is_some());
+        let _next = connect(&inbox, Instant::now() + STARTUP)?;
+        cleanup(&inbox);
+        Ok(())
     }
 }
 
@@ -148,6 +220,7 @@ mod local {
     pub struct Listener {
         name: Vec<u16>,
         next: File,
+        pub(super) closing: Vec<(Arc<File>, Instant)>,
     }
     impl Listener {
         pub fn bind(inbox: &Path) -> Result<Self> {
@@ -155,9 +228,12 @@ mod local {
             Ok(Self {
                 next: pipe(&name, true)?,
                 name,
+                closing: Vec::new(),
             })
         }
         pub fn accept(&mut self) -> Result<Option<File>> {
+            self.closing
+                .retain(|(pipe, until)| Instant::now() < *until && !closed(pipe));
             // SAFETY: This is a synchronous handle in nonblocking pipe mode.
             if unsafe { ConnectNamedPipe(self.next.as_raw_handle(), std::ptr::null_mut()) } == 0 {
                 let err = io::Error::last_os_error();
@@ -251,6 +327,25 @@ mod local {
 pub(super) use local::cleanup;
 pub(super) use local::{Listener, Stream};
 
+impl Listener {
+    // Only short control replies on fresh, nonblocking streams. The admission
+    // loop must never wait for a client to read or close its end. Windows
+    // requires keeping the server handle alive until the reply is consumed.
+    pub(super) fn respond(&mut self, stream: Arc<Stream>, reply: Value) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.closing.len() >= super::MAX_CLIENTS {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let bytes = serde_json::to_vec(&reply)?;
+        let mut writer = &*stream;
+        writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        writer.write_all(&bytes)?;
+        #[cfg(windows)]
+        self.closing.push((stream, Instant::now() + STARTUP));
+        Ok(())
+    }
+}
+
 fn pending(e: &io::Error) -> bool {
     #[cfg(windows)]
     if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
@@ -271,9 +366,15 @@ pub(super) fn closed(mut s: &Stream) -> bool {
     !matches!(s.read(&mut [0]),Err(e) if pending(&e))
 }
 
-fn send(mut stream: &Stream, bytes: &[u8], until: Instant) -> Result<()> {
+fn send(
+    mut stream: impl Write,
+    bytes: &[u8],
+    until: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
     for mut rest in [&(bytes.len() as u32).to_be_bytes()[..], bytes] {
         while !rest.is_empty() {
+            ensure!(!cancelled(), "Call cancelled before dispatch");
             ensure!(Instant::now() < until, "Timed out sending service frame");
             match stream.write(&rest[..rest.len().min(BUFFER / 2)]) {
                 Ok(0) => thread::sleep(Duration::from_millis(1)),
@@ -292,7 +393,17 @@ pub(super) struct Frame {
     size: Option<usize>,
 }
 impl Frame {
-    pub fn receive(&mut self, mut s: &Stream, limit: usize) -> Result<Option<Value>> {
+    pub fn receive(&mut self, s: &Stream, limit: usize) -> Result<Option<Value>> {
+        self.receive_when(s, limit, |_| true)
+    }
+
+    // Leave only the header buffered until the server can admit this body.
+    pub fn receive_when(
+        &mut self,
+        mut s: &Stream,
+        limit: usize,
+        mut admit: impl FnMut(usize) -> bool,
+    ) -> Result<Option<Value>> {
         let mut buf = [0; BUFFER];
         loop {
             let needed = self.size.unwrap_or(4) - self.bytes.len();
@@ -302,7 +413,11 @@ impl Frame {
                 }
                 let size = u32::from_be_bytes(self.bytes[..].try_into()?) as usize;
                 ensure!(size > 0 && size <= limit, "Invalid service frame length");
+                if !admit(size) {
+                    return Ok(None);
+                }
                 self.bytes.clear();
+                self.bytes.try_reserve_exact(size)?;
                 self.size = Some(size);
                 continue;
             }
@@ -323,13 +438,29 @@ impl Frame {
 
 pub(super) fn reply(stream: &Stream, bytes: &[u8]) -> Result<()> {
     let until = Instant::now() + STARTUP;
-    send(stream, bytes, until)?;
+    send(stream, bytes, until, || false)?;
     // Windows discards buffered pipe bytes when the last server handle closes.
     #[cfg(windows)]
     while !closed(stream) && Instant::now() < until {
         thread::sleep(Duration::from_millis(1))
     }
     Ok(())
+}
+
+// A reply can legitimately take longer than the execution timeout, or
+// finish earlier with a pending job. Match the workspace wait contract.
+fn reply_budget(request: &Value) -> Duration {
+    let wait_ms = match request["op"].as_str() {
+        Some("finalize") => {
+            crate::certification_wait_ms(request["timeoutMs"].as_u64()) + crate::PACKAGE_MS
+        }
+        Some("events") => request["waitMs"].as_u64().unwrap_or(0).min(60_000),
+        Some("job") if request["wait"] != true => 0,
+        _ if request["wait"] == false => 0,
+        _ => request["waitMs"].as_u64().unwrap_or(crate::JOB_WAIT_MS),
+    };
+    // Leave independent allowances for dispatch and returning the frame.
+    STARTUP * 2 + Duration::from_millis(wait_ms)
 }
 
 pub(super) fn exchange(
@@ -339,10 +470,10 @@ pub(super) fn exchange(
     cancelled: impl Fn() -> bool,
 ) -> Result<Value> {
     #[cfg(windows)]
-    let _lease = if packet["observe"] == true {
-        None
-    } else {
+    let _lease = if matches!(super::activity(&packet), super::Activity::Work) {
         super::lifetime::enter(inbox)?
+    } else {
+        None
     };
     let bytes = serde_json::to_vec(&packet)?;
     ensure!(
@@ -350,14 +481,18 @@ pub(super) fn exchange(
         "Message exceeds {MAX_REQUEST} bytes"
     );
     let start = Instant::now();
-    let until = start + timeout.unwrap_or(STARTUP).min(STARTUP);
+    let timeout = timeout.unwrap_or_else(|| reply_budget(&packet["request"]));
+    let until = start + timeout.min(STARTUP);
     let stream = local::connect(inbox, until)?;
     ensure!(
         super::locked(&inbox.join("owner"))?,
         "Service stopped before dispatch"
     );
-    ensure!(!cancelled(), "Call cancelled before dispatch");
-    send(&stream, &bytes, until)?;
+    send(&stream, &bytes, until, &cancelled)?;
+    // Long-running checks only need the reply. Release both request copies.
+    #[cfg(windows)]
+    let stopping = packet["stop"] == true || packet["update"] == "drain";
+    drop((bytes, packet));
     let mut frame = Frame::default();
     let mut response = loop {
         if let Some(reply) = frame
@@ -368,8 +503,8 @@ pub(super) fn exchange(
         }
         ensure!(!cancelled(), "Call cancelled");
         ensure!(
-            timeout.is_none_or(|t| start.elapsed() < t),
-            "Timed out waiting for project service"
+            start.elapsed() < timeout,
+            "Timed out waiting for project service. Check history and jobs before retrying an edit."
         );
         thread::sleep(Duration::from_millis(
             if frame.size.is_some() || start.elapsed().as_millis() < 100 {
@@ -380,9 +515,7 @@ pub(super) fn exchange(
         ));
     };
     #[cfg(windows)]
-    if (packet["stop"] == true || packet["update"] == "drain")
-        && response["answer"]["status"] == "stopped"
-    {
+    if stopping && response["answer"]["status"] == "stopped" {
         local::finish_stop(stream)?;
     } else {
         drop(stream);
@@ -397,4 +530,51 @@ pub(super) fn exchange(
 #[cfg(test)]
 pub(super) fn test_connect(path: &Path) -> Result<Stream> {
     local::connect(path, Instant::now() + STARTUP)
+}
+
+#[test]
+fn a_cancelled_upload_never_finishes_its_frame() {
+    let mut wire = Vec::new();
+    let started = std::cell::Cell::new(false);
+    let error = send(&mut wire, b"{}", Instant::now() + STARTUP, || {
+        started.replace(true)
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("cancelled before dispatch"));
+    assert_eq!(wire, 2_u32.to_be_bytes());
+}
+
+#[test]
+fn reply_deadline_preserves_long_waits_and_bounds_ordinary_calls() {
+    use serde_json::json;
+    let allowance = STARTUP * 2;
+    assert_eq!(
+        reply_budget(&json!({})),
+        allowance + Duration::from_millis(crate::JOB_WAIT_MS)
+    );
+    assert_eq!(
+        reply_budget(&json!({"op":"events","waitMs":u64::MAX})),
+        allowance + Duration::from_secs(60)
+    );
+    assert_eq!(
+        reply_budget(&json!({"op":"job","wait":true,"waitMs":u64::MAX})),
+        allowance + Duration::from_millis(u64::MAX)
+    );
+    assert_eq!(
+        reply_budget(&json!({"op":"check","wait":false,"waitMs":u64::MAX})),
+        allowance
+    );
+    let normal = reply_budget(&json!({"op":"finalize","waitMs":0}));
+    assert_eq!(
+        normal,
+        allowance + Duration::from_secs(3600) + Duration::from_millis(crate::PACKAGE_MS)
+    );
+    assert_eq!(
+        reply_budget(&json!({"op":"finalize","timeoutMs":7_200_000})),
+        normal + Duration::from_secs(7200)
+    );
+    assert_eq!(
+        reply_budget(&json!({"op":"finalize","timeoutMs":u64::MAX})),
+        normal + Duration::from_millis(crate::lean::MAX_TIME)
+    );
 }

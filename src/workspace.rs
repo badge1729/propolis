@@ -2,7 +2,7 @@
 //! participates in selecting an investigation or committing a change.
 use crate::{
     protocol::{self, Command, Op},
-    store::Store,
+    store::{Lane, Store},
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -28,7 +28,7 @@ struct State {
     db: Store,
     stopping: bool,
     running: HashMap<String, Arc<AtomicBool>>,
-    queue_errors: HashMap<String, String>,
+    queue_errors: HashMap<Lane, String>,
 }
 struct Shared {
     project: PathBuf,
@@ -56,6 +56,10 @@ impl State {
 }
 
 impl Shared {
+    fn fingerprint(&self, cancelled: &dyn Fn() -> bool) -> Result<String> {
+        self.observations.observe(&self.project, cancelled)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -65,20 +69,6 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         self.shutdown()
     }
-}
-
-fn select_root(roots: &[String], root: Option<&str>) -> Result<String> {
-    if let Some(id) = root {
-        ensure!(
-            roots.iter().any(|r| r == id),
-            "Unknown investigation. Use list."
-        );
-        return Ok(id.into());
-    }
-    let [root] = roots else {
-        anyhow::bail!("Select an investigation with root, using list");
-    };
-    Ok(root.clone())
 }
 
 impl Workspace {
@@ -109,10 +99,10 @@ impl Workspace {
             shared,
             workers: Mutex::new(vec![]),
         };
-        for lane in ["lean", "program", "program"] {
+        for lane in [Lane::Lean, Lane::Program, Lane::Program] {
             let shared = workspace.shared.clone();
             let thread = thread::Builder::new()
-                .name(lane.into())
+                .name(lane.name().into())
                 .spawn(move || shared.worker(lane))?;
             workspace
                 .workers
@@ -162,6 +152,7 @@ impl Workspace {
         match protocol::decode(request)? {
             Command::Answer(value) => Ok(value),
             Command::Query(query) => self.query(query, &cancelled),
+            Command::Search(query, sources) => self.search(query, sources, &cancelled),
             Command::Open {
                 agent,
                 seed,

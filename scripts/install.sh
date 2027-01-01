@@ -53,13 +53,14 @@ exe=$directory/propolis
 if [ -L "$exe" ] || { [ -e "$exe" ] && [ ! -f "$exe" ]; }; then
     fail "Refusing to replace a link or directory at $exe."
 fi
-staged=$(mktemp "$directory/.propolis.XXXXXXXX")
-trap 'rm -f "$staged"' EXIT
+stage=$(mktemp -d "$directory/.propolis.XXXXXXXX")
+staged=$stage/propolis
+trap 'rm -f "$staged"; rmdir "$stage"' EXIT
 trap 'exit 1' INT TERM HUP
 fetch -o "$staged" "$url/SHA256SUMS"
 expected=$(awk -v name="$asset" 'substr($0,65)=="  "name {print substr($0,1,64)}' "$staged")
 [ "${#expected}" = 64 ] || fail "Expected one SHA256SUMS entry for $asset."
-if [ -f "$exe" ]; then
+if [ ! -L "$exe" ] && [ -f "$exe" ]; then
     [ "$(checksum "$exe")" = "$expected" ] ||
         fail "A different executable exists at $exe. For v0.5.0 or newer, run propolis update. For older versions use --install-dir with an empty directory."
     if [ ! -x "$exe" ]; then chmod 755 "$exe"; fi
@@ -67,7 +68,7 @@ else
     fetch -o "$staged" "$url/$asset"
     [ "$(checksum "$staged")" = "$expected" ] || fail "SHA-256 mismatch for $asset. Installation cancelled."
     chmod 755 "$staged"
-    # Publish without replacing a concurrent install. The trap drops the staging link.
-    ln "$staged" "$exe" || fail "Cannot install at $exe. Check for a concurrent installation."
+    # Link by basename so a concurrent directory named propolis cannot become the destination.
+    ln "$staged" "$directory/" || fail "Cannot install at $exe. Check for a concurrent installation."
 fi
 printf '%s\n' "$exe"

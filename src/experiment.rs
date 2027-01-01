@@ -3,6 +3,7 @@
 use crate::{
     digest,
     process::{Deadline as Budget, Group, Phase},
+    store::{Outcome, WorkerResult},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -40,6 +41,98 @@ fn default_output() -> u64 {
     DEFAULT_OUTPUT
 }
 
+const INPUT_ENCODING: &str = "json-exact";
+
+fn invocation(request: &Value) -> Result<(Program<'_>, &[Value])> {
+    let program = <Program as serde::Deserialize>::deserialize(request)?;
+    ensure!(
+        (1..=MAX_TIME).contains(&program.timeout_ms),
+        "timeoutMs must be an integer between 1 and {MAX_TIME}"
+    );
+    ensure!(
+        (1..=MAX_OUTPUT).contains(&program.output_limit),
+        "outputLimit must be an integer between 1 and {MAX_OUTPUT}"
+    );
+    let inputs = match request.get("inputs") {
+        None => &[][..],
+        Some(Value::Array(a)) => a.as_slice(),
+        _ => bail!("Expected pinned inputs as an array"),
+    };
+    ensure!(
+        inputs.is_empty() || !matches!(program.language, "gp" | "z3"),
+        "{} accepts self-contained source only. Use Python for JSON inputs.",
+        program.language
+    );
+    Ok((program, inputs))
+}
+
+fn matches_stdin(inputs: &[Value], hash: &Value, legacy: bool) -> Result<bool> {
+    if *hash == crate::json_digest(inputs)? {
+        return Ok(true);
+    }
+    // Only the first (statement) input can carry a witness. Borrow all
+    // other snapshots, which can include large prior program outputs.
+    if legacy
+        && let Some((first, rest)) = inputs.split_first()
+        && let Some(old) = first
+            .get("witness")
+            .and_then(crate::compat::reloaded_witness)
+    {
+        let mut first = first.clone();
+        first["witness"] = old;
+        let original: Vec<_> = std::iter::once(&first).chain(rest).collect();
+        return Ok(*hash == crate::json_digest(&original)?);
+    }
+    Ok(false)
+}
+
+/// Historical output is reusable input. Check its original invocation without
+/// executing any code or substituting today's dependencies.
+pub(crate) fn validate_run<'a>(
+    request: &'a Value,
+    result: &crate::store::WorkerResult,
+    record: Option<&crate::Record>,
+) -> Result<&'a [Value]> {
+    let (program, inputs) = invocation(request)?;
+    let fields = &result.diagnostics;
+    let env = fields
+        .get("environment")
+        .context("Missing program environment")?;
+    let legacy = env.get("inputEncoding").is_none();
+    ensure!(
+        result.error.is_none()
+            && fields.get("evidence").is_some_and(|v| v == "experimental")
+            && fields.get("phase").is_some_and(|v| v == "execute")
+            && fields.get("exitCode").is_some_and(|v| v == 0)
+            && env["language"] == program.language
+            && env["outputLimit"] == program.output_limit
+            && env["timeoutMs"] == program.timeout_ms
+            && env["sourceHash"] == digest(program.source)
+            && (legacy || env["inputEncoding"] == INPUT_ENCODING)
+            && matches_stdin(inputs, &env["inputsHash"], legacy)?,
+        "Program receipt differs from the completed run"
+    );
+    if let Some(record) = record {
+        let witness = inputs.first().and_then(|input| input.get("witness"));
+        ensure!(
+            record.kind() == crate::Kind::Program
+                && record.language() == program.language
+                && record.content == program.source
+                && request.get("scope").and_then(Value::as_str).unwrap_or("") == record.scope
+                && (record.witness() == witness
+                    || legacy
+                        && witness.is_some()
+                        && record
+                            .witness()
+                            .and_then(crate::compat::reloaded_witness)
+                            .as_ref()
+                            == witness),
+            "Program submission differs from the saved revision"
+        );
+    }
+    Ok(inputs)
+}
+
 /// Available program formats. Runtime tools are optional and discovered locally.
 pub const LANGUAGES: &[&str] = &[
     "python",
@@ -53,27 +146,46 @@ pub const LANGUAGES: &[&str] = &[
 ];
 
 fn executable(language: &str) -> Result<(PathBuf, &'static str)> {
-    let (name, suffix) = match language {
+    let (file, suffix) = match language {
         "python" | "sympy" => {
-            if let Some(path) = env::var_os("PROPOLIS_PYTHON") {
-                return Ok((path.into(), ".py"));
-            }
-            (if cfg!(windows) { "python" } else { "python3" }, ".py")
+            let default = if cfg!(windows) { "python" } else { "python3" };
+            (
+                env::var_os("PROPOLIS_PYTHON").unwrap_or_else(|| default.into()),
+                ".py",
+            )
         }
-        "javascript" => ("node", ".mjs"),
-        "shell" if cfg!(windows) => ("powershell", ".ps1"),
+        "javascript" => ("node".into(), ".mjs"),
+        "shell" if cfg!(windows) => ("powershell".into(), ".ps1"),
         "shell" => return Ok(("/bin/sh".into(), ".sh")),
-        "rust" => ("rustc", ".rs"),
-        "sage" => ("sage", ".py"),
-        "gp" => ("gp", ".gp"),
-        "z3" => ("z3", ".smt2"),
+        "rust" => ("rustc".into(), ".rs"),
+        "sage" => ("sage".into(), ".py"),
+        "gp" => ("gp".into(), ".gp"),
+        "z3" => ("z3".into(), ".smt2"),
         _ => bail!("Unsupported language {language}"),
     };
-    let file = format!("{name}{}", env::consts::EXE_SUFFIX);
-    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+    let path = env::var_os("PATH").unwrap_or_default();
+    Ok((resolve(file.into(), env::split_paths(&path))?, suffix))
+}
+
+fn resolve(mut file: PathBuf, dirs: impl Iterator<Item = PathBuf>) -> Result<PathBuf> {
+    ensure!(
+        !file.as_os_str().is_empty(),
+        "PROPOLIS_PYTHON cannot be empty"
+    );
+    if cfg!(windows) && file.extension().is_none() {
+        file.set_extension("exe");
+    }
+    if file.file_name() != Some(file.as_os_str()) {
+        // Probes and experiments change cwd. Keep a virtual environment's
+        // symlink intact so Python still recognizes the selected environment.
+        let path = std::path::absolute(file)?;
+        ensure!(path.is_file(), "Cannot find interpreter {}", path.display());
+        return Ok(path);
+    }
+    for dir in dirs {
         // The Microsoft Store stub may precede a working Python interpreter.
         if cfg!(windows)
-            && name == "python"
+            && file.as_os_str().eq_ignore_ascii_case("python.exe")
             && dir
                 .file_name()
                 .is_some_and(|x| x.eq_ignore_ascii_case("WindowsApps"))
@@ -82,13 +194,13 @@ fn executable(language: &str) -> Result<(PathBuf, &'static str)> {
         }
         let path = dir.join(&file);
         if path.is_absolute() && path.is_file() {
-            return Ok((path, suffix));
+            return Ok(path);
         }
     }
-    bail!("Cannot find {file} on PATH")
+    bail!("Cannot find {} on PATH", file.display())
 }
 
-fn executable_hash(mut file: impl Read, budget: &Budget) -> Result<String> {
+fn stream_hash(mut file: impl Read, budget: &Budget) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 8192];
     loop {
@@ -128,11 +240,19 @@ impl Output {
     }
 }
 
-/// Keep invalid UTF-8 in a program's output from expanding the stored reply
-/// beyond the caller's budget. Truncation never splits a valid code point.
-fn text(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    s[..s.floor_char_boundary(bytes.len().min(s.len()))].to_owned()
+// A one-byte marker preserves every valid suffix without exceeding the
+// combined stdout/stderr budget, even when a single byte is malformed.
+fn text(bytes: &[u8]) -> (String, bool) {
+    let mut text = String::with_capacity(bytes.len());
+    let mut replaced = false;
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push('?');
+            replaced = true;
+        }
+    }
+    (text, replaced)
 }
 
 // Keep discovery and execution on exactly the same interpreter and flags.
@@ -174,7 +294,7 @@ fn version(
     } else {
         &out.stdout
     };
-    Ok(text(banner).trim().to_owned())
+    Ok(text(banner).0.trim().to_owned())
 }
 
 /// Report locally available experiment tools without installing or running a project.
@@ -213,44 +333,55 @@ pub fn runtimes() -> Value {
 /// Invalid requests and host I/O failures return errors. Program failures
 /// and incomplete runs are reported in the returned result.
 pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value> {
-    let Program {
-        language,
-        source,
-        timeout_ms,
-        output_limit,
-    } = <Program as serde::Deserialize>::deserialize(request)?;
-    ensure!(
-        (1..=MAX_TIME).contains(&timeout_ms),
-        "timeoutMs must be an integer between 1 and {MAX_TIME}"
-    );
-    ensure!(
-        (1..=MAX_OUTPUT).contains(&output_limit),
-        "outputLimit must be an integer between 1 and {MAX_OUTPUT}"
-    );
+    Ok(execute(project, request, cancel)?.into_wire())
+}
+
+pub(crate) fn execute(
+    project: &Path,
+    request: &Value,
+    cancel: &AtomicBool,
+) -> Result<WorkerResult> {
+    let (
+        Program {
+            language,
+            source,
+            timeout_ms,
+            output_limit,
+        },
+        inputs,
+    ) = invocation(request)?;
     let output_limit = output_limit as usize;
     let budget = Budget {
         cancel,
         end: Instant::now() + Duration::from_millis(timeout_ms),
         phase: Phase::Program(timeout_ms),
     };
-    let no_inputs = json!([]);
-    let inputs = request.get("inputs").unwrap_or(&no_inputs);
-    ensure!(inputs.is_array(), "Expected pinned inputs as an array");
-    let batch = matches!(language, "gp" | "z3");
-    ensure!(
-        !batch || inputs.as_array().is_some_and(Vec::is_empty),
-        "{language} accepts self-contained source only. Use Python for JSON inputs."
-    );
-    let bytes = serde_json::to_vec(inputs)?;
     let mut meta = json!({
         "language":language, "timeoutMs":timeout_ms, "outputLimit":output_limit,
         "os":env::consts::OS, "arch":env::consts::ARCH, "project":project.to_string_lossy(),
-        "sourceHash":digest(source), "inputsHash":digest(&bytes)
+        "sourceHash":digest(source), "inputEncoding":INPUT_ENCODING
     });
     let mut out = Output::default();
     let mut phase = "prepare";
     let attempt = (|| -> Result<()> {
         budget.check()?;
+        // A seekable stdin avoids blocked writer threads when a program
+        // ignores its input. Hash the actual file without another full copy.
+        let stdin = if matches!(language, "gp" | "z3") {
+            // GP continues reading commands after a script.
+            meta["inputsHash"] = digest(b"[]").into();
+            Stdio::null()
+        } else {
+            let mut data = tempfile::tempfile()?;
+            let mut writer = io::BufWriter::new(&mut data);
+            serde_json::to_writer(&mut writer, inputs)?;
+            writer.flush()?;
+            drop(writer);
+            data.rewind()?;
+            meta["inputsHash"] = stream_hash(&mut data, &budget)?.into();
+            data.rewind()?;
+            Stdio::from(data)
+        };
         let (tool, suffix) = executable(language)?;
         meta["executable"] = json!(tool.to_string_lossy());
         let project = std::path::absolute(project)?;
@@ -268,20 +399,9 @@ pub fn run(project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value
                 }
             }
         } else if let Ok(file) = std::fs::File::open(&tool) {
-            meta["binaryHash"] = json!(executable_hash(file, &budget)?);
+            meta["binaryHash"] = stream_hash(file, &budget)?.into();
         }
-        // A seekable stdin avoids blocked writer threads when a program
-        // ignores a large pinned input. No input or code in the command line.
         budget.check()?;
-        let stdin = if batch {
-            // GP continues reading commands after a script. Never parse pins as GP source.
-            Stdio::null()
-        } else {
-            let mut data = tempfile::tempfile()?;
-            data.write_all(&bytes)?;
-            data.rewind()?;
-            Stdio::from(data)
-        };
         // Putting scripts in the project supports relative Python/ES imports.
         let mut script = tempfile::Builder::new()
             .prefix(".propolis-")
@@ -360,13 +480,26 @@ if (-not $?) { exit 1 }",
         command.current_dir(&project).stdin(stdin);
         out.execute(&mut command, &budget, output_limit)
     })();
-    let mut result = json!({
-        "status":if attempt.is_ok() {"finished"} else {"failed"},
-        "evidence":"experimental", "environment":meta, "phase":phase, "exitCode":out.exit_code,
-        "output":text(&out.stdout), "stderr":text(&out.stderr),
-    });
-    if let Err(error) = attempt {
-        result["error"] = json!(format!("{error:#}"));
+    let status = if attempt.is_ok() {
+        Outcome::Finished
+    } else {
+        Outcome::Failed
+    };
+    let mut result = WorkerResult::terminal(status, attempt.err().map(|e| format!("{e:#}")));
+    let fields = &mut result.diagnostics;
+    fields.insert("evidence".into(), "experimental".into());
+    fields.insert("environment".into(), meta);
+    fields.insert("phase".into(), phase.into());
+    fields.insert("exitCode".into(), out.exit_code.into());
+    for (name, bytes) in [("output", out.stdout), ("stderr", out.stderr)] {
+        let (value, replaced) = text(&bytes);
+        fields.insert(name.into(), value.into());
+        if replaced {
+            fields.insert(
+                "warning".into(),
+                "Invalid UTF-8 in program output was replaced with '?'.".into(),
+            );
+        }
     }
     Ok(result)
 }
@@ -384,7 +517,28 @@ mod tests {
     }
 
     #[test]
-    fn executable_hash_checks_the_budget_on_interrupted_reads() {
+    fn interpreter_paths_are_fixed_before_changing_the_child_directory() -> Result<()> {
+        let cwd = env::current_dir()?;
+        let dir = tempfile::tempdir_in(&cwd)?;
+        let tool = dir
+            .path()
+            .join(format!("python{}", env::consts::EXE_SUFFIX));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(env::current_exe()?, &tool)?;
+        #[cfg(windows)]
+        std::fs::write(&tool, [])?;
+        let relative = tool.strip_prefix(cwd)?.to_owned();
+        assert_eq!(resolve(relative, std::iter::empty())?, tool);
+        assert_eq!(
+            resolve("python".into(), [dir.path().to_owned()].into_iter())?,
+            tool
+        );
+        assert!(resolve(PathBuf::new(), std::iter::empty()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_hash_checks_the_budget_on_interrupted_reads() {
         struct Interrupt<'a>(&'a AtomicBool);
         impl Read for Interrupt<'_> {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -400,8 +554,8 @@ mod tests {
             phase: Phase::Program(1000),
         };
         let bytes = vec![42; 16_385];
-        assert_eq!(executable_hash(&bytes[..], &budget).unwrap(), digest(bytes));
-        let error = executable_hash(Interrupt(&cancel), &budget).unwrap_err();
+        assert_eq!(stream_hash(&bytes[..], &budget).unwrap(), digest(bytes));
+        let error = stream_hash(Interrupt(&cancel), &budget).unwrap_err();
         assert_eq!(error.to_string(), "Cancelled");
     }
 
@@ -425,6 +579,22 @@ mod tests {
             ["∀ x, α ≤ β", r#"[{"content":"∃ y"}]"#]
         );
         assert_eq!(result["stderr"], "");
+        assert!(result.get("warning").is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_preserves_the_answer_within_the_byte_limit() {
+        assert_eq!(text("∀ α ≤ β".as_bytes()), ("∀ α ≤ β".to_owned(), false));
+        assert_eq!(text(b"\xff42"), ("?42".to_owned(), true));
+        let source = if cfg!(windows) {
+            "[Console]::OpenStandardError().Write([byte[]](255,52,50),0,3)"
+        } else {
+            r"printf '\37742' >&2"
+        };
+        let result = execute(json!({"language":"shell","source":source,"outputLimit":3}));
+        assert_eq!(result["status"], "finished", "{result}");
+        assert_eq!(result["stderr"], "?42");
+        assert!(result["warning"].as_str().unwrap().contains("UTF-8"));
     }
 
     #[test]
@@ -461,7 +631,8 @@ mod tests {
                 continue;
             }
             let inputs = json!([{"id":"p1","revision":12,"content":"α".repeat(100_000)}]);
-            let result = execute(json!({"language":language,"source":source,"inputs":inputs}));
+            let mut request = json!({"language":language,"source":source,"inputs":inputs});
+            let result = execute(request.clone());
             assert_eq!(result["status"], "finished", "{result}");
             assert_eq!(result["evidence"], "experimental");
             assert_eq!(result["output"].as_str().unwrap().trim(), "12");
@@ -470,6 +641,13 @@ mod tests {
                 digest(serde_json::to_vec(&inputs).unwrap())
             );
             assert_eq!(result["environment"]["sourceHash"], digest(source));
+            let mut receipt: crate::store::WorkerResult = serde_json::from_value(result).unwrap();
+            validate_run(&request, &receipt, None).unwrap();
+            request["inputs"][0]["revision"] = json!(13);
+            assert!(validate_run(&request, &receipt, None).is_err());
+            request["inputs"] = inputs;
+            receipt.diagnostics.insert("exitCode".into(), json!(7));
+            assert!(validate_run(&request, &receipt, None).is_err());
         }
     }
 

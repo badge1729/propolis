@@ -3,7 +3,7 @@
 use super::{
     Endpoint, WORKSPACE_API, exchange, leased, locked, publish, read_json, registry, session_dir,
 };
-use crate::store::Store;
+use crate::store::{SessionRoot, Store};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -46,7 +46,7 @@ fn paths(index: &Path) -> Result<Vec<PathBuf>> {
     if !index.try_exists()? {
         return Ok(vec![]);
     }
-    let paths: Vec<PathBuf> = serde_json::from_value(read_json(index, MAX_INDEX)?)?;
+    let paths: Vec<PathBuf> = read_json(index, MAX_INDEX)?;
     ensure!(
         paths.iter().all(|p| p.is_absolute()),
         "Invalid project index"
@@ -109,7 +109,7 @@ fn registrations(index: &Path, updating: bool) -> Result<Vec<PathBuf>> {
         }
         let hint = entry.path();
         let read = || -> Result<PathBuf> {
-            let project = serde_json::from_value::<PathBuf>(read_json(&hint, 128 * 1024)?)?;
+            let project: PathBuf = read_json(&hint, 128 * 1024)?;
             ensure!(project.is_absolute(), "Invalid owner registration");
             Ok(project)
         };
@@ -132,20 +132,16 @@ fn registrations(index: &Path, updating: bool) -> Result<Vec<PathBuf>> {
 pub(crate) fn remember(exe: &Path, project: &Path) -> Result<()> {
     let index = catalog(exe)?;
     let guard = gate(&index, "recent.lock")?;
-    fs2::FileExt::lock_exclusive(&guard)?;
+    // Recording history is advisory. A suspended writer must not hold a
+    // completed workspace request or a newly published service indefinitely.
+    super::lock_for(&guard, Duration::from_millis(200))?;
     let mut list = paths(&index).unwrap_or_default();
     if list.first().is_some_and(|p| p == project) {
         return Ok(());
     }
-    let key = super::project_key(project);
-    // Different agent hosts can have access to different project trees.
-    // Only drop a path when it is known to have disappeared.
-    list.retain(|p| {
-        super::project_key(p) != key
-            && p.join(".propolis/workspace.sqlite3")
-                .try_exists()
-                .unwrap_or(true)
-    });
+    // recent_projects resolves aliases and missing paths when displaying
+    // history. Avoid visiting every old project on an agent's first edit.
+    list.retain(|p| p != project);
     list.insert(0, project.into());
     // Retain attachments to other installations while they remain live.
     let mut count = 0;
@@ -164,7 +160,7 @@ pub fn recent_projects() -> Result<Vec<PathBuf>> {
     projects.extend(registrations(&index, false)?);
     let mut keys = std::collections::HashSet::new();
     projects.retain(|p| {
-        p.join(".propolis/workspace.sqlite3").is_file() && keys.insert(super::project_key(p))
+        Store::database_exists(p).unwrap_or(false) && keys.insert(super::project_key(p))
     });
     Ok(projects)
 }
@@ -192,12 +188,12 @@ pub(crate) struct Session {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub investigations: Option<Vec<Value>>,
+    pub investigations: Option<Vec<SessionRoot>>,
 }
 
 #[derive(Default)]
 pub(crate) struct Inventory {
-    saved: std::collections::HashMap<PathBuf, Vec<Value>>,
+    saved: std::collections::HashMap<PathBuf, Vec<SessionRoot>>,
 }
 
 impl Inventory {
@@ -238,7 +234,7 @@ impl Inventory {
         self.saved.remove(project);
         match Store::observed_roots(project) {
             Ok(mut roots) => {
-                roots.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
+                roots.sort_by(|a, b| b.updated.cmp(&a.updated));
                 if row.status == "saved" {
                     self.saved.insert(project.to_owned(), roots.clone());
                 }
@@ -256,7 +252,7 @@ pub fn sessions(include_recent: bool) -> Result<Value> {
         .iter()
         .filter_map(|p| index.inspect(p, include_recent))
         .collect();
-    Ok(json!({"executable":env::current_exe()?,"sessions":rows}))
+    Ok(json!({"executable":serde_json::to_value(env::current_exe()?)?,"sessions":rows}))
 }
 
 pub struct UpdateGuard {

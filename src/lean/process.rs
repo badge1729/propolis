@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::{WORKER, project::Compiler};
 use crate::process::Group;
 
-const MAX_RESPONSE: u64 = 32 << 20;
+pub(crate) const MAX_RESPONSE: u64 = 32 << 20;
 
 pub(super) use crate::process::{Deadline, capture};
 type Output = Receiver<io::Result<String>>;
@@ -170,6 +170,7 @@ impl Worker {
         let token = Uuid::new_v4().simple().to_string();
         value["token"] = Value::String(token.clone());
         let mut request = serde_json::to_vec(&value)?;
+        drop(value);
         request.push(b'\n');
         // Writing can block on an unresponsive compiler or a cold start.
         let mut stdin = self.stdin.take().context("Lean input closed")?;

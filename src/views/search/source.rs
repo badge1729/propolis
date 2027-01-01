@@ -12,24 +12,11 @@ use walkdir::{DirEntry, WalkDir};
 
 // WalkDir's link policy starts inside each root. Also check the explicit
 // project and every component of the otherwise hidden Lake dependency.
-fn directory(path: &Path) -> bool {
-    let Ok(metadata) = path.symlink_metadata() else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    metadata.is_dir()
-}
 fn mathlib_root(project: &Path) -> Option<PathBuf> {
     let mut path = project.to_owned();
     for part in [".lake", "packages", "mathlib", "Mathlib"] {
         path.push(part);
-        if !directory(&path) {
+        if !crate::local::directory(&path).unwrap_or(false) {
             return None;
         }
     }
@@ -273,7 +260,7 @@ pub(super) fn search(
     const MAX_ENTRIES: usize = 50_000;
     const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    if !directory(project) {
+    if !crate::local::directory(project).unwrap_or(false) {
         if mathlib {
             reply["mathlibAvailable"] = json!(false);
         }

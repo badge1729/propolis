@@ -185,6 +185,22 @@ use std::{
     time::{Duration, Instant},
 };
 const POLL: Duration = Duration::from_millis(25);
+/// Run an installer or candidate probe with the same bounded output and
+/// process-tree lifetime as the verifier.
+#[doc(hidden)]
+pub fn run_update(command: Command, timeout: Duration) -> Result<String> {
+    capture(
+        command,
+        &Deadline {
+            phase: Phase::Update,
+            cancel: &AtomicBool::new(false),
+            end: Instant::now()
+                .checked_add(timeout)
+                .context("Invalid update timeout")?,
+        },
+    )
+}
+
 pub(crate) fn capture(mut cmd: Command, deadline: &Deadline) -> Result<String> {
     const LIMIT: usize = 1024 * 1024;
     let mut streams = [Vec::new(), Vec::new()];
@@ -234,7 +250,7 @@ pub(crate) fn unpack(
         .arg(format!("https://github.com/{release}/{name}"));
     capture(download, deadline).context("Downloading release archive with curl")?;
     ensure!(
-        crate::digest(std::fs::read(dir.join(name))?) == sha256,
+        crate::file_digest(&dir.join(name))? == sha256,
         "release archive checksum mismatch"
     );
     let mut extract = Command::new("tar");
@@ -247,6 +263,7 @@ pub(crate) enum Phase<'a> {
     Program(u64),
     Publication(&'a dyn Fn() -> bool),
     Setup,
+    Update,
     Lean(&'static str),
 }
 pub(crate) struct Deadline<'a> {
@@ -283,6 +300,7 @@ impl Deadline<'_> {
                     "Publication build timed out. Check the dependency and typesetting tools."
                 ),
                 Phase::Program(ms) => bail!("Time limit exceeded ({ms} ms)"),
+                Phase::Update => bail!("Update subprocess timed out"),
                 Phase::Setup => bail!(
                     "Lean toolchain setup timed out. Check the selected toolchain and network access."
                 ),

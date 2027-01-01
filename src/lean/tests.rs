@@ -2,6 +2,29 @@ use super::*;
 use std::{fs, sync::atomic::Ordering, thread};
 
 #[test]
+fn lake_pins_have_one_identity_and_publications_require_portable_sources() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let read = |packages: Value| {
+        fs::write(
+            dir.path().join("lake-manifest.json"),
+            json!({"packages":packages}).to_string(),
+        )?;
+        dependencies(dir.path(), false)
+    };
+    let mut pin = json!({"type":"git","name":"example","url":"https://github.com/org/example","rev":"a".repeat(40)});
+    assert_eq!(
+        read(json!([pin]))?[0].publication_config()?,
+        "lakefile.lean"
+    );
+    assert!(read(json!([pin, pin])).is_err());
+    pin["url"] = json!("https://example.com/org/example");
+    assert!(read(json!([pin]))?[0].publication_config().is_err());
+    pin["url"] = json!("");
+    assert!(read(json!([pin])).is_err());
+    Ok(())
+}
+
+#[test]
 fn compiled_and_editable_project_inputs_affect_identity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
@@ -52,9 +75,10 @@ fn changed_project_cannot_start_a_queued_check() -> Result<()> {
     let err = Lean::default()
         .check_with_ready(
             dir.path(),
-            &json!({"target":"True","draft":"trivial"}),
+            json!({"target":"True","draft":"trivial"}),
             &AtomicBool::new(false),
             Some(&key),
+            "",
             || panic!("a stale check must not start"),
         )
         .unwrap_err();
@@ -72,6 +96,12 @@ fn project_scans_reach_the_last_byte_and_observe_cancellation() -> Result<()> {
     *data.last_mut().unwrap() = 1;
     fs::write(source, data)?;
     assert_ne!(first, fingerprint(dir.path())?);
+    let observations = Observations::default();
+    assert!(observations.observe(dir.path(), &|| true).is_err());
+    assert_eq!(
+        observations.observe(dir.path(), &|| false)?,
+        fingerprint(dir.path())?
+    );
     let calls = std::cell::Cell::new(0);
     let stopped = project::fingerprint_with(dir.path(), || {
         calls.set(calls.get() + 1);
@@ -84,11 +114,17 @@ fn project_scans_reach_the_last_byte_and_observe_cancellation() -> Result<()> {
 
 #[test]
 fn diagnostic_changes_do_not_claim_disappearing_goals_were_proved() {
-    let previous = json!({"goals":["a", "b", "b"],"errors":[{"line":1,"text":"old error"}]});
-    let current = json!({
-        "goals":["b","c"],
-        "errors":[{"line":2,"text":"old error"},{"line":3,"text":"λ".repeat(500)}]
-    });
+    let previous = BTreeMap::from([
+        ("goals".into(), json!(["a", "b", "b"])),
+        ("errors".into(), json!([{"line":1,"text":"old error"}])),
+    ]);
+    let current = BTreeMap::from([
+        ("goals".into(), json!(["b", "c"])),
+        (
+            "errors".into(),
+            json!([{"line":2,"text":"old error"},{"line":3,"text":"λ".repeat(500)}]),
+        ),
+    ]);
     let delta = diagnostic_delta("prior", &previous, &current);
     assert_eq!(delta["previousJob"], "prior");
     assert_eq!(delta["remainingGoals"], 2);
@@ -98,7 +134,11 @@ fn diagnostic_changes_do_not_claim_disappearing_goals_were_proved() {
     assert_eq!(delta["repeatedErrors"], 1);
     assert_eq!(delta["firstNewError"], "λ".repeat(256));
     assert_eq!(delta["truncated"], true);
-    let broken = diagnostic_delta("prior", &previous, &json!({"errors":["parse error"]}));
+    let broken = diagnostic_delta(
+        "prior",
+        &previous,
+        &BTreeMap::from([("errors".into(), json!(["parse error"]))]),
+    );
     assert_eq!(broken["removedGoals"], 3);
     assert_eq!(broken["firstNewError"], "parse error");
     assert!(broken.get("closedGoals").is_none());
@@ -124,34 +164,38 @@ fn invalid_inputs_cannot_silently_select_another_check() {
 
 #[test]
 fn malformed_worker_maps_are_errors() -> Result<()> {
-    let plan = Plan::new(&json!({"target":"True"}), false)?;
-    assert!(plan.annotate(&mut json!([])).is_err());
+    let mut plan = Plan::new(&json!({"target":"True"}), false)?;
+    assert!(plan.annotate(&mut json!([]), "").is_err());
     let mut overflow = json!({"expected":"","origins":[[1,0,u64::MAX,2]],"errors":[{"line":2}]});
-    assert!(plan.annotate(&mut overflow).is_err());
+    assert!(plan.annotate(&mut overflow, "").is_err());
     let mut missing = json!({"expected":"","origins":[[1,1,1,1]],"exports":[{"line":1}]});
-    assert!(plan.annotate(&mut missing).is_err());
+    assert!(plan.annotate(&mut missing, "").is_err());
     let mut overlap = json!({"expected":"","origins":[[1,0,1,2],[2,0,1,2]]});
-    assert!(plan.annotate(&mut overlap).is_err());
+    assert!(plan.annotate(&mut overlap, "").is_err());
     let mut excess = json!({"expected":"","origins":[[u64::MAX,0,1,1]]});
-    assert!(plan.annotate(&mut excess).is_err());
+    assert!(plan.annotate(&mut excess, "").is_err());
     Ok(())
 }
 
 #[test]
 fn source_lookup_respects_gaps_imports_and_empty_helpers() -> Result<()> {
-    let plan = Plan::new(
-        &json!({"target":"True","helpers":[
+    let mut plan = Plan::new(
+        &json!({"target":"True","references":[{"id":"lemma","name":"lemma1","target":"True","challenge":"reference"}],"helpers":[
             {"id":"imports","revision":1,"content":"import Std"},
             {"id":"lemma","revision":3,"content":"\n\ntheorem lemma1 : True := by\n  trivial"}
         ]}),
-        false,
+        true,
     )?;
     let mut reply = json!({
-        "expected":"","origins":[[1,0,1,1],[4,0,2,0],[7,1,3,2],[11,2,1,2]],
+        "expected":"","kernelReplay":true,"origins":[[1,0,1,1],[4,0,2,0],[7,1,3,2],[11,2,1,2]],
         "warnings":[{"line":1},{"line":4},{"line":8},{"line":9},{"line":12}],
-        "exports":[{"line":7,"name":"lemma1"},{"line":11,"name":"PropolisGoal"}]
+        "exports":[{"line":7,"name":"lemma1","kind":"theorem"},{"line":11,"name":"PropolisGoal"}]
     });
-    plan.annotate(&mut reply)?;
+    let mut misplaced = reply.clone();
+    misplaced["exports"][0]["line"] = json!(11);
+    misplaced["exports"][0]["source"] = json!("lemma");
+    assert!(plan.annotate(&mut misplaced, "").is_err());
+    plan.annotate(&mut reply, "")?;
     assert_eq!(
         reply["warnings"],
         json!([
@@ -165,7 +209,7 @@ fn source_lookup_respects_gaps_imports_and_empty_helpers() -> Result<()> {
 
 #[test]
 fn trace_uses_only_reachable_pieces_and_keeps_pins() -> Result<()> {
-    let proof = Plan::new(
+    let mut proof = Plan::new(
         &json!({"target":"True","helpers":[
             {"id":"a","root":"r","revision":4,"version":2,"content":"theorem a : True := trivial"},
             {"id":"b","revision":1,"content":"theorem b : True := trivial"},
@@ -175,12 +219,12 @@ fn trace_uses_only_reachable_pieces_and_keeps_pins() -> Result<()> {
     )?;
     let mut result = json!({"expected":"","origins":[],"kernelReplay":true,
         "proofTrace":{"complete":false,"edges":[[2,0],[3,2],[3,2]]}});
-    proof.annotate(&mut result)?;
+    proof.annotate(&mut result, "@5")?;
     assert_eq!(result["reused"], json!(proof.pins));
     assert_eq!(
         result["proofTrace"],
         json!({
-            "inputs":[proof.pins[0],proof.pins[2]],"edges":[["","c"],["c","a"]],"complete":false
+            "inputs":[proof.pins[0],proof.pins[2]],"edges":[["@5","c"],["c","a"]],"complete":false
         })
     );
     for edges in [
@@ -194,7 +238,7 @@ fn trace_uses_only_reachable_pieces_and_keeps_pins() -> Result<()> {
     ] {
         assert!(
             proof
-                .proof_trace(json!({"complete":true,"edges":edges}))
+                .proof_trace(json!({"complete":true,"edges":edges}), "")
                 .is_none()
         );
     }
@@ -210,7 +254,7 @@ fn only_replayed_theorems_can_supply_a_trace() -> Result<()> {
     ] {
         let mut result = json!({"expected":"","origins":[],"kernelReplay":replay,
             "proofTrace":{"complete":true,"edges":[]}});
-        Plan::new(&request, false)?.annotate(&mut result)?;
+        Plan::new(&request, false)?.annotate(&mut result, "")?;
         assert!(result.get("proofTrace").is_none());
     }
     Ok(())
@@ -325,20 +369,31 @@ fn live_lake_trace_rejects_source_changes_with_preserved_time() -> Result<()> {
 fn independent_reference_and_exact_pins() -> Result<()> {
     let def = json!({"id":"a","revision":1,"content":"def c := 1"});
     let helper = json!({"id":"b","revision":1,"content":"theorem h : True := trivial"});
-    let p = Plan::new(
-        &json!({"target":"True","name":"N.M","draft":"by\n  exact h",
-        "modules":["Std"],"definitions":[def],"helpers":[def,helper]}),
-        false,
-    )?;
+    let mut request = json!({"target":"True","name":"N.M","draft":"by\n  exact h",
+        "modules":["Std"],"definitions":[def,def],"helpers":[def,helper]});
+    let p = Plan::new(&request, false)?;
     assert_eq!(p.pins.len(), 2);
-    assert_eq!(p.payload["challenge"].as_array().unwrap().len(), 2);
+    assert_eq!(p.payload["definitionCount"], 1);
+    assert_eq!(
+        p.payload["pieces"],
+        json!([def["content"], helper["content"], p.local])
+    );
     assert_eq!(
         p.local,
         "import Std\n\nset_option autoImplicit false in\ntheorem N.M : (True) := by\n  exact h\n"
     );
+    assert_eq!(p.payload["challenge"], p.local.replace("exact h", "sorry"));
+    request["palomar"] = json!(true);
+    let published = Plan::new(&request, true)?;
+    assert_eq!(published.payload["definitionCount"], 1);
+    assert_eq!(published.payload["original"], p.payload["challenge"]);
     assert_eq!(
-        p.payload["challenge"][1],
-        p.local.replace("exact h", "sorry")
+        published.payload["challenge"],
+        published.local.replace("exact h", "sorry")
+    );
+    assert_eq!(
+        published.payload.to_string().matches("def c := 1").count(),
+        1
     );
     assert!(Plan::new(&json!({"source":"example : True := trivial","helpers":[def,{"id":"a","revision":2,"content":"def c := 1"}]}),false).is_err());
     assert!(Plan::new(&json!({"target":"True","name":"Thing\nbroken"}), false).is_err());
@@ -360,8 +415,9 @@ fn generated_theorems_preserve_target_layout_and_comments() -> Result<()> {
         let signature = format!("theorem PropolisGoal : (\n{target}\n) := by\n");
         assert!(plan.local.contains(&signature));
         assert!(plan.local.ends_with("  trivial\n"));
+        assert_eq!(plan.payload["definitionCount"], 0);
         assert_eq!(
-            plan.payload["challenge"][0],
+            plan.payload["challenge"],
             plan.local.replace("trivial", "sorry")
         );
         assert_eq!(plan.payload["target"], target);
@@ -674,6 +730,8 @@ fn live_lean() -> Result<()> {
         ]
     });
     let chain = check(chain_request.clone())?;
+    // Direct checks have no workspace subject. The queue supplies the
+    // saved proof ID only when checking a workspace record.
     assert_eq!(
         chain["proofTrace"],
         json!({
@@ -749,6 +807,18 @@ fn live_lean() -> Result<()> {
     assert_eq!(
         replay["verification"]["sourceHash"],
         borrowed["verification"]["sourceHash"]
+    );
+    let imported = check(json!({"source":"import Lean.Environment\n#check Lean.Environment"}))?;
+    assert_eq!(imported["status"], "checked", "{imported}");
+    assert_eq!(
+        worker.warm.is_some(),
+        std::env::var_os("LEAN_PATH").is_none()
+    );
+    let bare = worker.check(path, &json!({"source":"#check Lean.Environment"}), &cancel)?;
+    assert_eq!(bare["status"], "repair", "imports leaked across requests");
+    assert!(
+        worker.warm.is_none(),
+        "worker retained multiple import environments"
     );
     Ok(())
 }

@@ -6,7 +6,9 @@ Run `propolis ui` to open Home or `propolis ui --project DIR` to follow a projec
 
 Keep the command running while you use the browser tab. If the browser doesn't open, use the private link printed in the terminal. The viewer listens on loopback and exits after two minutes without a connected page. Press **Ctrl+C** to stop it immediately. The project service runs independently.
 
-Archive dialogs use Finder's system dialogs on macOS and Zenity or KDialog on Linux. Automatic opening and offscreen PNG capture are Windows features.
+Each launch follows one browser tab. Reopening its private link moves the viewer to the new tab and reloads the current workspace data. View settings and the last session are stored with this installation's project list.
+
+Archive dialogs use system dialogs on macOS and Zenity or KDialog on Linux. Automatic opening and offscreen PNG capture are Windows features.
 
 ## Windows desktop
 
@@ -17,6 +19,8 @@ The first agent to open or use a persistent investigation after you sign in to W
 Close the window to keep it closed until your next Windows sign-in. To turn off automatic opening across sign-ins, run `propolis ui --auto off`. Use `propolis ui --auto on` to enable it for the next agent request. These commands set a preference for this installation and [session directory](../../docs/operations.md#share-a-project-service). They leave any open window alone. If startup fails, agents retry at most once per minute. You can still launch the viewer manually at any time.
 
 Double-click `propolis.exe` or run `propolis ui` to open Home or bring the existing window forward. Select the Propolis logo in a workspace to return Home. Search active and saved investigations by title, project or agent. An explicit project or root opens directly. The viewer can read saved work without a service.
+
+The Windows executable uses the [console allocation policy](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy) so shells can wait for commands and capture their exit codes. Windows 11 24H2 and later skip console creation when launched from Explorer. Older versions may briefly show a console before the viewer detaches.
 
 Select **.prop** beside a session to export its entire project, including all investigations, history and eligible files. Choose a new filename. **Import .prop** restores a separate copy in a new folder named after the archive under the parent folder you select. Existing files and projects are preserved. Imported verification results are historical until rechecked.
 

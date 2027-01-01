@@ -173,12 +173,14 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
       </div>
     </GlassGroup>;
   }
-  function Pager({page}){
+  function Pager({page,onPage}){
     const {key,number,count}=page;
+    const action=next=>onPage?{onClick:()=>onPage(next)}:
+      {act:next<number?'page-prev':'page-next',id:key,'data-page':next};
     return <GlassToolbar className="map-tools proof-routes pages" aria-label="Pages" tint={base}>
-      <Tool item act="page-prev" id={key} data-page={number-1} icon="left" label="Previous page" disabled={number<=0}/>
+      <Tool item {...action(number-1)} icon="left" label="Previous page" disabled={number<=0}/>
       <span aria-live="polite" aria-atomic="true">{number+1} / {count}</span>
-      <Tool item act="page-next" id={key} data-page={number+1} icon="right" label="Next page" disabled={number>=count-1}/>
+      <Tool item {...action(number+1)} icon="right" label="Next page" disabled={number>=count-1}/>
     </GlassToolbar>;
   }
   function render(state,{home,menu,headline,canBack,canForward,canExport,filter,goal,multiple,zoom,checks=[],currentId,proofIndex=0,proofCount=0}){
@@ -266,7 +268,7 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
         </GlassToolbar>;
         case 'zoom':return <GlassToolbar className="zoomrow" aria-label="Map zoom" tint={base} floating>
           <Tool item act="out" icon="minus" label="Zoom out"/>
-          <GlassToolbarButton className="zoom" data-act="fit" aria-label="Reset zoom" data-tip="Reset zoom">{Math.round(zoom*100)}%</GlassToolbarButton>
+          <GlassToolbarButton className="zoom" data-act="fit" aria-label="Reset zoom" data-tip="Reset zoom">{zoom<.005?'<1':Math.round(zoom*100)}%</GlassToolbarButton>
           <Tool item act="in" icon="plus" label="Zoom in"/>
           <Tool item act="fit" icon="fit" label="Fit map"/>
         </GlassToolbar>;
@@ -282,7 +284,7 @@ export function mountControls(element,{paths,changeView,changeGrouping,changeMap
       }
     }
     // Commit together before the host measures a pane or moves keyboard focus.
-    const slots=home?createPortal(<Home {...home} Icon={Icon} tint={base} pane={pane} settings={settings()}/>,document.getElementById('home')):
+    const slots=home?createPortal(<Home {...home} Icon={Icon} Pager={Pager} tint={base} pane={pane} settings={settings()}/>,document.getElementById('home')):
       Array.from(document.querySelectorAll('[data-slot]'),node=>
       createPortal(control(node),node,node.dataset.slot==='pages'?'pages:'+node.dataset.id:node.id||node.dataset.slot));
     flushSync(()=>root.render(

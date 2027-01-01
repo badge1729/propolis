@@ -1,10 +1,10 @@
 # Getting started
 
-One executable runs the CLI, local service and optional MCP server. Start exploring without Lean or agent integration. Resolving the conjecture requires a certified Lean proof or refutation. Use a [trusted project](../SECURITY.md). Programs, Lean and Lake run with your account's privileges, including in memory mode.
+One executable runs the CLI, local service and optional MCP server. You can start exploring without Lean. Use a [trusted project](../SECURITY.md). Programs, Lean and Lake run with your account's privileges, including in memory mode.
 
 ## Install and open a project
 
-This guide covers Propolis v0.5.0. For an unreleased version, [build from source](../CONTRIBUTING.md#build-from-source). For published releases, use the installer below or [download a single executable](https://github.com/badge1729/propolis/releases/latest). Run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
+If you received an executable, use its path wherever this guide says `propolis`. Otherwise check PATH and `~/.local/bin`, use the installer below or [download a release](https://github.com/badge1729/propolis/releases/latest). For an unreleased version, [build from source](../CONTRIBUTING.md#build-from-source). Run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
 
 ### Published releases
 
@@ -28,19 +28,19 @@ $p = & $installer
 & $p --version
 ```
 
-Use the path printed by the installer wherever this guide says `propolis`. The default is `~/.local/bin/propolis` on Linux and macOS or `& "$HOME\.local\bin\propolis.exe"` in PowerShell.
+After installation, replace `propolis` in the commands below with `"$p"` on Linux and macOS or `& $p` in PowerShell.
 
 The installer reuses an identical executable and preserves any different one. From v0.5.0 onward, use `propolis update`. If you have older projects, keep their original executable and [install separately](operations.md#back-up-and-upgrade) with `--install-dir DIR` or `-InstallDir DIR`.
 
 ## Try a conjecture
 
-Choose a directory outside the source checkout. One command creates the directory, opens or resumes the investigation and starts a JSON Lines stream.
+For shared work, [resume the supplied project and root](#resume-as-a-second-agent). For this example, choose a new directory outside the source checkout. The command creates it, opens the investigation and starts a JSON Lines stream.
 
 ```sh
 propolis agent "Odd squares modulo eight" --project ./research/odd-squares --agent planner
 ```
 
-Read the first reply before sending anything. It contains the context and `agentArgs` for collaborators. The stream stays bound to the returned `root`, even in a project with several investigations. Send one line at a time and check each reply. The example assumes no prior records. In an existing project, use the returned IDs and skip findings already recorded.
+Read the initial context before sending anything. An exact title match resumes existing work. The stream stays bound to the returned `root`, even in a project with several investigations. Send one line at a time and check each reply. The example assumes an empty project. In an existing project, use the returned IDs and revisions.
 
 ```jsonl
 {"op":"write","area":"Parity","title":"Factor the difference of squares","content":"For any integer k, (2k+1)² − 1 = 4k(k+1)."}
@@ -52,7 +52,11 @@ The last line refreshes the context. In **Parity**, `@2` relies on the exact rev
 
 ## Resolve it in Lean
 
-[Prepare Lean](operations.md#verify-a-result) in the same project. Every odd integer has the form $2k+1$ for an integer $k$, so the statement below covers the entire question. Send these requests in the same stream. Replace `ROOT` with the returned UUID. Use the revision returned by the first write when targeting the root, then add the written proof's document ID as `paper` to the Lean proof's `finishRequest`.
+[Prepare Lean](operations.md#verify-a-result) in the same project. Check the domains, quantifiers and hypotheses in `formal` against the original question. Every odd integer has the form $2k+1$ for some integer $k$, so the statement below covers the entire question.
+
+The first formalization of a prose question needs no extra step. If you replace it, [review the revised target](operations.md#finalize-a-proof). Only if it still expresses the original question, accept it by checking the current root revision with `pin:true`. If the investigation opened with a formal statement, only that original objective can resolve it.
+
+Send these requests in the same stream. Replace `ROOT` with the returned UUID. In `proves`, use the revision returned when you set `formal`. Add the written proof's document ID as `paper` to the Lean proof's `finishRequest`.
 
 ```jsonl
 {"op":"write","id":"ROOT","revision":1,"formal":"∀ k : Int, (2*k+1)^2 % 8 = 1"}
@@ -61,13 +65,11 @@ The last line refreshes the context. In **Parity**, `@2` relies on the exact rev
 {"op":"finalize","id":"@3","revision":1,"paper":"@4"}
 ```
 
-Return `pdf` and `directory` from the [publication package](operations.md#publish-a-paper). Omit `paper` for a Lean-only export. For a false conjecture, target the same root with `refutes` and prove its negation in Lean.
+Resolution requires a fresh Lean certificate for an unconditional proof or refutation of the full root statement. For a false conjecture, target the same root with `refutes` and prove its negation. Return `pdf` and `directory` from the [publication package](operations.md#publish-a-paper). Omit `paper` for a Lean-only export.
 
 ## Resume as a second agent
 
-Give each collaborator the same project path and the `root` UUID returned by `open`. Use distinct author names. If the title has changed, find the UUID with `propolis list --project ./research/odd-squares`. To locate an existing project, run `propolis sessions --recent`.
-
-Run `propolis ui` to open the viewer in your browser on macOS and Linux or on the desktop on Windows x64. Use **Ctrl+O** to choose a project or investigation. The [session guide](operations.md#share-a-project-service) covers isolated shells and the [upgrade instructions](operations.md#back-up-and-upgrade) explain updates and rollback.
+Share `executable` and `agentArgs` from the first reply. Each collaborator runs that executable with the supplied arguments and appends `--agent NAME` using a distinct name. The arguments select the same project and root. In the example below, replace `UUID` with the returned `root`.
 
 ```sh
 propolis agent --project ./research/odd-squares --root UUID --agent reviewer
@@ -77,10 +79,12 @@ With `--root`, send `{}` to resume. For an independent review, start with `{"op"
 
 To amend a document, send `write` with its ID, current revision and changed fields. If another agent edited it, reread the latest revision and reconcile the changes. For pending runs or checks, [follow the job](operations.md#follow-a-job) using the returned `next` request.
 
+To find a project, run `propolis sessions --recent`. List its investigation IDs with `propolis list --project DIR`. Run `propolis ui` to follow the work and press **Ctrl+O** to switch investigations. See the [session guide](operations.md#share-a-project-service) for isolated shells.
+
 ## Connect an agent
 
 - **JSON Lines** · Start with a title as shown above. For an existing root, run `propolis agent --project DIR --root UUID --agent NAME` and keep the process open. Send one request per line, starting with `{}`.
-- **One request** · Pipe a JSON object to `propolis request --project DIR --root UUID -`.
+- **One request** · Pipe a JSON object to `propolis request --project DIR --root UUID --agent NAME -`.
 - **MCP** · Run `propolis config --project DIR --root UUID --agent reviewer` to print the configuration. The `propolis_run` tool takes the same JSON objects. Explicit request fields override client defaults.
 - **Optional skills** · Run `propolis setup codex` or `propolis setup claude` to install the [agent skill](../skills/propolis/SKILL.md) for the current user. Start a new session to discover it.
 

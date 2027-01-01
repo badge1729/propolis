@@ -237,7 +237,10 @@ pub(super) fn compile(tex: &str, updated: &str, deadline: &Deadline) -> Result<V
         .args(["--untrusted", "--keep-logs", "Paper.tex"]);
     crate::process::capture(cmd, deadline)
         .context("Typesetting failed. Install Tectonic on PATH and check the manuscript math.")?;
-    let log = fs::read_to_string(dir.path().join("Paper.log"))?;
+    let log = String::from_utf8(crate::read_bounded(
+        &dir.path().join("Paper.log"),
+        16 << 20,
+    )?)?;
     if let Some(line) = log.lines().find(|s| {
         s.contains("Missing character:")
             || s.contains("undefined references")
@@ -245,7 +248,7 @@ pub(super) fn compile(tex: &str, updated: &str, deadline: &Deadline) -> Result<V
     }) {
         bail!("Check the paper's notation or line breaks: {line}");
     }
-    let pdf = fs::read(dir.path().join("Paper.pdf"))?;
+    let pdf = crate::read_bounded(&dir.path().join("Paper.pdf"), 256 << 20)?;
     ensure!(
         pdf.starts_with(b"%PDF-") && pdf.ends_with(b"%%EOF\n"),
         "Incomplete PDF"

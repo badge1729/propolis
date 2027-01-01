@@ -4,7 +4,7 @@ import {drawMap,focusMap,mapWindow,proofMap,workspaceMap} from './map.js';
 // and sidebar resizes, including the user's position in a long investigation.
 export function mapViewport(onZoom){
   let plane,model,scene,w,h,zoom=1,x=0,y=0,drag,reset=true;
-  let frame,percent,coverage,restoring=false;
+  let frame,percent,coverage,listeners,restoring=false;
   const observer=new ResizeObserver(()=>layout());
   const clamp=(v,min,max)=>Math.min(max,Math.max(min,v));
   const fitScale=()=>Math.min(1,(w-44)/scene.width,(h-48)/scene.height);
@@ -52,6 +52,7 @@ export function mapViewport(onZoom){
   function reveal(id){
     const box=scene?.cards.get(id);
     if(!box)return;
+    if(coverage?.overview)zoom=1;
     const left=x+box.x*zoom,top=y+box.y*zoom;
     const right=left+box.width*zoom,bottom=top+box.height*zoom;
     x+=Math.max(0,18-left)-Math.max(0,right+18-w);
@@ -76,20 +77,27 @@ export function mapViewport(onZoom){
     }
   }
   function layout(force=false){
-    if(!plane||!plane.clientWidth||!plane.clientHeight)return;
+    if(!plane||!plane.clientWidth||!plane.clientHeight){
+      if(force)scene=null; // A snapshot may arrive while the view is hidden.
+      return;
+    }
     const width=Math.max(120,plane.clientWidth),height=Math.max(120,plane.clientHeight);
-    if(!force&&w===width&&h===height)return;
-    const {id,items,by,root,links,focus,nodes}=model;
+    if(!force&&scene&&w===width&&h===height)return;
+    const {id,groups,links,focus,nodes}=model;
     const old=scene?.cards.get(id);
-    const layoutWidth=plane.inert?Math.max(740,width*2.3):width;
-    scene=nodes?proofMap(nodes,links,width):focus?focusMap(id,links,width):workspaceMap(items,root,by,links,layoutWidth);
+    // Heights affect the camera and visible window, never card geometry.
+    const reflow=force||!scene||w!==width;
+    if(reflow){
+      const layoutWidth=plane.inert?Math.max(740,width*2.3):width;
+      scene=nodes?proofMap(nodes,links,width):focus?focusMap(id,links,width):workspaceMap(groups,links,layoutWidth);
+    }
     if(plane.inert){
       // Keep the objective and upper branches legible even on very tall maps.
       w=width;h=height;
       zoom=Math.min(.65,(w-24)/scene.width,Math.max(.38,(h-22)/scene.height));
       x=(w-scene.width*zoom)/2;
       y=Math.max(10,(h-scene.height*zoom)/2);
-      return position(false,true);
+      return position(false,reflow);
     }
     const current=scene.cards.get(id);
     if(reset){
@@ -113,7 +121,7 @@ export function mapViewport(onZoom){
       reveal(id);
       model.reveal=false;
     }
-    position(false,true);
+    position(false,reflow);
   }
   function highlight(id){
     // Trace only visible edges. A filtered-out neighbor cannot be highlighted.
@@ -131,19 +139,28 @@ export function mapViewport(onZoom){
     }
   }
   function bind(){
-    plane.onpointerdown=e=>{
+    // Home can detach and reuse this same plane. Release every gesture
+    // together so the next visit cannot apply a wheel or key event twice.
+    listeners=new AbortController();
+    const on=(type,handler)=>plane.addEventListener(type,handler,{signal:listeners.signal,passive:false});
+    on('pointerup',e=>{
+      if(!coverage?.overview||!drag||Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>4)return;
+      const r=plane.getBoundingClientRect();
+      scale(1/zoom,e.clientX-r.x,e.clientY-r.y);
+    });
+    on('pointerdown',e=>{
       if(e.button!==0||e.target.closest('button'))return;
       plane.setPointerCapture(e.pointerId);
-      drag={x:e.clientX-x,y:e.clientY-y};
-    };
-    plane.onpointermove=e=>{
+      drag={x:e.clientX-x,y:e.clientY-y,startX:e.clientX,startY:e.clientY};
+    });
+    on('pointermove',e=>{
       if(!drag)return;
       x=e.clientX-drag.x;
       y=e.clientY-drag.y;
       position();
-    };
-    plane.onlostpointercapture=()=>{drag=null};
-    plane.addEventListener('wheel',e=>{
+    });
+    on('lostpointercapture',()=>{drag=null});
+    on('wheel',e=>{
       e.preventDefault();
       if(e.ctrlKey||e.metaKey){
         const r=plane.getBoundingClientRect();
@@ -153,15 +170,15 @@ export function mapViewport(onZoom){
         y-=e.deltaY;
         position();
       }
-    },{passive:false});
-    plane.onkeydown=e=>{
+    });
+    on('keydown',e=>{
       if(e.ctrlKey||e.metaKey||e.altKey)return;
       if(e.key==='Tab'&&coverage&&e.target.dataset.id){
         const ids=[...scene.cards.keys()];
         const id=ids[ids.indexOf(e.target.dataset.id)+(e.shiftKey?-1:1)];
         if(!id)return;
         const selector='[data-id="'+CSS.escape(id)+'"]';
-        if(plane.querySelector(selector))return;
+        if(!coverage.overview&&plane.querySelector(selector))return;
         reveal(id);
         position();
         plane.querySelector(selector)?.focus({preventScroll:true});
@@ -175,9 +192,9 @@ export function mapViewport(onZoom){
       }else return;
       e.preventDefault();
       e.stopPropagation();
-    };
+    });
     for(const type of ['focusin','focusout','pointerover','pointerout']){
-      plane.addEventListener(type,e=>{
+      on(type,e=>{
         const node=e.target.closest('.node');
         if(!node||node.contains(e.relatedTarget))return;
         if(type==='focusin'&&!restoring&&node.matches(':focus-visible')){
@@ -192,7 +209,8 @@ export function mapViewport(onZoom){
   }
   function disconnect(){
     observer.disconnect();
-    plane=model=scene=drag=null;
+    listeners?.abort();
+    plane=model=scene=drag=listeners=null;
     coverage=undefined;
     reset=true;
     zoom=1;
@@ -219,6 +237,31 @@ export function mapViewport(onZoom){
         plane=element;
         if(!plane.inert)bind();
         observer.observe(plane);
+      }
+      // Search replies and sidebar paging can repaint the UI without
+      // changing the graph. Keep the mounted scene and check only its size.
+      const sameScene=model&&!reset&&model.focus===next.focus&&
+        model.by===next.by&&model.filter===next.filter&&next.nodes===model.nodes&&
+        next.groups===model.groups&&next.links===model.links;
+      if(sameScene&&model.id===next.id)return layout();
+      if(sameScene&&!next.focus&&!coverage?.overview){
+        const layer=plane.querySelector('.map-layer');
+        const old=layer.querySelector('.node[aria-pressed=true]');
+        const card=layer.querySelector('.node[data-id="'+CSS.escape(next.id)+'"]');
+        if(old&&card){
+          model=next;
+          old.setAttribute('aria-pressed','false');
+          card.setAttribute('aria-pressed','true');
+          card.prepend(old.querySelector('[data-slot=selection]'));
+          for(const wire of layer.querySelectorAll('.wire:not(.stale)')){
+            const active=wire.dataset.from===next.id||wire.dataset.to===next.id;
+            wire.classList.toggle('active',active);
+            wire.classList.toggle('ordinary',!active);
+          }
+          layer._last=undefined;
+          reveal(next.id);
+          return position();
+        }
       }
       if(!model||model.focus!==next.focus||model.by!==next.by||
         model.filter!==next.filter||next.focus&&model.id!==next.id)reset=true;

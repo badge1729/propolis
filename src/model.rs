@@ -6,16 +6,14 @@ pub use body::{Body, Statement};
 mod edit;
 pub(crate) use edit::{Draft, Pin};
 mod projection;
-#[cfg(test)]
-pub(crate) use projection::Fields;
-pub(crate) use projection::{Facts, Live, State, ViewPin, ViewRecord};
+pub(crate) use projection::{Detail, Facts, Live, State, ViewRecord};
 mod refresh;
 mod validation;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-pub(crate) use validation::History;
+pub(crate) use validation::{History, check_witness_depth};
 
 /// Record kinds exposed to agents and the desktop.
 pub const PRIMITIVES: &[&str] = &["document", "statement", "definition", "proof", "program"];
@@ -48,13 +46,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn initial_status(self) -> &'static str {
-        match self {
-            Self::Statement | Self::Problem => "open",
-            Self::Definition | Self::Proof => "unchecked",
-            _ => "saved",
-        }
-    }
     pub fn storage_name(self) -> &'static str {
         match self {
             Self::Problem => "problem",
@@ -109,7 +100,7 @@ pub(crate) fn is_material(rel: &str) -> bool {
     matches!(rel, "proves" | "refutes" | "requires" | "uses" | "input")
 }
 /// A reference to an exact revision and its material version.
-#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Link {
     pub id: String,
     pub rel: String,
@@ -127,7 +118,7 @@ impl Link {
         is_material(&self.rel)
     }
 }
-#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, Hash)]
 /// A stored revision with its exact input pins.
 #[serde(default)]
 pub struct Record {
@@ -150,7 +141,7 @@ pub struct Record {
     pub tag: String,
     pub links: Vec<Link>,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Verdict {
     Replayed,
@@ -185,10 +176,11 @@ impl Record {
     }
     pub(crate) fn objective_target(&self) -> Option<&Link> {
         self.target().filter(|link| {
-            self.kind() == Kind::Proof
-                && link.id == self.root
-                && self.refs("requires").next().is_none()
+            self.kind() == Kind::Proof && link.id == self.root && !self.has_premises()
         })
+    }
+    pub(crate) fn has_premises(&self) -> bool {
+        self.refs("requires").next().is_some()
     }
     pub fn target(&self) -> Option<&Link> {
         self.links.iter().find(|link| link.is_conclusion())
@@ -251,35 +243,38 @@ impl Record {
         self.links.iter().map(|link| self.scoped(link)).collect()
     }
 
-    pub(crate) fn wire(&self) -> Result<Value> {
-        let mut row = serde_json::to_value(self)?;
+    pub(crate) fn wire(&self, facts: Option<&Facts>) -> Result<Value> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            #[serde(flatten)]
+            record: &'a Record,
+            #[serde(flatten)]
+            facts: Option<&'a Facts>,
+        }
+        let mut row = serde_json::to_value(Wire {
+            record: self,
+            facts,
+        })?;
         let fields = row.as_object_mut().context("Expected record")?;
         fields.remove("generated_title");
-        for link in fields
+        let links = fields
             .get_mut("links")
             .and_then(Value::as_array_mut)
-            .context("Expected links")?
-        {
+            .context("Expected links")?;
+        for (link, pin) in links.iter_mut().zip(&self.links) {
             link["root"] = json!(self.root);
+            if self.frozen_input(pin) {
+                link["pinned"] = true.into();
+            }
+        }
+        if self.kind() == Kind::Proof && self.name().is_empty() {
+            row["name"] = self.lean_name().into();
         }
         Ok(row)
     }
 
     pub fn unchecked(&self) -> Result<Value> {
-        let mut row = self.wire()?;
-        row["stale"] = json!(false);
-        row["status"] = json!(self.kind().initial_status());
-        if self.kind() == Kind::Proof {
-            row["name"] = json!(self.lean_name())
-        }
-        if self.kind() == Kind::Problem {
-            for (idx, l) in self.links.iter().enumerate() {
-                if self.frozen_input(l) {
-                    row["links"][idx]["pinned"] = json!(true);
-                }
-            }
-        }
-        Ok(row)
+        Facts::new(self.kind()).render(self)
     }
     // Programs receive the exact input revision in their JSON payload. A
     // deliberate re-pin can change this even if the parent only changed title.
@@ -327,32 +322,48 @@ impl Graph {
             .enumerate()
             .map(|(i, r)| (r.id.clone(), i))
             .collect();
-        let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut graph = Self {
+            records,
+            ids,
+            stale: HashSet::new(),
+        };
+        graph.stale = graph.stale_ids();
+        graph
+    }
+
+    fn stale_ids(&self) -> HashSet<String> {
         let mut pending = Vec::new();
-        for r in &records {
+        for (i, r) in self.records.iter().enumerate() {
+            if r.live_inputs().any(|l| {
+                self.ids
+                    .get(&l.id)
+                    .is_none_or(|&j| self.records[j].version != l.version)
+            }) {
+                pending.push(i);
+            }
+        }
+        // Most reads see only current inputs. Build reverse edges only if
+        // something actually needs to propagate through this selection.
+        let mut stale = HashSet::new();
+        if pending.is_empty() {
+            return stale;
+        }
+        let mut users = vec![Vec::new(); self.records.len()];
+        for (i, r) in self.records.iter().enumerate() {
             for link in r.live_inputs() {
-                users.entry(&link.id).or_default().push(&r.id);
-                if ids
-                    .get(&link.id)
-                    .is_none_or(|&i| records[i].version != link.version)
-                {
-                    pending.push(r.id.as_str())
+                if let Some(&j) = self.ids.get(&link.id) {
+                    users[j].push(i);
                 }
             }
         }
-        let mut stale = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if stale.insert(id.to_owned())
-                && let Some(next) = users.get(id)
-            {
-                pending.extend(next)
+        while let Some(i) = pending.pop() {
+            let id = &self.records[i].id;
+            if !stale.contains(id) {
+                stale.insert(id.clone());
+                pending.extend_from_slice(&users[i]);
             }
         }
-        Self {
-            records,
-            ids,
-            stale,
-        }
+        stale
     }
     pub fn get(&self, id: &str) -> Result<&Record> {
         self.ids
@@ -388,10 +399,11 @@ impl Graph {
         if same_version {
             return Ok((self, Vec::new()));
         }
-        let updated = Self::new(self.records);
-        let mut invalidated: Vec<_> = updated.stale.difference(&self.stale).cloned().collect();
+        let stale = self.stale_ids();
+        let mut invalidated: Vec<_> = stale.difference(&self.stale).cloned().collect();
+        self.stale = stale;
         invalidated.sort();
-        Ok((updated, invalidated))
+        Ok((self, invalidated))
     }
 }
 

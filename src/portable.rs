@@ -1,34 +1,40 @@
 //! Portable project snapshots. No worker starts on inspect or restore.
 use crate::{
-    Workspace, lean,
-    process::{Deadline, Phase},
-    store::Store,
+    Workspace, lean, publish_directory,
+    store::{DB, Store},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use caseless::Caseless;
+use rawzip::{CompressionMethod, FileReader, ZipArchive, ZipArchiveWriter, ZipEntry};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs::{self, File},
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tempfile::TempDir;
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod doctor;
 pub use doctor::diagnose;
 mod verify;
 pub use verify::verify;
 
-const DB: &str = ".propolis/workspace.sqlite3";
 const LIMIT: u64 = 16 << 30;
 const MAX_FILES: usize = 50000;
+const MAX_MANIFEST: u64 = 16 << 20;
 const RESEARCH: &str = "research.jsonl";
 const WRITE_VERSION: u32 = 2;
 const MANIFEST: &str = "manifest.json";
+const PROJECT_FILES: [&str; 4] = [
+    "lean-toolchain",
+    "lakefile.lean",
+    "lakefile.toml",
+    "lake-manifest.json",
+];
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Manifest {
@@ -91,59 +97,62 @@ impl Summary {
     }
 }
 
+fn visible(part: &str) -> bool {
+    !part.starts_with('.') && !matches!(part, "node_modules" | "target" | "build")
+}
+
 fn allowed(path: &str) -> bool {
     if let Some(asset) = path.strip_prefix("propolis-assets/") {
-        return asset.split('/').all(|part| {
-            !part.starts_with('.') && !matches!(part, "node_modules" | "target" | "build")
-        });
+        return asset.split('/').all(visible);
     }
-    if path == RESEARCH
-        || matches!(
-            path,
-            "lean-toolchain" | "lakefile.toml" | "lake-manifest.json"
-        )
-    {
+    if path == RESEARCH || PROJECT_FILES.contains(&path) {
         return true;
     }
     if let Some(rest) = path.strip_prefix("dist/propolis/") {
         return rest.split_once('/').is_some_and(|(dir, name)| {
-            !dir.starts_with('.')
-                && (matches!(name, "Proof.json" | "verification/Receipt.json")
-                    || [false, true].into_iter().any(|palomar| {
-                        crate::publication::artifacts(palomar).any(|file| file == name)
-                    }))
+            !dir.starts_with('.') && crate::publication::filenames().any(|file| file == name)
         });
     }
-    path.ends_with(".lean")
-        && !path.split('/').any(|s| {
-            s.starts_with('.') || matches!(s, "dist" | "node_modules" | "build" | "target")
-        })
+    path.ends_with(".lean") && path.split('/').all(|s| s != "dist" && visible(s))
 }
 fn valid(path: &str) -> bool {
     path.len() <= 1024
         && allowed(path)
         && path.split('/').all(|s| {
-            let base = s
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .trim_end_matches(' ')
-                .to_ascii_uppercase();
             !s.is_empty()
                 && !s.ends_with(['.', ' '])
                 && !s
                     .chars()
                     .any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
-                && !matches!(
-                    base.as_str(),
-                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                )
-                && !matches!(
-                    base.strip_prefix("COM")
-                        .or_else(|| base.strip_prefix("LPT")),
-                    Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-                )
+                && !crate::local::windows_device(s)
         })
+}
+
+// NUL sorts before any valid filename character, keeping each directory
+// next to all its descendants. Only adjacent names can introduce a new
+// spelling for an existing component or a file/directory conflict.
+fn check_names<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut paths: Vec<_> = paths.into_iter().collect();
+    paths.sort_by_cached_key(|p| {
+        p.nfd()
+            .default_case_fold()
+            .nfd()
+            .map(|c| if c == '/' { '\0' } else { c })
+            .collect::<String>()
+    });
+    for pair in paths.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let distinct = a
+            .split('/')
+            .zip(b.split('/'))
+            .find(|(x, y)| x != y)
+            .is_some_and(|(x, y)| !caseless::canonical_caseless_match_str(x, y));
+        ensure!(
+            distinct,
+            "Duplicate or conflicting archive paths: {a} and {b}"
+        );
+    }
+    Ok(())
 }
 
 fn transfer(mut input: impl Read, mut output: impl Write, budget: &mut u64) -> Result<String> {
@@ -163,29 +172,75 @@ fn transfer(mut input: impl Read, mut output: impl Write, budget: &mut u64) -> R
     Ok(hex::encode(hash.finalize()))
 }
 
+fn reserved_paths() -> Vec<&'static Path> {
+    PROJECT_FILES
+        .into_iter()
+        .chain(["propolis-assets", "dist/propolis"])
+        .map(Path::new)
+        .collect()
+}
+
+// On case-insensitive volumes a canonical lookup may succeed even when
+// the spelling stored on disk or in a ZIP would omit that input on repack.
+fn check_spelling(project: &Path, unseen: Vec<&Path>) -> Result<()> {
+    for name in unseen {
+        let path = project.join(name);
+        ensure!(
+            !path.try_exists()?,
+            "Use the exact spelling for project path {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn files(project: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut files = BTreeMap::new();
+    let dist = project.join("dist");
+    let publications = dist.join("propolis");
+    let assets = project.join("propolis-assets");
+    let mut unseen = reserved_paths();
     for e in WalkDir::new(project).into_iter().filter_entry(|e| {
+        // Follow the prefixes of the actual package files, including nested
+        // paper and verification paths. A package can be called build or target.
+        if let Ok(relative) = e.path().strip_prefix(&publications) {
+            let mut parts = relative.components();
+            let Some(package) = parts.next() else {
+                return true;
+            };
+            return !package.as_os_str().to_string_lossy().starts_with('.')
+                && crate::publication::filenames()
+                    .any(|file| Path::new(file).starts_with(parts.as_path()));
+        }
+        if e.path().starts_with(&dist) {
+            return e.depth() == 1;
+        }
         let n = e.file_name().to_string_lossy();
-        e.depth() == 0
-            || !e.file_type().is_dir()
-            || (!n.starts_with('.') && !matches!(n.as_ref(), "node_modules" | "build" | "target"))
+        e.depth() == 0 || visible(&n) && (n != "dist" || e.path().starts_with(&assets))
     }) {
         let e = e?;
+        let relative = e.path().strip_prefix(project)?;
+        if e.depth() <= 2 {
+            unseen.retain(|path| *path != relative);
+        }
         if e.file_type().is_dir() {
             continue;
         }
-        let name = e
-            .path()
-            .strip_prefix(project)?
+        let name = relative
             .to_str()
             .context("Project paths must be UTF-8")?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        if name == "propolis-assets" || name.starts_with("propolis-assets/") {
-            ensure!(
-                e.file_type().is_file(),
-                "Expected a regular research asset: {name}"
-            );
+        // WalkDir does not descend through links. A linked source directory
+        // can hide Lean modules even though its own name doesn't end in .lean.
+        if matches!(name.as_str(), "propolis-assets" | "dist/propolis") {
+            anyhow::bail!("Expected a directory at {name}");
+        }
+        if name == "dist"
+            || name.starts_with("propolis-assets/")
+            || name.starts_with("dist/propolis/")
+            || e.path_is_symlink() && e.path().is_dir()
+        {
+            ensure!(e.file_type().is_file(), "Unsupported project entry {name}");
         }
         if name == RESEARCH || !allowed(&name) {
             continue;
@@ -197,6 +252,16 @@ fn files(project: &Path) -> Result<BTreeMap<String, PathBuf>> {
         files.insert(name, e.into_path());
         ensure!(files.len() < MAX_FILES, "Too many project files");
     }
+    check_spelling(project, unseen)?;
+    // Generated names also reserve their paths for migration and replay.
+    let missing_pin = (!files.contains_key("lean-toolchain")).then_some("lean-toolchain");
+    check_names(
+        files
+            .keys()
+            .map(String::as_str)
+            .chain([MANIFEST, RESEARCH])
+            .chain(missing_pin),
+    )?;
     Ok(files)
 }
 
@@ -273,29 +338,21 @@ fn copy_file(src: &Path, dest: &Path, budget: &mut u64) -> Result<String> {
 pub(crate) fn before_migration(
     project: &Path,
     version: i64,
-    db: &rusqlite::Connection,
+    snapshot: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<TempDir> {
     let dir = tempfile::Builder::new()
         .prefix(&format!("before-schema-{version}-"))
         .tempdir_in(project.join(".propolis"))?;
-    let (mut hashes, mut budget) = capture_with(
-        project,
-        dir.path(),
-        |path| {
-            db.backup(
-                rusqlite::MAIN_DB,
-                path,
-                None::<fn(rusqlite::backup::Progress)>,
-            )?;
-            File::options().write(true).open(path)?.sync_all()?;
-            Ok(())
-        },
-        |name, src, budget| copy_file(src, &dir.path().join(name), budget),
-    )?;
-    hashes.insert(
-        DB.into(),
-        transfer(File::open(dir.path().join(DB))?, io::sink(), &mut budget)?,
-    );
+    let (mut hashes, mut budget) =
+        capture_with(project, dir.path(), snapshot, |name, src, budget| {
+            copy_file(src, &dir.path().join(name), budget)
+        })?;
+    let db = File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join(DB))?;
+    db.sync_all()?;
+    hashes.insert(DB.into(), transfer(db, io::sink(), &mut budget)?);
     let manifest = File::create_new(dir.path().join(MANIFEST))?;
     serde_json::to_writer(&manifest, &hashes)?;
     manifest.sync_all()?;
@@ -304,29 +361,53 @@ pub(crate) fn before_migration(
 
 /// Create a snapshot without replacing an existing archive.
 pub fn pack(project: &Path, out: &Path) -> Result<Value> {
+    let archive = serde_json::to_value(out).context("Archive path must be valid UTF-8")?;
     ensure!(
         out.extension().is_some_and(|s| s == "prop"),
         "Choose a .prop destination"
     );
+    let out = crate::local::native_target(out)?;
+    let staged = tempfile::NamedTempFile::new_in(parent(&out))?;
+    write_archive(project, staged.as_file())?;
+    let mut summary = inspect(staged.path())?;
+    staged
+        .persist_noclobber(out)
+        .context("Choose a new archive name")?;
+    summary["archive"] = archive;
+    Ok(summary)
+}
+
+fn add_file<T>(
+    archive: &mut ZipArchiveWriter<impl Write>,
+    name: &str,
+    write: impl FnOnce(&mut dyn Write) -> Result<T>,
+) -> Result<T> {
+    let (mut entry, options) = archive.new_file(name).start()?;
+    let mut stream = options.wrap(&mut entry);
+    let result = write(&mut stream)?;
+    let (_, descriptor) = stream.finish()?;
+    entry.finish(descriptor)?;
+    Ok(result)
+}
+
+fn write_archive(project: &Path, file: &File) -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent(out))?;
-    let mut zip = ZipWriter::new(staged.as_file_mut());
-    let opts = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Stored)
-        .large_file(true);
+    let mut zip = ZipArchiveWriter::new(BufWriter::new(file));
     let (mut hashes, mut budget) = capture(project, tmp.path(), |name, path, budget| {
-        zip.start_file(name, opts)?;
-        transfer(File::open(path)?, &mut zip, budget)
+        add_file(&mut zip, name, |out| {
+            transfer(File::open(path)?, out, budget)
+        })
     })?;
-    zip.start_file(RESEARCH, opts)?;
     let mut hash = Sha256::new();
-    Store::export_research(tmp.path(), |line| {
-        budget = budget
-            .checked_sub(line.len() as u64)
-            .context("Snapshot exceeds 16 GiB")?;
-        zip.write_all(line)?;
-        hash.update(line);
-        Ok(())
+    add_file(&mut zip, RESEARCH, |out| {
+        Store::export_research(tmp.path(), |line| {
+            budget = budget
+                .checked_sub(line.len() as u64)
+                .context("Snapshot exceeds 16 GiB")?;
+            out.write_all(line)?;
+            hash.update(line);
+            Ok(())
+        })
     })?;
     hashes.insert(RESEARCH.into(), hex::encode(hash.finalize()));
     let manifest = Manifest {
@@ -335,121 +416,219 @@ pub fn pack(project: &Path, out: &Path) -> Result<Value> {
         propolis: env!("CARGO_PKG_VERSION").into(),
         files: hashes,
     };
-    zip.start_file(MANIFEST, opts)?;
-    zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-    zip.finish()?.sync_all()?;
-    let check = tempfile::tempdir()?;
-    let mut summary = serde_json::to_value(extract(staged.path(), check.path())?)?;
-    staged
-        .persist_noclobber(out)
-        .context("Choose a new archive name")?;
-    summary["archive"] = json!(out);
-    Ok(summary)
-}
-
-// zip indexes the last header for each raw name. Check that its index covers
-// every central record, including on ZIP64 archives, before writing any file.
-fn check_directory(file: &File, archive: &ZipArchive<&File>) -> Result<()> {
-    ensure!(archive.len() <= MAX_FILES + 1, "Too many archive entries");
-    let mut reader = BufReader::new(file);
-    reader.seek(SeekFrom::Start(archive.central_directory_start()))?;
-    for _ in 0..archive.len() {
-        let mut header = [0; 46];
-        reader.read_exact(&mut header)?;
-        ensure!(header.starts_with(b"PK\x01\x02"), "Invalid ZIP directory");
-        // Variable fields following the fixed header: filename, extra, comment.
-        let skip = header[28..34]
-            .chunks_exact(2)
-            .map(|b| i64::from(u16::from_le_bytes([b[0], b[1]])))
-            .sum();
-        reader.seek_relative(skip)?;
-    }
-    let mut end = [0; 4];
-    reader.read_exact(&mut end)?;
-    ensure!(
-        matches!(&end, b"PK\x05\x06" | b"PK\x06\x06"),
-        "Duplicate or unexpected ZIP directory entry"
-    );
+    add_file(&mut zip, MANIFEST, |out| {
+        Ok(serde_json::to_writer_pretty(out, &manifest)?)
+    })?;
+    zip.finish()?.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
-fn extract(path: &Path, dir: &Path) -> Result<Summary> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(&file)?;
-    check_directory(&file, &archive)?;
-    let mut budget = LIMIT;
-    let mut seen = HashSet::new();
-    let mut hashes = BTreeMap::new();
-    let mut manifest: Option<Manifest> = None;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = std::str::from_utf8(entry.name_raw())?.to_owned();
+struct Member<'a> {
+    name: String,
+    offset: u64,
+    entry: ZipEntry<'a, FileReader>,
+}
+
+// Stream the directory into a bounded list. An untrusted entry count never
+// determines an allocation, and duplicate names cannot disappear in an index.
+fn members<'a>(
+    archive: &'a ZipArchive<FileReader>,
+    buffer: &mut [u8],
+) -> Result<(Manifest, Vec<Member<'a>>)> {
+    let mut directory = archive.entries(buffer);
+    let mut files = Vec::new();
+    let mut remaining = LIMIT;
+    let mut local = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+    let mut name_bytes = 0;
+    let mut manifest = None;
+    while let Some(header) = directory.next_entry()? {
+        ensure!(files.len() <= MAX_FILES, "Too many archive entries");
+        let name = std::str::from_utf8(header.file_path().as_bytes())?;
+        name_bytes += name.len() as u64;
         ensure!(
-            entry.is_file()
-                && !entry.is_symlink()
-                && entry.compression() == CompressionMethod::Stored
-                && seen.insert(name.to_lowercase()),
-            "Duplicate or unsupported archive entry {name}"
+            name_bytes <= MAX_MANIFEST + MANIFEST.len() as u64,
+            "Manifest too large"
+        );
+        ensure!(
+            name == MANIFEST || valid(name),
+            "Unsafe archive path {name}"
+        );
+        let size = header.uncompressed_size_hint();
+        if name == MANIFEST {
+            ensure!(manifest.is_none(), "Duplicate archive manifest");
+            ensure!(size <= MAX_MANIFEST, "Manifest too large");
+        } else {
+            remaining = remaining
+                .checked_sub(size)
+                .context("Snapshot exceeds 16 GiB")?;
+        }
+        let entry = archive.get_entry(header.wayfinder())?;
+        let file = entry.local_header(&mut local)?;
+        // Streamed ZIPs put the CRC and sizes after the payload. Older
+        // Propolis archives store them in the local header.
+        let declared = match entry.reader().data_descriptor()? {
+            Some(d) => (d.crc32(), d.compressed_size(), d.uncompressed_size()),
+            None => (
+                file.crc32(),
+                file.compressed_size_hint(),
+                file.uncompressed_size_hint(),
+            ),
+        };
+        ensure!(
+            !header.is_dir()
+                && matches!(header.mode().value() & 0o170000, 0 | 0o100000)
+                && !header.flags().is_encrypted()
+                && header.flags() == file.flags()
+                && header.compressed_size_hint() == size
+                && declared == (header.crc32(), size, size)
+                && header.compression_method() == CompressionMethod::STORE
+                && file.compression_method() == CompressionMethod::STORE
+                && file.file_path().as_bytes() == name.as_bytes(),
+            "Unsupported or inconsistent archive entry {name}"
         );
         if name == MANIFEST {
-            ensure!(entry.size() <= 16 << 20, "Manifest too large");
-            manifest = Some(serde_json::from_reader(entry.take((16 << 20) + 1))?);
-            continue;
+            let input = entry.verifying_reader(entry.reader());
+            manifest = Some(serde_json::from_reader::<_, Manifest>(BufReader::new(
+                input,
+            ))?);
         }
-        ensure!(
-            valid(&name) && entry.size() <= budget,
-            "Unsafe or oversized entry {name}"
-        );
-        let dest = dir.join(&name);
-        fs::create_dir_all(parent(&dest))?;
-        let file = File::create_new(dest)?;
-        hashes.insert(name, transfer(&mut entry, &file, &mut budget)?);
-        file.sync_all()?;
+        files.push(Member {
+            name: name.to_owned(),
+            offset: header.local_header_offset(),
+            entry,
+        });
     }
-    let manifest = manifest.context("Missing .prop manifest")?;
-    ensure!(manifest.format == "propolis", "Unknown archive format");
     ensure!(
-        manifest.files == hashes && hashes.contains_key("lean-toolchain"),
-        "Snapshot inventory or SHA-256 mismatch"
+        files.len() as u64 == archive.entries_hint(),
+        "Invalid ZIP entry count"
     );
-    lean::toolchain(dir)?;
+    check_names(files.iter().map(|file| file.name.as_str()))?;
+    let manifest = manifest.context("Missing archive manifest")?;
+    ensure!(manifest.format == "propolis", "Unknown archive format");
     ensure!(
         manifest.version == WRITE_VERSION,
         "Unsupported .prop version {}. Use a compatible release of Propolis.",
         manifest.version
     );
-    ensure!(hashes.contains_key(RESEARCH), "Missing research stream");
+    ensure!(
+        manifest.files.contains_key(RESEARCH),
+        "Missing research stream"
+    );
+    ensure!(
+        manifest.files.contains_key("lean-toolchain"),
+        "Missing Lean toolchain"
+    );
+    ensure!(
+        files.len() == manifest.files.len() + 1,
+        "Snapshot inventory mismatch"
+    );
+
+    // In physical order, each file must finish before the next header. Verify
+    // the complete inventory before even a temporary payload is created.
+    files.sort_unstable_by_key(|f| f.offset);
+    let mut limit = archive.directory_offset();
+    for file in files.iter().rev() {
+        ensure!(
+            file.entry.compressed_data_range().1 <= limit,
+            "Overlapping ZIP entries"
+        );
+        limit = file.offset;
+        ensure!(
+            file.name == MANIFEST || manifest.files.contains_key(&file.name),
+            "Undeclared archive entry {}",
+            file.name
+        );
+    }
+    Ok((manifest, files))
+}
+
+fn extract(path: &Path, dir: &Path, durable: bool) -> Result<Summary> {
+    let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+    let archive = ZipArchive::from_file(File::open(path)?, &mut buffer)?;
+    let (manifest, files) = members(&archive, &mut buffer)?;
+    let mut budget = LIMIT;
+    let mut unseen = reserved_paths();
+    for Member { name, entry, .. } in files {
+        if name == MANIFEST {
+            continue;
+        }
+        unseen.retain(|path| !Path::new(&name).starts_with(path));
+        let dest = dir.join(&name);
+        fs::create_dir_all(parent(&dest))?;
+        let file = File::create_new(dest)?;
+        let input = entry.verifying_reader(entry.reader());
+        ensure!(
+            transfer(input, &file, &mut budget)? == manifest.files[&name],
+            "SHA-256 mismatch for {name}"
+        );
+        if durable && name != RESEARCH {
+            file.sync_all()?;
+        }
+    }
+    drop(archive);
+    check_spelling(dir, unseen)?;
+    lean::toolchain(dir)?;
     let stream = dir.join(RESEARCH);
     Store::import_research(dir, File::open(&stream)?)?;
     fs::remove_file(stream)?;
     Summary::check(
         dir,
         Some(ArchiveInfo {
-            files: hashes.len(),
+            files: manifest.files.len(),
             version: manifest.version,
             created_by: manifest.propolis,
-            inventory: hashes.into_keys().collect(),
+            inventory: manifest.files.into_keys().collect(),
             verification: "historical",
             notice: "Includes private history and job output. Checksums do not authenticate the author. Review code before running it.",
         }),
     )
 }
 
-/// Read only the schema marker. Recheck it once owners have stopped.
+/// Check the workspace layout without migrating it. Recheck after owners stop.
 pub fn compatible(project: &Path, target: i64) -> Result<bool> {
-    let path = project.join(DB);
-    if !path.try_exists()? {
-        return Ok(true);
+    Ok(Store::schema_version(project)?.is_none_or(|version| version <= target))
+}
+
+/// Hash the portable research stream on one audited, read-only SQLite snapshot.
+///
+/// # Errors
+/// Returns an error if the database is unreadable or its history is inconsistent.
+pub fn history_digest(project: &Path) -> Result<String> {
+    Store::history_digest(project)
+}
+
+/// Test a trusted candidate executable after services drain.
+///
+/// # Errors
+/// Fails if the reader cannot reproduce the complete history within the time limit.
+pub fn check_downgrade(project: &Path, candidate: &Path, version: &str) -> Result<()> {
+    if !Store::database_exists(project)? {
+        return Ok(());
     }
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let timeout = Duration::from_secs(600);
+    let mut cmd = std::process::Command::new(candidate);
+    cmd.arg("--project").arg(project);
+    let digest = if version == "0.5.0" {
+        // The baseline predates history-digest. Its pack command also
+        // inspects the finished archive before reporting success.
+        let tmp = tempfile::tempdir()?;
+        let archive = tmp.path().join("candidate.prop");
+        cmd.args(["pack", "--output"]).arg(&archive);
+        crate::run_update(cmd, timeout)?;
+        let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+        let zip = ZipArchive::from_file(File::open(archive)?, &mut buffer)?;
+        let (manifest, _) = members(&zip, &mut buffer)?;
+        manifest.files[RESEARCH].clone()
+    } else {
+        cmd.arg("history-digest");
+        crate::run_update(cmd, timeout)?.trim().to_owned()
+    };
     ensure!(
-        version >= crate::store::BASELINE,
-        "Unsupported workspace schema {version}"
+        digest == history_digest(project)?,
+        "Candidate would change the saved research history"
     );
-    Ok(version <= target)
+    Ok(())
 }
 
 /// Prepare a side-by-side project before switching to an older executable.
@@ -493,24 +672,24 @@ pub fn rollback_copy(project: &Path, target: i64) -> Result<Option<tempfile::Tem
 }
 
 fn recover_image(src: &Path, project: &Path, v: i64) -> Result<TempDir> {
-    let copy = tempfile::Builder::new()
-        .prefix("propolis-recovered-")
-        .tempdir_in(parent(project))?;
-    fs::create_dir(copy.path().join(".propolis"))?;
-    let dest = copy.path().join(DB);
-    let mut budget = LIMIT;
-    let manifest = File::open(src.join(MANIFEST))?;
-    ensure!(
-        manifest.metadata()?.len() <= 64 << 20,
-        "Recovery inventory too large"
-    );
-    let expected: BTreeMap<String, String> = serde_json::from_reader(manifest)?;
+    ensure!(Store::database_exists(src)?, "Missing recovery database");
+    let manifest = src.join(MANIFEST);
+    let meta = crate::local::file(&manifest)?.context("Missing recovery inventory")?;
+    ensure!(meta.len() <= 64 << 20, "Recovery inventory too large");
+    let mut reader = serde_json::Deserializer::from_reader(BufReader::new(File::open(manifest)?));
+    let expected = inventory(&mut reader)?;
+    reader.end()?;
     let mut paths = files(src)?;
     paths.insert(DB.into(), src.join(DB));
     ensure!(
         paths.keys().eq(expected.keys()),
         "Incomplete recovery image"
     );
+    let copy = tempfile::Builder::new()
+        .prefix("propolis-recovered-")
+        .tempdir_in(parent(project))?;
+    fs::create_dir(copy.path().join(".propolis"))?;
+    let mut budget = LIMIT;
     for (name, path) in paths {
         ensure!(
             path.symlink_metadata()?.is_file()
@@ -518,19 +697,7 @@ fn recover_image(src: &Path, project: &Path, v: i64) -> Result<TempDir> {
             "Recovery checksum mismatch for {name}"
         );
     }
-    let db =
-        rusqlite::Connection::open_with_flags(&dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
-    ensure!(
-        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == v,
-        "Recovery image has the wrong schema"
-    );
-    ensure!(
-        db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok"
-            && !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
-        "Invalid recovery image"
-    );
-    drop(db);
+    Store::check_recovery(copy.path(), v)?;
     fs::write(copy.path().join(".propolis/.gitignore"), "*\n")?;
     Ok(copy)
 }
@@ -540,19 +707,19 @@ pub fn inspect(path: &Path) -> Result<Value> {
     Ok(serde_json::to_value(extract(
         path,
         tempfile::tempdir()?.path(),
+        false,
     )?)?)
 }
 
 /// Restore only into a new directory. Interrupted jobs are never resumed.
 pub fn restore(path: &Path, dest: &Path) -> Result<Value> {
+    let project = serde_json::to_value(dest).context("Destination must be valid UTF-8")?;
     ensure!(!dest.try_exists()?, "Choose a new project directory");
     let tmp = tempfile::tempdir_in(parent(dest))?;
-    let mut report = serde_json::to_value(extract(path, tmp.path())?)?;
+    let mut report = serde_json::to_value(extract(path, tmp.path(), true)?)?;
     drop(Store::open(tmp.path(), false)?);
-    fs::write(tmp.path().join(".propolis/.gitignore"), "*\n")?;
-    ensure!(!dest.try_exists()?, "Destination already exists");
-    fs::rename(tmp.path(), dest)?;
-    report["project"] = json!(dest);
+    publish_directory(tmp.path(), dest)?;
+    report["project"] = project;
     Ok(report)
 }
 
@@ -561,10 +728,192 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_schema_does_not_imply_same_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("earlier.prop");
+        let ws = Workspace::open(dir.path(), false)?;
+        ws.handle(json!({"op":"open","objective":"Exact values"}))?;
+        pack(dir.path(), &archive)?;
+        let digest = history_digest(dir.path())?;
+        let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+        let zip = ZipArchive::from_file(File::open(archive)?, &mut buffer)?;
+        let (manifest, _) = members(&zip, &mut buffer)?;
+        assert_eq!(digest, manifest.files[RESEARCH]);
+        ws.handle(json!({"op":"write","content":"An extra revision"}))?;
+        assert_ne!(digest, history_digest(dir.path())?);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_manifest_keys_are_not_overwritten() {
         let input =
             r#"{"format":"propolis","version":2,"propolis":"0.5.0","files":{"a":"old","a":"new"}}"#;
         assert!(serde_json::from_str::<Manifest>(input).is_err());
+    }
+
+    #[test]
+    fn invalid_inventories_fail_before_any_payload_is_written() -> Result<()> {
+        for (version, reason) in [
+            (WRITE_VERSION + 1, "Unsupported .prop version"),
+            (WRITE_VERSION, "Undeclared archive entry Extra.lean"),
+        ] {
+            let file = tempfile::NamedTempFile::new()?;
+            let mut zip = ZipArchiveWriter::new(file.as_file());
+            add_file(&mut zip, "lean-toolchain", |out| Ok(out.write_all(b"pin")?))?;
+            add_file(&mut zip, "Extra.lean", |_| Ok(()))?;
+            add_file(&mut zip, MANIFEST, |out| {
+                Ok(serde_json::to_writer(
+                    out,
+                    &json!({
+                        "format":"propolis", "version":version, "propolis":"test",
+                        "files":{"lean-toolchain":"a","research.jsonl":"b"}
+                    }),
+                )?)
+            })?;
+            zip.finish()?;
+            let dir = TempDir::new()?;
+            let error = extract(file.path(), dir.path(), false)
+                .err()
+                .context("Accepted invalid archive")?;
+            assert!(error.to_string().contains(reason), "{error:#}");
+            assert!(fs::read_dir(dir.path())?.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_paths_reject_colliding_components_in_either_order() -> Result<()> {
+        for [a, b] in [
+            ["A.lean", "a.lean/B.lean"],
+            ["Ω/First.lean", "Ω/Other.lean"],
+            ["é.lean", "e\u{301}.lean"],
+            ["Σ.lean", "ς.lean"],
+            ["Straße.lean", "STRASSE.lean"],
+        ] {
+            for (first, second) in [(a, b), (b, a)] {
+                assert!(check_names([first, "a.lean!.lean", second]).is_err());
+            }
+        }
+        check_names(["Ω/First.lean", "Ω/Second.lean"])
+    }
+
+    #[test]
+    fn restore_cannot_replace_a_directory_claimed_during_extraction() -> Result<()> {
+        let root = TempDir::new()?;
+        let staged = tempfile::tempdir_in(root.path())?;
+        let dest = root.path().join("project");
+        fs::create_dir(&dest)?;
+        assert!(publish_directory(staged.path(), &dest).is_err());
+        assert!(staged.path().is_dir() && dest.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_rejects_directory_aliases_of_generated_files() -> Result<()> {
+        for name in ["MANIFEST.JSON", "Research.jsonl", "Lean-Toolchain"] {
+            let src = TempDir::new()?;
+            let folder = src.path().join(name);
+            fs::create_dir(&folder)?;
+            fs::write(folder.join("Proof.lean"), "def x := 1")?;
+            assert!(files(src.path()).is_err(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_spelling_depends_on_the_host_filesystem() -> Result<()> {
+        for canonical in PROJECT_FILES
+            .into_iter()
+            .chain(["propolis-assets", "dist/propolis"])
+        {
+            let src = TempDir::new()?;
+            let variant = src.path().join(canonical.to_ascii_uppercase());
+            if PROJECT_FILES.contains(&canonical) {
+                fs::write(variant, "")?;
+            } else {
+                fs::create_dir_all(variant)?;
+            }
+            let exact = src.path().join(canonical);
+            assert_eq!(files(src.path()).is_err(), exact.exists(), "{canonical}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rejects_a_linked_manifest_before_reading_it() -> Result<()> {
+        let src = TempDir::new()?;
+        fs::create_dir(src.path().join(".propolis"))?;
+        let db = src.path().join(DB);
+        fs::write(&db, "{}")?;
+        std::os::unix::fs::symlink(db, src.path().join(MANIFEST))?;
+        let error = recover_image(src.path(), src.path(), crate::store::BASELINE).unwrap_err();
+        assert!(error.to_string().contains(MANIFEST), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn capture_keeps_all_publication_files_without_package_caches() -> Result<()> {
+        let src = TempDir::new()?;
+        let mut expected = BTreeMap::new();
+        for file in crate::publication::filenames() {
+            let name = format!("dist/propolis/build/{file}");
+            let path = src.path().join(&name);
+            fs::create_dir_all(parent(&path))?;
+            fs::write(&path, "")?;
+            expected.insert(name, path);
+        }
+        let cache = src.path().join("dist/propolis/build/cache/Proof.lean");
+        fs::create_dir_all(parent(&cache))?;
+        fs::write(cache, "")?;
+        assert_eq!(files(src.path())?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_cannot_silently_omit_an_asset_or_publication_tree() -> Result<()> {
+        for name in ["propolis-assets", "dist/propolis"] {
+            let src = TempDir::new()?;
+            let path = src.path().join(name);
+            fs::create_dir_all(parent(&path))?;
+            fs::write(path, "expected a folder")?;
+            assert!(files(src.path()).is_err(), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            let src = TempDir::new()?;
+            let package = src.path().join("dist/propolis/linked");
+            fs::create_dir_all(parent(&package))?;
+            std::os::unix::fs::symlink(src.path(), package)?;
+            assert!(files(src.path()).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_checks_source_links_only_inside_the_portable_tree() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let src = TempDir::new()?;
+        let shared = TempDir::new()?;
+        let module = shared.path().join("Lemma.lean");
+        fs::write(&module, "def x := 1")?;
+        symlink(&module, src.path().join("notes.txt"))?;
+        for ignored in [
+            "build",
+            "dist/other",
+            "dist/propolis/build/cache",
+            "src/dist",
+        ] {
+            let dir = src.path().join(ignored);
+            fs::create_dir_all(parent(&dir))?;
+            symlink(shared.path(), dir)?;
+        }
+        assert!(files(src.path())?.is_empty());
+        symlink(shared.path(), src.path().join("Proofs"))?;
+        let error = files(src.path()).unwrap_err();
+        assert!(error.to_string().contains("Proofs"), "{error:#}");
+        Ok(())
     }
 
     #[test]

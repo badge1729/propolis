@@ -214,13 +214,6 @@ fn draft(mut wire: Value, op: Op, editing: bool, check: bool) -> Result<Draft> {
     } else if !pins.is_empty() {
         d.links.get_or_insert_default().extend(pins);
     }
-    if d.witness.is_some() {
-        ensure!(
-            matches!(d.tag.as_deref(), None | Some("counterexample")),
-            "A witness has tag counterexample"
-        );
-        d.tag = Some("counterexample".into());
-    }
     let target = d
         .links
         .iter()

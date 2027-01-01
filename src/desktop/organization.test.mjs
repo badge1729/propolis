@@ -95,10 +95,21 @@ test('a deep link reveals its root, branch and record pages even among 10,000 re
       for(let n=node;n;n=n.parent){
         assert.ok(expanded.get(n.id));
         const siblings=n.parent?.children??tree.roots;
-        assert.ok(page(siblings,'groups:'+(n.parent?.id??''),pages).rows.includes(n));
+        assert.ok(page(siblings,'groups:'+(n.parent?.id??''),pages,tree.folderSize).rows.includes(n));
       }
     }
   }
+});
+
+test('expanding a wide root page keeps subareas bounded and a deep selection visible',()=>{
+  const rows=Array.from({length:2048},(_,i)=>({id:'@'+i,area:'Area '+(i%32)+' / Case '+Math.floor(i/32)}));
+  const tree=treeFor(organize(rows)),pages=new Map();
+  revealItem(tree,'@2047',new Map(),pages);
+  const roots=page(tree.roots,'groups:',pages,tree.folderSize).rows;
+  const children=roots.flatMap(root=>page(root.children,'groups:'+root.id,pages,tree.folderSize).rows);
+  assert.ok(roots.length+children.length<=160);
+  assert.ok(children.includes(tree.locations.get('@2047').node));
+  assert.equal(treeFor(organize(rows.slice(0,32))).folderSize,32);
 });
 
 test('the last page clamps after a refresh, and long labels never become unbounded nesting',()=>{

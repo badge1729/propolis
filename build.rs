@@ -8,6 +8,18 @@ fn main() {
     {
         return;
     }
+    // Keep the executable synchronous in shells while letting Explorer launch
+    // it without a console on Windows 11 24H2 and later.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let manifest = "src/desktop/propolis.manifest";
+        println!("cargo::rerun-if-changed={manifest}");
+        println!("cargo::rustc-link-arg-bin=propolis=/MANIFEST:EMBED");
+        let path = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join(manifest);
+        println!(
+            "cargo::rustc-link-arg-bin=propolis=/MANIFESTINPUT:{}",
+            path.display()
+        );
+    }
     for input in [
         "Propolis.cs",
         "Propolis.ico",

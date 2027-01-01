@@ -78,7 +78,8 @@ try {
     const out = format === "paper" ? stream([JSON.stringify({...finish,timeoutMs:450000})])[1] : JSON.parse(run(...request, '--paper-revision', '1', '--metadata', 'metadata.json', '--timeout-ms', '450000', ...extra))
     console.log(format, out.directory, out.comparator)
     assert.equal(out.status, 'finalized')
-    const receipt = JSON.parse(fs.readFileSync(out.receipt,'utf8'))
+    const original = fs.readFileSync(out.receipt,'utf8')
+    const receipt = JSON.parse(original)
     assert.equal(receipt.format, format)
     assert.equal(receipt.lakeBuild, 'passed')
     assert(receipt.verification.freshReplay)
@@ -102,6 +103,29 @@ try {
     const verified = JSON.parse(execFileSync(exe, ['verify', out.directory, '--trust'], opts))
     assert.equal(verified.replay, 'passed')
     assert.equal(verified.theorem, receipt.verification.theorem)
+    // Hashes alone cannot justify an inconsistent publication receipt.
+    for (const invalid of [
+      JSON.stringify({...receipt, lakeBuild:'failed'}),
+      JSON.stringify({...receipt, comparator:'failed'}),
+      JSON.stringify({...receipt, paper:{...receipt.paper, id:receipt.id}}),
+      original.replace('"Paper.pdf":', '"Paper.pdf":"duplicate","Paper.pdf":')
+    ]) {
+      fs.writeFileSync(out.receipt, invalid)
+      assert.throws(()=>execFileSync(exe, ['verify', out.directory], {...opts,stdio:'pipe'}),
+        err=>/Lake build|Comparator|manuscript revision|duplicate/i.test(err.stdout+err.stderr))
+    }
+    if (format === 'palomar') {
+      const file = path.join(out.directory, 'comparator.json')
+      const config = fs.readFileSync(file, 'utf8')
+      const altered = JSON.stringify({...JSON.parse(config), theorem_names:['other']})
+      const sha256 = {...receipt.sha256, 'comparator.json':crypto.createHash('sha256').update(altered).digest('hex')}
+      fs.writeFileSync(file, altered)
+      fs.writeFileSync(out.receipt, JSON.stringify({...receipt, sha256}))
+      assert.throws(()=>execFileSync(exe, ['verify', out.directory], {...opts,stdio:'pipe'}),
+        err=>/Comparator settings/i.test(err.stdout+err.stderr))
+      fs.writeFileSync(file, config)
+    }
+    fs.writeFileSync(out.receipt, original)
     const unexpected = path.join(out.directory, format==='paper' ? 'Solution.lean' : 'Proof.lean')
     fs.writeFileSync(unexpected,'unexpected')
     assert.throws(()=>execFileSync(exe, ['verify', out.directory], {...opts,stdio:'pipe'}),

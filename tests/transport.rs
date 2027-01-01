@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -143,6 +144,16 @@ print("done")"#
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(reply["status"], "error", "{reply}");
     }
+    fn reject_second_service(&self) {
+        // serve reports startup errors on stderr. A successful second owner
+        // would print "listening" and never exit, so bound the wait.
+        let mut next = Dialogue::start(self.cli().arg("serve"));
+        assert!(matches!(
+            next.replies.recv_timeout(Duration::from_secs(15)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(!next.child.wait().unwrap().success());
+    }
 }
 
 impl Drop for Project {
@@ -167,26 +178,79 @@ fn success_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+// Agents can send an opening context before consuming any input. Drain
+// stdout concurrently even when both directions exceed the pipe buffer.
+struct Dialogue {
+    child: Child,
+    replies: mpsc::Receiver<std::io::Result<String>>,
+}
+
+impl Dialogue {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, replies }
+    }
+
+    fn read(&self) -> Value {
+        let line = self
+            .replies
+            .recv_timeout(Duration::from_secs(15))
+            .expect("waiting for the agent's first reply")
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn finish(mut self, input: &[u8]) -> Vec<Value> {
+        let mut stdin = self.child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let (tx, written) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(stdin.write_all(&input));
+        });
+        let until = Instant::now() + Duration::from_secs(60);
+        let remaining = || until.saturating_duration_since(Instant::now());
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until, "stdio client did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.child.wait().unwrap().success());
+        written.recv_timeout(remaining()).unwrap().unwrap();
+        let mut output = Vec::new();
+        loop {
+            match self.replies.recv_timeout(remaining()) {
+                Ok(line) => output.push(serde_json::from_str(&line.unwrap()).unwrap()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return output,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("stdio output remained open"),
+            }
+        }
+    }
+}
+
+impl Drop for Dialogue {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 fn lines(command: &mut Command, stdin: impl AsRef<[u8]>) -> Vec<Value> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_ref())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    success(&output);
-    std::str::from_utf8(&output.stdout)
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect()
+    Dialogue::start(command).finish(stdin.as_ref())
 }
 
 #[test]
@@ -262,9 +326,7 @@ fn explorer_and_an_agent_can_spell_the_same_installation_differently() {
 // A trailing byte changes the checksum without changing the test client's
 // behavior. Do not modify signed Mach-O images on Apple platforms.
 #[cfg(any(windows, target_os = "linux"))]
-#[test]
-fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
-    use sha2::{Digest, Sha256};
+fn rollback_pair() -> (Project, PathBuf, PathBuf) {
     let mut p = Project::new();
     let dir = p._temp.path().join("test installation");
     fs::create_dir(&dir).unwrap();
@@ -278,7 +340,54 @@ fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
         .unwrap()
         .write_all(b"1")
         .unwrap();
-    let hash = |path: &std::path::Path| hex::encode(Sha256::digest(fs::read(path).unwrap()));
+    let skill = p._temp.path().join(".agents/skills/propolis");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        include_str!("fixtures/skill-v0.4.0.md"),
+    )
+    .unwrap();
+    (p, dir, previous)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn hash(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    std::io::copy(&mut fs::File::open(path).unwrap(), &mut digest).unwrap();
+    hex::encode(digest.finalize())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn retrying_an_interrupted_rollback_completes_only_the_committed_switch() {
+    let (p, dir, previous) = rollback_pair();
+    let (before, after) = (hash(&previous), hash(&p.exe));
+    let incoming = dir.join(".propolis.previous.tmp");
+    let pending = dir.join(".propolis.rollback.tmp");
+    let receipt = dir.join(".propolis.rollback");
+    // The executable has switched. The prior receipt and backup are still
+    // present and the outgoing executable awaits promotion to the new backup.
+    fs::rename(&previous, &incoming).unwrap();
+    fs::copy(&p.exe, &previous).unwrap();
+    fs::write(&receipt, format!("{after} {before}")).unwrap();
+    fs::write(&pending, format!("{before} {after}")).unwrap();
+    let result = p.run(&["update", "--rollback"]);
+    assert_eq!(result["status"], "recovered", "{result}");
+    assert_eq!(result["skills"]["codex"], "refreshed");
+    assert_eq!(hash(&p.exe), after);
+    assert_eq!(hash(&previous), before);
+    assert_eq!(
+        fs::read_to_string(receipt).unwrap(),
+        format!("{before} {after}")
+    );
+    assert!(!incoming.exists() && !pending.exists());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
+    let (p, dir, previous) = rollback_pair();
     let (before, after) = (hash(&p.exe), hash(&previous));
     fs::write(dir.join(".propolis.rollback"), format!("{after} {before}")).unwrap();
 
@@ -320,7 +429,14 @@ fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
     fs::remove_file(p.project.join("ready")).unwrap();
     let done = success_json(&slow.wait_with_output().unwrap());
     assert_eq!(done["result"]["output"].as_str().unwrap().trim(), "done");
+    let skills = p._temp.path().join(".agents/skills/propolis");
     let result = p.run(&update);
+    assert_eq!(result["skills"]["codex"], "refreshed");
+    assert_eq!(
+        fs::read_to_string(skills.join("SKILL.md")).unwrap(),
+        include_str!("../skills/propolis/SKILL.md").replace("\r\n", "\n")
+    );
+    assert!(!p._temp.path().join(".claude").exists());
     assert_eq!(result["status"], "rolled-back");
     assert_eq!(result["drained"].as_array().unwrap().len(), 2);
     assert_eq!(hash(&p.exe), after);
@@ -666,6 +782,20 @@ fn invalid_utf8_is_local_to_one_line_in_both_stdio_protocols() {
     assert_eq!(mcp[1]["result"], json!({}));
 }
 
+#[cfg(windows)]
+#[test]
+fn inherited_windows_registry_permissions_are_never_adopted() {
+    let mut p = Project::new();
+    fs::create_dir(&p.sessions).unwrap();
+    let output = p.cli().arg("sessions").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("owner-only"));
+    assert_eq!(fs::read_dir(&p.sessions).unwrap().count(), 0);
+    p.sessions = p.sessions.join("private");
+    assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
+    assert_eq!(p.run(&["sessions"])["sessions"], json!([]));
+}
+
 #[test]
 fn invalid_registry_fails_before_project_creation_then_recovers() {
     let p = Project::new();
@@ -698,6 +828,43 @@ fn non_unicode_project_paths_fail_cleanly_before_init_writes_a_pin() {
     let message: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert!(message["error"].as_str().unwrap().contains("UTF-8"));
     assert!(!path.exists());
+    fs::create_dir(&path).unwrap();
+    let relative = Command::new(EXE)
+        .current_dir(&path)
+        .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
+        .args(["open", "Question", "--project", "new"])
+        .output()
+        .unwrap();
+    assert!(!relative.status.success());
+    assert!(!path.join("new").exists());
+    let report = Command::new(EXE)
+        .arg("--project")
+        .arg(&path)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(!report.status.success());
+    let message: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert!(message["error"].is_string());
+    assert!(!path.join(".propolis").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_executable_paths_fail_before_persistent_writes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let mut p = Project::new();
+    let mut owner = p.cli();
+    p.exe = p._temp.path().join(OsStr::from_bytes(b"propolis\xff"));
+    fs::copy(EXE, &p.exe).unwrap();
+    assert_eq!(p.run(&["list", "--memory"])["investigations"], json!([]));
+    p.reject(&["open", "Question"]);
+    assert!(!p.project.join(".propolis").exists());
+    p.reject(&["list"]);
+    assert!(!p.project.join(".propolis").exists());
+    // A client that can attach to an existing service never publishes itself.
+    success(&owner.arg("list").output().unwrap());
+    assert_eq!(p.run(&["list"])["investigations"], json!([]));
 }
 
 #[test]
@@ -705,9 +872,12 @@ fn init_respects_the_existing_pin_and_agent_recovers_from_bad_input() {
     let p = Project::new();
     assert_eq!(p.run(&["init"])["created"], json!(["lean-toolchain"]));
     let pin = p.project.join("lean-toolchain");
+    fs::write(&pin, "--help").unwrap();
+    assert!(!p.cli().arg("init").output().unwrap().status.success());
+    assert_eq!(fs::read_to_string(&pin).unwrap(), "--help");
     fs::write(&pin, "custom-version").unwrap();
     assert_eq!(p.run(&["init"])["created"], json!([]));
-    assert_eq!(fs::read_to_string(pin).unwrap(), "custom-version");
+    assert_eq!(fs::read_to_string(&pin).unwrap(), "custom-version");
     let output = lines(
         p.cli().args(["agent", "--memory"]),
         "not json\n[]\n{\"op\":\"list\"}\n{\"op\":\"unknown-operation\"}\n{\"op\":\"list\"}\n",
@@ -856,23 +1026,32 @@ fn concurrent_shell_clients_share_a_single_daemon_and_stop_is_idempotent() {
 }
 
 #[test]
+fn stopping_during_a_wait_preserves_the_committed_job_across_restart() {
+    let p = Project::new();
+    let root = p.run(&["open", "Graceful retirement"])["root"].clone();
+    let before = p.instance();
+    let client = p.waiting_run(&root);
+    assert_eq!(p.run(&["stop"])["status"], "stopped");
+    p.assert_no_channels();
+    let jobs = p.request(json!({"op":"jobs","root":root}));
+    assert_ne!(p.instance(), before);
+    let receipt = success_json(&client.wait_with_output().unwrap());
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1, "{jobs}");
+    assert_eq!(jobs["jobs"][0]["status"], "cancelled", "{jobs}");
+    assert_eq!(jobs["jobs"][0]["id"], receipt["job"]["id"], "{receipt}");
+}
+
+#[test]
 fn foreground_service_detects_conflicts_and_can_be_restarted_after_a_crash() {
     let p = Project::new();
-    let mut server = p.cli().arg("serve").stdout(Stdio::piped()).spawn().unwrap();
-    let mut line = String::new();
-    BufReader::new(server.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&line).unwrap()["status"],
-        "listening"
-    );
-    assert!(!p.cli().arg("serve").output().unwrap().status.success());
+    let mut server = Dialogue::start(p.cli().arg("serve"));
+    assert_eq!(server.read()["status"], "listening");
+    p.reject_second_service();
     let root = p.run(&["open", "Recover me"])["root"].clone();
     let before = p.instance();
     let mut client = p.waiting_run(&root);
-    server.kill().unwrap();
-    server.wait().unwrap();
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
     fs::remove_file(p.project.join("ready")).unwrap();
     let start = Instant::now();
     while client.try_wait().unwrap().is_none() {
@@ -894,6 +1073,26 @@ fn foreground_service_detects_conflicts_and_can_be_restarted_after_a_crash() {
     assert_eq!(jobs["jobs"][0]["status"], "interrupted");
     assert_eq!(p.run(&["stop"])["status"], "stopped");
     p.assert_no_channels();
+}
+
+#[test]
+#[cfg(unix)]
+fn replacing_a_live_project_path_cannot_redirect_an_edit() {
+    let p = Project::new();
+    let root = p.run(&["open", "Original"])["root"].clone();
+    let owner = p.instance();
+    let moved = p.project.with_file_name("moved");
+    fs::rename(&p.project, &moved).unwrap();
+    fs::create_dir(&p.project).unwrap();
+    p.reject(&["request", r#"{"op":"write","content":"wrong project"}"#]);
+    p.reject_second_service();
+    assert_eq!(p.instance(), owner);
+    fs::rename(&p.project, p.project.with_file_name("replacement")).unwrap();
+    fs::rename(moved, &p.project).unwrap();
+    assert_eq!(
+        p.request(json!({"op":"write","root":root,"content":"first"}))["id"],
+        "@1"
+    );
 }
 
 #[test]
@@ -928,6 +1127,37 @@ fn a_different_registry_cannot_take_over_a_running_project() {
     assert_ne!(other.instance(), instance);
 }
 
+#[cfg(windows)]
+#[test]
+fn deep_unicode_projects_can_archive_and_resume() {
+    let mut p = Project::new();
+    // Exercise both Win32's normal path limit and the default SQLite VFS's
+    // separate UTF-8 limit. No component exceeds the NTFS filename limit.
+    let part = "研究".repeat(64);
+    let base = p._temp.path().join(&part).join(&part).join(&part);
+    fs::create_dir_all(&base).unwrap();
+    p.project = base.join("project");
+    p.sessions = base.join("sessions");
+    let root = p.run(&["open", "Deep project"])["root"].clone();
+    let row = p.request(json!({"op":"write","root":root,"content":"Still here"}));
+    let archive = base.join("snapshot.prop");
+    let archive = archive.to_str().unwrap();
+    let restored = base.join("restored");
+    let pack = p
+        .cli()
+        .env("TMP", &base)
+        .args(["pack", "--output", archive])
+        .output()
+        .unwrap();
+    assert_eq!(success_json(&pack)["revisions"], 2);
+    assert_eq!(p.run(&["inspect", archive])["revisions"], 2);
+    p.run(&["stop"]);
+    p.run(&["restore", archive, restored.to_str().unwrap()]);
+    p.project = restored;
+    let saved = p.request(json!({"op":"read","root":root,"id":row["id"]}));
+    assert_eq!(saved["content"], "Still here");
+}
+
 #[test]
 fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
     let p = Project::new();
@@ -950,10 +1180,17 @@ fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
     assert_eq!(responses[2]["objective"], "Bounds");
     let switch = lines(
         p.cli().args(["agent", "--root", root]),
-        concat!(r#"{"op":"open","objective":"Bounds"}"#, "\n{}"),
+        concat!(
+            r#"{"op":"open","objective":"Bounds"}"#,
+            "\n{}\n",
+            r#"{"op":"start","title":"Bounds"}"#,
+            "\n{}"
+        ),
     );
     assert_eq!(switch[0]["root"], second["root"]);
     assert_eq!(switch[1]["root"], root);
+    assert_eq!(switch[2]["id"], second["root"]);
+    assert_eq!(switch[3]["root"], root);
     assert_eq!(
         p.run(&["status"])["investigations"]
             .as_array()
@@ -1069,6 +1306,60 @@ fn independent_agents_share_records_and_can_resume_after_restart() {
     assert!(read.get("role").is_none());
     assert!(read["content"].as_str().unwrap().starts_with("square "));
     assert_eq!(p.run(&["list"])["investigations"][0]["id"], id);
+}
+
+#[test]
+fn recovery_files_keep_commands_in_the_nearest_project() {
+    let p = Project::new();
+    fs::write(p.project.join("lean-toolchain"), "parent").unwrap();
+    let nested = p.project.join("nested");
+    let home = nested.join(".propolis");
+    let notes = nested.join("notes");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(&notes).unwrap();
+    let wal = home.join("workspace.sqlite3-wal");
+    fs::write(&wal, b"recovery").unwrap();
+    let output = Command::new(EXE)
+        .env("PROPOLIS_NO_UI", "1")
+        .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
+        .current_dir(&notes)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let report = success_json(&output);
+    assert_eq!(
+        report["project"],
+        json!(propolis::transport::project_path(&nested).unwrap())
+    );
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "database")
+    );
+    assert_eq!(fs::read(wal).unwrap(), b"recovery");
+    assert!(!home.join("workspace.sqlite3").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_workspace_link_never_redirects_writes_to_the_parent() {
+    let p = Project::new();
+    fs::write(p.project.join("lean-toolchain"), "parent").unwrap();
+    let nested = p.project.join("nested");
+    fs::create_dir(&nested).unwrap();
+    std::os::unix::fs::symlink("missing", nested.join(".propolis")).unwrap();
+    let result = Command::new(EXE)
+        .env("PROPOLIS_NO_UI", "1")
+        .env("PROPOLIS_WORKSPACE_SESSION_DIR", &p.sessions)
+        .current_dir(&nested)
+        .args(["open", "Never write this to parent"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!p.project.join(".propolis").exists());
+    assert!(!nested.join("missing").exists());
 }
 
 #[test]
@@ -1234,6 +1525,28 @@ fn an_attachment_is_discoverable_by_the_attaching_installation() {
 }
 
 #[test]
+fn one_agent_retries_recent_history_after_lock_contention() {
+    let p = Project::new();
+    let root = p.run(&["open", "Retry"])["root"].clone();
+    let index = p.history_path();
+    let gate = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(index.with_extension("recent.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&gate).unwrap();
+    fs::write(&index, "[]").unwrap();
+    let agent = Dialogue::start(p.cli().args(["agent", "Retry"]));
+    assert_eq!(agent.read()["root"], root);
+    assert_eq!(fs::read(&index).unwrap(), b"[]");
+    drop(gate);
+    let responses = agent.finish(b"{}\n");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["root"], root);
+    assert_eq!(p.history_path(), index);
+}
+
+#[test]
 fn automatic_starts_fail_during_activation_but_can_start_in_parallel() {
     let p = Project::new();
     p.run(&["open", "First"]);
@@ -1281,11 +1594,14 @@ fn agent_stream_preserves_frames_larger_than_the_pipe_buffer() {
     let content = "\u{e9}".repeat(100_000);
     let write = json!({"op":"write","content":content});
     let read = json!({"op":"read","id":"@1","budget":131072});
+    // Keep a large input queued while the client sends the full read reply.
+    let next = json!({"op":"write","content":"x".repeat(200_000)});
     let replies = lines(
         p.cli().args(["agent", "Large text"]),
-        format!("{write}\n{read}\n"),
+        format!("{write}\n{read}\n{next}\n"),
     );
-    assert_eq!(replies.len(), 3);
+    assert_eq!(replies.len(), 4);
     assert_eq!(replies[1]["id"], "@1", "{}", replies[1]["error"]);
     assert!(replies[2]["content"] == content, "{}", replies[2]["error"]);
+    assert_eq!(replies[3]["id"], "@2", "{}", replies[3]["error"]);
 }

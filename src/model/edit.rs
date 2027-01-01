@@ -245,6 +245,9 @@ impl Graph {
                     infer_lean = true;
                     Kind::Definition
                 }
+                // Prose is a document to the caller. Derive its internal
+                // argument role from the links that survive this edit.
+                None if previous_kind == Kind::Argument => Kind::Document,
                 None => previous_kind,
             };
         } else if r.id != r.root {
@@ -262,11 +265,27 @@ impl Graph {
             kind = Kind::Proof;
         } else if kind == Kind::Document && r.target().is_some() {
             kind = Kind::Argument;
+        } else if kind == Kind::Document {
+            ensure!(
+                !r.has_premises(),
+                "Keep a proves or refutes conclusion, or remove its requires links in the same edit."
+            );
         }
         if old.is_some() {
             previous_kind.check_change(kind)?;
         }
         r.body.apply(kind, draft)?;
+        // Reads expose a generated Lean name. Echoing it must preserve the
+        // implicit stored name, generated title and consumers' material pins.
+        if draft.name.is_some()
+            && let Some(prior) = old
+            && prior.kind() == Kind::Proof
+            && prior.name().is_empty()
+            && let super::Body::Proof { name, .. } = &mut r.body
+            && *name == prior.lean_name()
+        {
+            name.clear();
+        }
         // An explicit empty area opts out. Edits never silently move a record.
         if let Some(name) = &draft.area {
             r.area = area::normalize(name);

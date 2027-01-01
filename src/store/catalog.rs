@@ -5,8 +5,26 @@ use crate::Record;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
-#[derive(Default, Deserialize)]
+pub(crate) enum Roots {
+    Empty,
+    One(String),
+    Multiple,
+}
+
+impl Roots {
+    pub fn required(self) -> Result<String> {
+        match self {
+            Self::One(root) => Ok(root),
+            Self::Empty => anyhow::bail!("Use open with an objective before writing or reading"),
+            Self::Multiple => anyhow::bail!("Select an investigation with root, using list"),
+        }
+    }
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
 pub(crate) struct Investigation {
+    #[serde(skip_serializing)]
+    pub root: String,
     pub id: String,
     pub revision: i64,
     pub title: String,
@@ -17,6 +35,33 @@ pub(crate) struct Investigation {
 }
 
 impl Store {
+    /// A bound session needs a single indexed lookup. Two rows suffice to
+    /// establish ambiguity when no investigation was supplied.
+    pub(crate) fn select_root(&self, requested: Option<&str>) -> Result<Roots> {
+        if let Some(id) = requested {
+            ensure!(
+                self.db
+                    .prepare_cached("SELECT 1 FROM heads WHERE root=?1 AND id=?1")?
+                    .exists([id])?,
+                "Unknown investigation. Use list."
+            );
+            return Ok(Roots::One(id.into()));
+        }
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT id FROM heads WHERE id=root LIMIT 2")?;
+        let mut rows = stmt.query([])?;
+        let Some(first) = rows.next()? else {
+            return Ok(Roots::Empty);
+        };
+        let id = first.get(0)?;
+        Ok(if rows.next()?.is_some() {
+            Roots::Multiple
+        } else {
+            Roots::One(id)
+        })
+    }
+
     /// Resolve ambiguity before fetching any payload. The caller holds the
     /// writer lock through creation if there is no match.
     pub(crate) fn by_title(&self, title: &str, distinct: bool) -> Result<Option<Record>> {
@@ -71,22 +116,27 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn summary(&self, row: &rusqlite::Row<'_>) -> Result<Investigation> {
+        let summary: Investigation = self.unpack(row.get_ref("summary")?.as_str()?)?;
+        ensure!(
+            summary.id == summary.root
+                && summary.id == row.get_ref("root")?.as_str()?
+                && summary.revision == row.get::<_, i64>("head")?,
+            "Investigation summary identity mismatch"
+        );
+        Ok(summary)
+    }
+
     pub(crate) fn catalog(&self) -> Result<Vec<Investigation>> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT h.id,h.revision,coalesce(h.preview,r.data)
+            "SELECT h.root,h.revision AS head,coalesce(h.preview,r.data) AS summary
              FROM heads h JOIN records r USING(root,id,revision)
              WHERE h.id=h.root ORDER BY r.rowid",
         )?;
         let mut rows = stmt.query([])?;
         let mut roots = Vec::new();
         while let Some(row) = rows.next()? {
-            let summary: Investigation = self.unpack(row.get_ref(2)?.as_str()?)?;
-            ensure!(
-                summary.id == row.get_ref(0)?.as_str()?
-                    && summary.revision == row.get::<_, i64>(1)?,
-                "Investigation summary identity mismatch"
-            );
-            roots.push(summary);
+            roots.push(self.summary(row)?);
         }
         Ok(roots)
     }

@@ -7,6 +7,51 @@ use serde_json::json;
 use std::{fs, io::Write};
 
 #[test]
+fn current_reader_checks_history_without_packaging_the_project() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path();
+    let ws = Workspace::open(project, false)?;
+    ws.handle(json!({"op":"open","objective":"Read-only history"}))?;
+    drop(ws);
+    // Packaging needs a valid pin, but comparing research only needs the database.
+    fs::write(project.join("lean-toolchain"), "\n")?;
+    let db = project.join(".propolis/workspace.sqlite3");
+    let before = fs::read(&db)?;
+    propolis::portable::check_downgrade(
+        project,
+        std::path::Path::new(env!("CARGO_BIN_EXE_propolis")),
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    assert_eq!(fs::read(db)?, before);
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn unreportable_paths_do_not_publish_an_archive_or_project() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    drop(Workspace::open(dir, false)?);
+    #[cfg(unix)]
+    let invalid = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"bad\xff");
+    #[cfg(windows)]
+    let invalid = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+    let dest = dir.join(invalid);
+    let archive = dest.with_extension("prop");
+    assert!(pack(dir, &archive).is_err());
+    assert!(!archive.exists());
+    assert!(
+        restore(
+            std::path::Path::new("tests/fixtures/evidence-v2.prop"),
+            &dest
+        )
+        .is_err()
+    );
+    assert!(!dest.exists());
+    Ok(())
+}
+
+#[test]
 fn snapshot_is_consistent_private_and_resumable() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
@@ -78,6 +123,21 @@ fn a_modified_database_schema_is_rejected() -> Result<()> {
     Ok(())
 }
 
+fn fixture(path: &std::path::Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let mut zip = rawzip::ZipArchiveWriter::new(fs::File::create(path)?);
+    for &(name, data) in files {
+        let path = rawzip::path::EntryPath::verbatim(name.as_bytes());
+        let (mut entry, _) = zip.new_file(path).start()?;
+        entry.write_all(data)?;
+        entry.finish(rawzip::DataDescriptorOutput::new(
+            rawzip::crc32(data),
+            data.len() as u64,
+        ))?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
 #[test]
 fn rejected_archives_leave_no_destination() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -90,13 +150,50 @@ fn rejected_archives_leave_no_destination() -> Result<()> {
         "A.lean",
     ] {
         let path = dir.join("bad.prop");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
-        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
-        zip.write_all(b"invalid")?;
-        zip.finish()?;
+        fixture(&path, &[(name, b"invalid")])?;
         let out = dir.join("out");
-        assert!(restore(&path, &out).is_err());
+        let error = restore(&path, &out).unwrap_err();
+        let reason = if name == "A.lean" {
+            "Missing archive manifest"
+        } else {
+            "Unsafe archive path"
+        };
+        assert!(error.to_string().contains(reason), "{error:#}");
         assert!(!out.exists() && !dir.join("escape.lean").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_respects_reserved_spelling_on_the_destination_volume() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    fs::create_dir(dir.join("Propolis-Assets"))?;
+    let insensitive = dir.join("propolis-assets").exists();
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("lean-toolchain", b"leanprover/lean4:v4.34.1"),
+        ("research.jsonl", b""),
+        ("Propolis-Assets/Helper.lean", b"def n := 1"),
+    ];
+    let mut hashes = json!({});
+    for &(name, data) in &entries {
+        hashes[name] = hex::encode(Sha256::digest(data)).into();
+    }
+    let manifest = serde_json::to_vec(&json!({
+        "format":"propolis", "version":2, "propolis":"test", "files":hashes
+    }))?;
+    entries.push(("manifest.json", &manifest));
+    let path = dir.join("alias.prop");
+    fixture(&path, &entries)?;
+    let out = dir.join("out");
+    if insensitive {
+        let error = restore(&path, &out).unwrap_err();
+        assert!(error.to_string().contains("exact spelling"), "{error:#}");
+        assert!(!out.exists());
+    } else {
+        restore(&path, &out)?;
+        assert!(out.join("Propolis-Assets/Helper.lean").is_file());
     }
     Ok(())
 }
@@ -166,7 +263,13 @@ fn recognized_publications_cannot_disappear() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     Workspace::open(dir, false)?.handle(json!({"op":"open","objective":"Question"}))?;
-    let package = dir.join("dist/propolis/unfinished");
+    // A receipt at the project root must never redirect the workspace audit.
+    fs::create_dir(dir.join("verification"))?;
+    fs::write(dir.join("verification/Receipt.json"), "{}")?;
+    assert_eq!(verify(dir, false)?["type"], "project");
+    // This is a publication name here, even though source discovery skips
+    // ordinary build directories with the same spelling.
+    let package = dir.join("dist/propolis/target");
     fs::create_dir_all(&package)?;
     fs::write(package.join("notes.txt"), "unrelated")?;
     verify(dir, false)?;
@@ -182,7 +285,7 @@ fn recognized_publications_cannot_disappear() -> Result<()> {
 fn assets_are_opt_in_and_survive_repacking() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("project");
-    let assets = dir.join("propolis-assets/data");
+    let assets = dir.join("propolis-assets/dist");
     fs::create_dir_all(&assets)?;
     drop(Workspace::open(&dir, false)?);
     fs::write(assets.join("samples.bin"), [0, 255, 1])?;
@@ -195,11 +298,11 @@ fn assets_are_opt_in_and_survive_repacking() -> Result<()> {
         source = tmp.path().join(format!("copy{i}"));
         restore(&archive, &source)?;
         assert_eq!(
-            fs::read(source.join("propolis-assets/data/samples.bin"))?,
+            fs::read(source.join("propolis-assets/dist/samples.bin"))?,
             [0, 255, 1]
         );
         assert!(!source.join("private.csv").exists());
-        assert!(!source.join("propolis-assets/data/.env").exists());
+        assert!(!source.join("propolis-assets/dist/.env").exists());
     }
     Ok(())
 }
@@ -207,7 +310,8 @@ fn assets_are_opt_in_and_survive_repacking() -> Result<()> {
 #[test]
 fn continuations_survive_appends_and_detect_reordering() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let w = Workspace::open(tmp.path(), true)?;
+    // Each history and jobs page reads a fresh WAL snapshot.
+    let w = Workspace::open(tmp.path(), false)?;
     let root = w.handle(json!({"op":"open","objective":"First"}))?["root"].clone();
     let write = |revision| {
         w.handle(json!({"op":"write","root":root,"id":"@1","revision":revision,"append":" next"}))
@@ -237,15 +341,23 @@ fn continuations_survive_appends_and_detect_reordering() -> Result<()> {
     Ok(())
 }
 
+fn contents(path: &std::path::Path) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    let bytes = fs::read(path)?;
+    let archive = rawzip::ZipArchive::from_slice(&bytes)?;
+    let mut entries = archive.entries();
+    let mut files = std::collections::BTreeMap::new();
+    while let Some(file) = entries.next_entry()? {
+        let name = std::str::from_utf8(file.file_path().as_bytes())?;
+        let data = archive.get_entry(file.wayfinder())?.data();
+        assert!(files.insert(name.to_owned(), data.to_vec()).is_none());
+    }
+    Ok(files)
+}
+
 fn stream(path: &std::path::Path) -> Result<String> {
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
-    assert!(!archive.file_names().any(|s| s.starts_with(".propolis/")));
-    let mut data = String::new();
-    archive
-        .by_name("research.jsonl")?
-        .read_to_string(&mut data)?;
-    Ok(data)
+    let mut files = contents(path)?;
+    assert!(!files.keys().any(|s| s.starts_with(".propolis/")));
+    Ok(String::from_utf8(files.remove("research.jsonl").unwrap())?)
 }
 
 #[test]
@@ -288,20 +400,13 @@ fn version_two_is_readable_without_sqlite_and_rebuilds_large_values() -> Result<
 fn duplicate_zip_entries_are_rejected_before_restore() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ambiguous.prop");
-    let mut bytes = fs::read("tests/fixtures/research-v2.prop")?;
-    // Duplicate one central directory record without changing any payload.
-    let end = bytes.len() - 22;
-    let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into()?) as usize;
-    let len = bytes[start + 4..]
-        .windows(4)
-        .position(|w| w == b"PK\x01\x02")
-        .unwrap()
-        + 4;
-    let entry = bytes[start..start + len].to_vec();
-    bytes[end + 8..end + 12].copy_from_slice(&[4, 0, 4, 0]);
-    bytes[end + 12..end + 16].copy_from_slice(&((end - start + len) as u32).to_le_bytes());
-    bytes.splice(end..end, entry);
-    fs::write(&path, bytes)?;
+    let files = contents(std::path::Path::new("tests/fixtures/research-v2.prop"))?;
+    let mut entries: Vec<_> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    entries.push(entries[0]);
+    fixture(&path, &entries)?;
     assert!(
         inspect(&path)
             .unwrap_err()
@@ -312,6 +417,30 @@ fn duplicate_zip_entries_are_rejected_before_restore() -> Result<()> {
     assert!(restore(&path, &dest).is_err());
     assert!(!dest.exists());
     Ok(())
+}
+
+#[test]
+fn local_and_central_metadata_must_agree() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("inconsistent.prop");
+    let dest = dir.path().join("copy");
+    let rejects = |mut bytes: Vec<u8>, index: usize| -> Result<()> {
+        bytes[index] ^= 1;
+        fs::write(&path, bytes)?;
+        let error = restore(&path, &dest).unwrap_err();
+        assert!(error.to_string().contains("inconsistent"), "{error:#}");
+        assert!(!dest.exists());
+        Ok(())
+    };
+    let bytes = fs::read("tests/fixtures/research-v2.prop")?;
+    // Fixed local header offsets for CRC-32 and the filename.
+    rejects(bytes.clone(), 14)?;
+    rejects(bytes, 30)?;
+
+    fixture(&path, &[("Example.lean", b"source")])?;
+    let bytes = fs::read(&path)?;
+    let descriptor = bytes.windows(4).position(|w| w == b"PK\x07\x08").unwrap();
+    rejects(bytes, descriptor + 4)
 }
 
 #[test]
@@ -398,6 +527,8 @@ fn valid_checksums_cannot_authorize_unknown_versions_or_invalid_history() -> Res
                     "target" => job["target"]["revision"] = json!(999),
                     "draft" => job["request"]["draft"] = json!("trivial"),
                     "kernel" => job["result"]["verification"]["kernelReplay"] = json!(false),
+                    "worker" => job["result"]["kernelReplay"] = json!(false),
+                    "gaps" => job["result"]["gaps"] = json!(["unresolved"]),
                     "mode" => job["request"]["mode"] = json!("check"),
                     "premise" => job["requires"] = json!([job["target"]]),
                     "environment" => job["environment"] = json!("other"),
@@ -459,6 +590,8 @@ fn valid_checksums_cannot_authorize_unknown_versions_or_invalid_history() -> Res
         (2, changed("target")?),
         (2, changed("draft")?),
         (2, changed("kernel")?),
+        (2, changed("worker")?),
+        (2, changed("gaps")?),
         (2, changed("mode")?),
         (2, changed("premise")?),
         (2, changed("environment")?),
@@ -484,22 +617,22 @@ fn valid_checksums_cannot_authorize_unknown_versions_or_invalid_history() -> Res
         ),
         (2, source.lines().take(4).collect::<Vec<_>>().join("\n")),
     ] {
-        let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        let mut manifest =
-            json!({"format":"propolis","version":version,"propolis":"fixture","files":{}});
-        for (name, data) in [
-            ("research.jsonl", stream.as_str()),
-            ("lean-toolchain", "leanprover/lean4:v4.34.1"),
-        ] {
-            zip.start_file(name, opts)?;
-            zip.write_all(data.as_bytes())?;
-            manifest["files"][name] = json!(hex::encode(Sha256::digest(data)));
-        }
-        zip.start_file("manifest.json", opts)?;
-        serde_json::to_writer(&mut zip, &manifest)?;
-        zip.finish()?;
+        let pin = b"leanprover/lean4:v4.34.1";
+        let manifest = serde_json::to_vec(&json!({
+            "format":"propolis", "version":version, "propolis":"fixture",
+            "files":{
+                "research.jsonl":hex::encode(Sha256::digest(&stream)),
+                "lean-toolchain":hex::encode(Sha256::digest(pin))
+            }
+        }))?;
+        fixture(
+            &path,
+            &[
+                ("research.jsonl", stream.as_bytes()),
+                ("lean-toolchain", pin),
+                ("manifest.json", &manifest),
+            ],
+        )?;
         assert!(inspect(&path).is_err());
         assert!(restore(&path, &dest).is_err());
         assert!(!dest.exists());
@@ -555,8 +688,11 @@ fn v050_workspace_and_archive_resume_without_losing_history() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let project = tmp.path().join("historical");
         if local {
-            zip::ZipArchive::new(fs::File::open(fixtures.join("workspace-v0.5.0.zip"))?)?
-                .extract(&project)?;
+            let files = contents(&fixtures.join("workspace-v0.5.0.zip"))?;
+            fs::create_dir_all(project.join(".propolis"))?;
+            for path in ["lean-toolchain", ".propolis/workspace.sqlite3"] {
+                fs::write(project.join(path), &files[path])?;
+            }
         } else {
             assert_eq!(restore(&source, &project)?["verification"], "historical");
         }

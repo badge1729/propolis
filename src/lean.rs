@@ -9,17 +9,19 @@ mod tests;
 
 use crate::digest;
 use anyhow::{Context, Result, ensure};
+pub(crate) use process::MAX_RESPONSE;
 use process::{Deadline, Worker};
-pub(crate) use project::Observations;
-pub use project::fingerprint;
-pub use project::toolchain;
-pub(crate) use project::{Compiler, dependencies};
+pub(crate) use project::{
+    Compiler, Observations, check_version, dependencies, fingerprint_for, manifest,
+    official_release,
+};
+pub use project::{fingerprint, toolchain};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use setup::{probe, setup};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{LazyLock, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -64,6 +66,30 @@ pub(crate) struct Submission<'a> {
     #[serde(default)]
     pub modules: Vec<&'a str>,
     pub references: Option<Vec<crate::plan::HelperTarget>>,
+}
+
+impl<'a> Submission<'a> {
+    // The current plan owns sources while a persisted submission borrows
+    // them. Compare the same ordered inputs without copying either payload.
+    pub(crate) fn matches_inputs<M, D>(
+        &self,
+        target: &str,
+        modules: &[M],
+        definitions: &[D],
+        helpers: &[D],
+    ) -> bool
+    where
+        M: AsRef<str>,
+        Dependency<'a>: PartialEq<D>,
+    {
+        self.target == Some(target)
+            && modules
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(self.modules.iter().copied())
+            && self.definitions.as_slice() == definitions
+            && self.helpers.as_slice() == helpers
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -195,6 +221,40 @@ enum Audit {
     Objective,
 }
 
+// Live checks and saved receipts make the same claims about assumptions
+// and the coverage of Lean's compiled import audit.
+pub(crate) fn checked_axioms(value: &Value) -> Result<Vec<&str>> {
+    let axioms = Vec::<&str>::deserialize(value).context("Missing Lean axiom audit")?;
+    ensure!(
+        axioms
+            .iter()
+            .all(|a| matches!(*a, "Quot.sound" | "Classical.choice" | "propext")),
+        "Unapproved axiom in Lean input"
+    );
+    Ok(axioms)
+}
+
+pub(crate) fn check_imports(value: &Value) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ImportAudit<'a> {
+        scope: &'a str,
+        rebuilt_from_source: bool,
+        project_modules: u64,
+        source_times_checked: u64,
+        source_hashes_checked: u64,
+    }
+    let audit = ImportAudit::deserialize(value).context("Missing Lean import audit")?;
+    ensure!(
+        audit.scope == "compiledImports"
+            && !audit.rebuilt_from_source
+            && audit.source_hashes_checked <= audit.source_times_checked
+            && audit.source_times_checked <= audit.project_modules,
+        "Inconsistent Lean import audit"
+    );
+    Ok(())
+}
+
 impl Plan {
     fn new(request: &Value, certify: bool) -> Result<Self> {
         let input = Submission::deserialize(request).context("Invalid Lean request")?;
@@ -290,11 +350,12 @@ impl Plan {
         } else if let Some(target) = target {
             let name = input.name.unwrap_or("PropolisGoal");
             let mut head = proof_head(&imports, name, target)?;
+            // Both references share the definition prefix, never the helpers
+            // or the draft. Send each source once, after deduplication.
+            payload["definitionCount"] = json!(definitions);
             if input.palomar {
                 // Retain the original import visibility for the objective seal.
-                let mut original = pieces[..definitions].to_vec();
-                original.push(Value::String(format!("{head}  sorry\n")));
-                payload["original"] = Value::Array(original);
+                payload["original"] = Value::String(format!("{head}  sorry\n"));
                 // Certify the actual module we will ship, including visibility.
                 let public = imports
                     .lines()
@@ -306,9 +367,7 @@ impl Plan {
                     proof_head("", name, target)?
                 );
             }
-            let mut challenge = pieces[..definitions].to_vec();
-            challenge.push(Value::String(format!("{head}  sorry\n")));
-            payload["challenge"] = Value::Array(challenge);
+            payload["challenge"] = Value::String(format!("{head}  sorry\n"));
             payload["target"] = json!(target);
             payload["theorem"] = json!(name);
             let draft = input.draft.unwrap_or_default();
@@ -359,19 +418,6 @@ impl Plan {
             errors: Vec<serde::de::IgnoredAny>,
             gaps: Vec<serde::de::IgnoredAny>,
             kernel_replay: bool,
-            import_check: Option<ImportAudit>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ImportAudit {
-            scope: String,
-            rebuilt_from_source: bool,
-            #[serde(rename = "projectModules")]
-            _modules: u64,
-            #[serde(rename = "sourceTimesChecked")]
-            _times: u64,
-            #[serde(rename = "sourceHashesChecked")]
-            _hashes: u64,
         }
         let evidence = Evidence::deserialize(result).context("Invalid Lean replay evidence")?;
         let statement = matches!(self.subject, Subject::Statement);
@@ -388,12 +434,7 @@ impl Plan {
             });
         }
         if self.audit != Audit::Ordinary {
-            ensure!(
-                evidence.import_check.is_some_and(
-                    |audit| audit.scope == "compiledImports" && !audit.rebuilt_from_source
-                ),
-                "Missing Lean import audit"
-            );
+            check_imports(&result["importCheck"])?;
         }
         Ok(if statement {
             Verdict::Valid
@@ -404,7 +445,7 @@ impl Plan {
 
     // An optional diagram must never change the proof verdict. Discard the
     // whole trace if any edge cannot be tied to this theorem's assembly.
-    fn proof_trace(&self, raw: Value) -> Option<Value> {
+    fn proof_trace(&self, raw: Value, subject_id: &str) -> Option<Value> {
         #[derive(serde::Deserialize)]
         struct Trace {
             edges: Vec<[usize; 2]>,
@@ -426,10 +467,8 @@ impl Plan {
                 return None;
             }
             reached[to] = true;
-            // The enclosing job owns the theorem ID. An empty ID cannot
-            // collide with a helper because Plan::new rejects empty pins.
             let consumer = if from == theorem {
-                ""
+                subject_id
             } else {
                 self.pins[from].id.as_str()
             };
@@ -444,7 +483,7 @@ impl Plan {
         Some(json!({"inputs":inputs,"edges":edges,"complete":trace.complete}))
     }
 
-    fn annotate(&self, result: &mut Value) -> Result<Value> {
+    fn annotate(&mut self, result: &mut Value, subject_id: &str) -> Result<Value> {
         let fields = result.as_object_mut().context("Invalid Lean response")?;
         let expected = fields
             .remove("expected")
@@ -465,14 +504,14 @@ impl Plan {
                 .checked_add(count)
                 .context("Invalid Lean source range")?;
         }
+        let replayed = fields.get("kernelReplay") == Some(&Value::Bool(true));
         if let Some(raw) = fields.remove("proofTrace")
             && matches!(self.subject, Subject::Proof(_))
-            && fields.get("kernelReplay") == Some(&Value::Bool(true))
-            && let Some(trace) = self.proof_trace(raw)
+            && replayed
+            && let Some(trace) = self.proof_trace(raw, subject_id)
         {
             fields.insert("proofTrace".into(), trace);
         }
-        let fields_replayed = fields.get("kernelReplay") == Some(&Value::Bool(true));
         for key in ["errors", "warnings", "gaps", "info", "exports"] {
             let Some(rows) = result[key].as_array_mut() else {
                 continue;
@@ -491,33 +530,31 @@ impl Plan {
                         .context("Invalid Lean line number")?
                 );
                 if let Some(pin) = self.pins.get(idx as usize) {
+                    // Only the source map can attribute a theorem to a helper.
+                    if key == "exports"
+                        && row["kind"] == "theorem"
+                        && self
+                            .helper_targets
+                            .get(&pin.id)
+                            .is_some_and(|name| row["name"] == *name)
+                    {
+                        self.helper_targets.remove(&pin.id);
+                    }
                     row["source"] = json!(pin.id);
                     row["revision"] = json!(pin.revision);
                 }
             }
             if key == "exports" {
-                // A matching name in a different source cannot validate a helper.
-                if fields_replayed && !self.helper_targets.is_empty() {
-                    let mut pending = self.helper_targets.clone();
-                    for row in rows.iter() {
-                        if row["kind"] == "theorem"
-                            && let Some(id) = row["source"].as_str()
-                            && pending.get(id).is_some_and(|name| row["name"] == *name)
-                        {
-                            pending.remove(id);
-                        }
-                    }
-                    ensure!(
-                        pending.is_empty(),
-                        "Batch theorem missing from its pinned source"
-                    );
-                }
                 rows.retain(|x| x["source"].is_null());
                 rows.sort_by_key(|x| x["line"].as_u64());
             }
         }
+        ensure!(
+            !replayed || self.helper_targets.is_empty(),
+            "Batch theorem missing from its pinned source"
+        );
         result["reused"] = json!(self.pins);
-        result["localSource"] = json!(self.local);
+        result["localSource"] = std::mem::take(&mut self.local).into();
         Ok(expected)
     }
 }
@@ -601,21 +638,25 @@ fn proof_source(head: &str, draft: &str) -> String {
 
 /// Compare displayed diagnostics only. A goal disappearing from the output
 /// (e.g. after a syntax error) is never evidence that it has been proved.
-pub(crate) fn diagnostic_delta(job: &str, previous: &Value, current: &Value) -> Value {
-    fn messages(rows: &Value) -> impl Iterator<Item = &str> {
-        rows.as_array()
+pub(crate) fn diagnostic_delta(
+    job: &str,
+    previous: &BTreeMap<String, Value>,
+    current: &BTreeMap<String, Value>,
+) -> Value {
+    fn messages(rows: Option<&Value>) -> impl Iterator<Item = &str> {
+        rows.and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|d| d.as_str().or_else(|| d["text"].as_str()))
     }
     // Distinct obligations can render identically. Match each at most once.
     let mut unmatched = HashMap::new();
-    for goal in messages(&previous["goals"]) {
+    for goal in messages(previous.get("goals")) {
         *unmatched.entry(goal).or_insert(0usize) += 1;
     }
     let before = unmatched.values().sum::<usize>();
     let mut added = 0;
-    for goal in messages(&current["goals"]) {
+    for goal in messages(current.get("goals")) {
         if let Some(n) = unmatched.get_mut(goal).filter(|n| **n > 0) {
             *n -= 1;
         } else {
@@ -623,8 +664,8 @@ pub(crate) fn diagnostic_delta(job: &str, previous: &Value, current: &Value) -> 
         }
     }
     let removed = unmatched.values().sum::<usize>();
-    let known: HashSet<_> = messages(&previous["errors"]).collect();
-    let errors = messages(&current["errors"]);
+    let known: HashSet<_> = messages(previous.get("errors")).collect();
+    let errors = messages(current.get("errors"));
     let mut delta = json!({
         "previousJob": job,
         "previousGoals": before,
@@ -633,7 +674,7 @@ pub(crate) fn diagnostic_delta(job: &str, previous: &Value, current: &Value) -> 
         "removedGoals": removed,
         "repeatedErrors": errors.filter(|e| known.contains(e)).count()
     });
-    if let Some(error) = messages(&current["errors"]).find(|e| !known.contains(e)) {
+    if let Some(error) = messages(current.get("errors")).find(|e| !known.contains(e)) {
         let excerpt: String = error.chars().take(256).collect();
         if excerpt.len() < error.len() {
             delta["truncated"] = json!(true);
@@ -658,15 +699,16 @@ impl Lean {
     /// Invalid requests, cancellation, timeouts and worker failures return
     /// errors. Lean diagnostics and outstanding goals are part of the result.
     pub fn check(&mut self, project: &Path, request: &Value, cancel: &AtomicBool) -> Result<Value> {
-        self.check_with_ready(project, request, cancel, None, || Ok(()))
+        self.check_with_ready(project, request, cancel, None, "", || Ok(()))
     }
 
     pub(crate) fn check_with_ready(
         &mut self,
         project: &Path,
-        request: &Value,
+        request: impl std::borrow::Borrow<Value>,
         cancel: &AtomicBool,
         queued_environment: Option<&str>,
+        subject_id: &str,
         ready: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         let started = Instant::now();
@@ -676,7 +718,7 @@ impl Lean {
             timeout_ms: Option<u64>,
             mode: Option<Mode>,
         }
-        let options = Options::deserialize(request)?;
+        let options = Options::deserialize(request.borrow())?;
         let timeout = options.timeout_ms.unwrap_or(DEFAULT_TIME);
         ensure!(
             (1..=MAX_TIME).contains(&timeout),
@@ -696,7 +738,12 @@ impl Lean {
         deadline.check()?;
         let mode = options.mode.unwrap_or(Mode::Check);
         let certify = mode == Mode::Certify;
-        let mut plan = Plan::new(request, certify)?;
+        // External imports are outside the project fingerprint. Never keep a
+        // process alive if the next check cannot safely reuse it.
+        let cacheable = !certify && std::env::var_os("LEAN_PATH").is_none();
+        let mut plan = Plan::new(request.borrow(), certify)?;
+        // Release the queue's copy of the sources before starting Lean.
+        drop(request);
         let identify = |clock: &Deadline| project::fingerprint_with(project, || clock.check());
         let key = identify(&deadline).context("Reading Lean project inputs")?;
         // This scan guards both the queued inputs and reuse of a warm process.
@@ -707,7 +754,7 @@ impl Lean {
         let mut worker = match self
             .warm
             .take()
-            .filter(|_| !certify && std::env::var_os("LEAN_PATH").is_none())
+            .filter(|_| cacheable)
             .and_then(|w| w.reuse(project, &key))
         {
             Some(worker) => worker,
@@ -717,45 +764,38 @@ impl Lean {
         ready()?;
         deadline = phase("elaboration");
         let mut result = worker.submit(plan.payload.take(), &deadline)?;
-        let expected = plan.annotate(&mut result)?;
+        let reusable =
+            result.as_object_mut().and_then(|r| r.remove("reusable")) == Some(Value::Bool(true));
+        let expected = plan.annotate(&mut result, subject_id)?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Version<'a> {
             lean_version: &'a str,
         }
         let version = Version::deserialize(&result)?.lean_version.to_owned();
-        project::check_version(&worker.compiler.toolchain, &version)?;
+        check_version(&worker.compiler.toolchain, &version)?;
         if matches!(plan.subject, Subject::Statement) {
             result["statementOnly"] = json!(true);
         }
         let verdict = plan.verdict(&result)?;
         result["status"] = json!(verdict);
         if matches!(verdict, Verdict::Checked | Verdict::Valid) {
-            #[derive(Deserialize)]
-            struct Checked<'a> {
-                source: &'a str,
-                axioms: Vec<&'a str>,
-            }
             let objective_hash = if plan.audit == Audit::Objective {
                 let identity = result
                     .as_object_mut()
                     .and_then(|row| row.remove("objective"))
                     .filter(|identity| identity.as_array().is_some_and(|rows| !rows.is_empty()))
                     .context("Missing elaborated Lean objective")?;
-                let hash = digest(serde_json::to_vec(&identity)?);
+                let hash = crate::json_digest(&identity)?;
                 result["objectiveHash"] = json!(hash);
                 Some(hash)
             } else {
                 None
             };
-            let Checked { source, axioms } =
-                Checked::deserialize(&result).context("Missing checked Lean evidence")?;
-            ensure!(
-                axioms
-                    .iter()
-                    .all(|a| matches!(*a, "Quot.sound" | "Classical.choice" | "propext")),
-                "Unapproved axiom in Lean input"
-            );
+            let source = result["source"]
+                .as_str()
+                .context("Missing checked Lean source")?;
+            let axioms = checked_axioms(&result["axioms"])?;
             if certify {
                 deadline.check()?;
                 deadline = phase("fresh replay");
@@ -784,11 +824,7 @@ impl Lean {
                     lean_version: &version,
                     toolchain: &worker.compiler.toolchain,
                     compiler_sha256: &worker.compiler.compiler_sha256,
-                    manifest_sha256: match std::fs::read(project.join("lake-manifest.json")) {
-                        Ok(bytes) => Some(digest(bytes)),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(e) => return Err(e.into()),
-                    },
+                    manifest_sha256: manifest(project)?.map(digest),
                     external_imports: EXTERNAL_IMPORTS,
                     kernel_replay: true,
                     fresh_replay: certify,
@@ -814,7 +850,7 @@ impl Lean {
         result["environment"] = json!(key);
         result["elapsedMs"] = json!(started.elapsed().as_millis());
         deadline.check()?;
-        if !certify {
+        if cacheable && reusable {
             self.warm = Some(worker)
         }
         Ok(result)

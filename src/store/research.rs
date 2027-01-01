@@ -5,7 +5,52 @@ use crate::{Body, Link, Statement};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read};
 
-const LINE_LIMIT: u64 = 256 << 20;
+pub(crate) const LINE_LIMIT: usize = 256 << 20;
+
+// A live write must leave enough room for its envelope in research.jsonl.
+pub(crate) fn check_size(bytes: usize) -> Result<()> {
+    ensure!(
+        bytes <= LINE_LIMIT,
+        "Research entry exceeds 256 MiB. Split the document or reduce the job's inputs or output."
+    );
+    Ok(())
+}
+
+/// Reject an oversized dependency closure while it is collected. Counting the
+/// encoded bytes also covers strings that expand sixfold when JSON escaped.
+#[derive(Default)]
+pub(crate) struct InputSize(usize);
+
+impl InputSize {
+    pub fn push<T: Serialize>(&mut self, inputs: &mut Vec<T>, input: T) -> Result<()> {
+        serde_json::to_writer(&mut *self, &input)?;
+        check_size(self.0)?;
+        inputs.push(input);
+        Ok(())
+    }
+}
+
+impl std::io::Write for InputSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn aggregate_budget_counts_escaped_bytes_before_retaining_an_input() -> Result<()> {
+    let mut size = InputSize(LINE_LIMIT - 12);
+    let mut inputs = vec![];
+    size.push(&mut inputs, "π")?;
+    size.push(&mut inputs, "\0")?;
+    assert_eq!(size.0, LINE_LIMIT);
+    assert!(size.push(&mut inputs, "").is_err());
+    assert_eq!(inputs, ["π", "\0"]);
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
@@ -288,17 +333,29 @@ impl Store {
     // active attempts interrupted without changing the service that owns them.
     pub(crate) fn export_research(
         project: &Path,
-        mut emit_line: impl FnMut(&[u8]) -> Result<()>,
+        emit_line: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         Self::audit(project)?;
-        let store = Self::open(project, false)?;
+        Self::open(project, false)?.stream_research(emit_line)
+    }
+
+    pub(super) fn digest_snapshot(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        self.audit_snapshot()?;
+        let mut hash = Sha256::new();
+        self.stream_research(|line| {
+            hash.update(line);
+            Ok(())
+        })?;
+        Ok(hex::encode(hash.finalize()))
+    }
+
+    fn stream_research(&self, mut emit_line: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let store = self;
         let mut emit = |entry| -> Result<()> {
             let mut line = serde_json::to_vec(&entry)?;
             line.push(b'\n');
-            ensure!(
-                line.len() as u64 <= LINE_LIMIT,
-                "Research entry exceeds 256 MiB"
-            );
+            check_size(line.len())?;
             emit_line(&line)
         };
         let mut query = store
@@ -348,16 +405,13 @@ impl Store {
             line.clear();
             if reader
                 .by_ref()
-                .take(LINE_LIMIT + 1)
+                .take(LINE_LIMIT as u64 + 1)
                 .read_until(b'\n', &mut line)?
                 == 0
             {
                 break;
             }
-            ensure!(
-                line.len() as u64 <= LINE_LIMIT,
-                "Research entry {n} exceeds 256 MiB"
-            );
+            check_size(line.len()).with_context(|| format!("Research entry {n}"))?;
             let entry: Entry = serde_json::from_slice(&line)
                 .with_context(|| format!("Invalid research entry {n}"))?;
             if let Entry::Event { sequence, .. } = &entry {

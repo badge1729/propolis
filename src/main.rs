@@ -1,6 +1,3 @@
-// Explorer must never allocate a console for a desktop launch. CLI calls
-// use inherited pipes or attach to the caller's existing console below.
-#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use propolis::{
@@ -77,6 +74,8 @@ enum Command {
     },
     /// Show example requests and workspace conventions.
     Guide,
+    #[command(hide = true)]
+    HistoryDigest,
     /// Snapshot this project including private history and research output.
     Pack {
         #[arg(short, long)]
@@ -110,7 +109,7 @@ enum Command {
     },
     /// Print the JSON request schema used by MCP.
     Schema,
-    /// Read JSON Lines. With a title, first emit context and bind the stream to that investigation.
+    /// Read JSON Lines. A title returns context immediately. With --root, send {} to read context.
     Agent(Start),
     /// Start an MCP stdio server exposing propolis_run.
     Mcp(Session),
@@ -196,14 +195,12 @@ fn print_json(value: &Value) -> Result<()> {
 fn default_project() -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     for dir in cwd.ancestors() {
-        if [
-            ".propolis/workspace.sqlite3",
-            "lean-toolchain",
-            "lakefile.lean",
-            "lakefile.toml",
-        ]
-        .iter()
-        .any(|name| dir.join(name).is_file())
+        // A missing database may still have recoverable history. Never
+        // redirect commands past that project to a parent investigation.
+        if !matches!(dir.join(".propolis").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            || ["lean-toolchain", "lakefile.lean", "lakefile.toml"]
+                .iter()
+                .any(|name| dir.join(name).is_file())
         {
             return Ok(dir.to_path_buf());
         }
@@ -227,10 +224,7 @@ fn init(project: &Path) -> Result<()> {
             vec!["lean-toolchain"]
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            ensure!(
-                !fs::read_to_string(&path)?.trim().is_empty(),
-                "Empty lean-toolchain"
-            );
+            propolis::lean::toolchain(project)?;
             vec![]
         }
         Err(e) => return Err(e.into()),
@@ -264,15 +258,9 @@ fn config(project: &Path, agent: Option<String>, memory: bool, session: Session)
     Ok(())
 }
 
-fn decode(text: String) -> Result<Value> {
-    let mut data = text.into_bytes();
-    if data == b"-" {
-        data.clear();
-        io::stdin()
-            .lock()
-            .take(MAX_REQUEST as u64 + 1)
-            .read_to_end(&mut data)?;
-    }
+fn decode(input: impl Read) -> Result<Value> {
+    let mut data = Vec::new();
+    input.take(MAX_REQUEST as u64 + 1).read_to_end(&mut data)?;
     ensure!(
         data.len() <= MAX_REQUEST,
         "Request exceeds {MAX_REQUEST} bytes"
@@ -351,27 +339,23 @@ fn json_lines(client: &Client) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    if cli.memory {
-        ensure!(
-            !matches!(
+    ensure!(
+        !cli.memory
+            || matches!(
                 cli.command,
-                Command::Serve { .. }
-                    | Command::Sessions { .. }
-                    | Command::Stop
-                    | Command::Init { .. }
-                    | Command::Ui { .. }
-                    | Command::Open(_)
-                    | Command::Finalize { .. }
-                    | Command::Setup { .. }
-                    | Command::Update { .. }
-                    | Command::Pack { .. }
-                    | Command::Inspect { .. }
-                    | Command::Restore { .. }
-                    | Command::Verify { .. }
+                Command::Agent(_)
+                    | Command::Mcp(_)
+                    | Command::Config(_)
+                    | Command::Request { .. }
+                    | Command::Guide
+                    | Command::Schema
+                    | Command::List
+                    | Command::Status { .. }
+                    | Command::Doctor { .. }
+                    | Command::Demo
             ),
-            "This command requires a persistent project"
-        );
-    }
+        "This command requires a persistent project"
+    );
     let explicit = cli.project.is_some();
     let project = match cli.project {
         Some(path) => path,
@@ -425,16 +409,33 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 json!({})
             };
-            json_path(&project)?;
-            if !cli.memory {
+            // Check the paths returned in a persistent launch reply before
+            // creating the directory or committing a new investigation.
+            let executable = if cli.memory {
+                None
+            } else {
+                json_path(&std::path::absolute(&project)?)?;
+                let executable = json_path(&env::current_exe()?)?;
                 fs::create_dir_all(&project)?;
-            }
+                Some(executable)
+            };
             let path = json_path(&transport::project_path(&project)?)?;
             let client = client()?.with_root(start.session.root);
             let mut context = client.call(request)?;
             context["project"] = path;
-            if let Some(root) = context["root"].as_str()
-                && !cli.memory
+            // A historic root may be usable as an explicit JSON string but
+            // impossible to round-trip through the CLI's UUID argument.
+            let root = context["root"].as_str().and_then(|id| {
+                id.parse::<uuid::Uuid>()
+                    .ok()
+                    .filter(|v| v.to_string() == id)
+            });
+            ensure!(
+                !stream || root.is_some(),
+                "Cannot bind this investigation to a UUID. Run 'propolis agent' without a title and send the root in each request."
+            );
+            if let Some(root) = root
+                && let Some(executable) = executable
             {
                 let args =
                     |command| json!([command, "--project", context["project"], "--root", root]);
@@ -443,12 +444,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 context["uiArgs"] = ui;
                 context["workspaceHint"] = json!(propolis::WORKSPACE_HINT);
                 context["writingHint"] = json!(propolis::WRITING_HINT);
-                context["executable"] = json_path(&env::current_exe()?)?;
+                context["executable"] = executable;
             }
             print_json(&context)?;
             if stream {
-                let root = serde_json::from_value(context["root"].clone())?;
-                json_lines(&client.with_root(Some(root)))?;
+                json_lines(&client.with_root(root))?;
             }
             Ok(())
         }
@@ -459,6 +459,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Sessions { recent } => print_json(&transport::sessions(recent)?),
         Command::Guide => print_json(&propolis::guide()),
         Command::Doctor { check, human } => return doctor(&project, check, human),
+        Command::HistoryDigest => {
+            writeln!(
+                io::stdout().lock(),
+                "{}",
+                propolis::portable::history_digest(&project)?
+            )?;
+            Ok(())
+        }
         Command::Pack { output } => {
             let base = fs::canonicalize(&project)?;
             let name = base
@@ -541,7 +549,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             result
         }
         Command::Request { json, session } => {
-            print_json(&client()?.with_root(session.root).call(decode(json)?)?)
+            let request = if json == "-" {
+                decode(io::stdin().lock())?
+            } else {
+                decode(json.as_bytes())?
+            };
+            print_json(&client()?.with_root(session.root).call(request)?)
         }
         Command::Finalize {
             id,
@@ -564,10 +577,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 request["format"] = json!(fmt);
             }
             if let Some(path) = metadata {
-                let data = std::fs::read_to_string(&path)
-                    .with_context(|| format!("Reading {}", path.display()))?;
-                request["metadata"] = serde_json::from_str(data.trim_start_matches('\u{feff}'))
-                    .context("Expected publication metadata JSON")?;
+                let file =
+                    fs::File::open(&path).with_context(|| format!("Reading {}", path.display()))?;
+                request["metadata"] = decode(file).context("Expected publication metadata JSON")?;
             }
             if let Some(revision) = revision {
                 request["revision"] = json!(revision);
@@ -639,47 +651,44 @@ fn main() -> ExitCode {
     let cli = {
         use std::io::IsTerminal;
         use windows_sys::Win32::System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+            FreeConsole, GetConsoleProcessList, GetStdHandle, STD_OUTPUT_HANDLE,
         };
         let args = env::args_os().collect::<Vec<_>>();
         // SAFETY: This only queries our own standard output handle.
         let detached = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_null();
-        if detached && args.len() > 1 {
-            // SAFETY: Attach only to the parent, never create a new console.
-            unsafe {
-                AttachConsole(ATTACH_PARENT_PROCESS);
-            }
-        }
         private_stdio();
-        windows_cli(
+        let cli = windows_cli(
             &args,
             detached || (io::stdin().is_terminal() && io::stdout().is_terminal()),
-        )
+        );
+        // Older Windows versions ignore consoleAllocationPolicy. Release a
+        // console created just for the viewer, leaving shell sessions alone.
+        if !detached && args.len() <= 2 && matches!(cli.command, Command::Ui { .. }) {
+            let mut pid = 0;
+            // SAFETY: pid has space for one ID. Detach only our own process.
+            unsafe {
+                if GetConsoleProcessList(&mut pid, 1) == 1 {
+                    FreeConsole();
+                }
+            }
+        }
+        cli
     };
     #[cfg(not(windows))]
     let cli = Cli::parse();
     let startup = matches!(cli.command, Command::Serve { auto: true });
-    let shell = matches!(
+    // Protocol streams own stdout. Ordinary commands return structured errors.
+    let shell = !matches!(
         cli.command,
         Command::Agent(Start {
-            objective: Some(_),
+            objective: None,
             ..
-        }) | Command::Request { .. }
-            | Command::Finalize { .. }
-            | Command::Init { .. }
-            | Command::Open(_)
-            | Command::Setup { .. }
-            | Command::Update { .. }
-            | Command::List
-            | Command::Sessions { .. }
-            | Command::Status { .. }
-            | Command::Stop
-            | Command::Doctor { .. }
-            | Command::Pack { .. }
-            | Command::Inspect { .. }
-            | Command::Restore { .. }
-            | Command::Verify { .. }
-            | Command::Demo
+        }) | Command::Mcp(_)
+            | Command::Serve { .. }
+            | Command::Ui { .. }
+            | Command::Config(_)
+            | Command::Guide
+            | Command::Schema
     );
     match run(cli) {
         Ok(code) => code,

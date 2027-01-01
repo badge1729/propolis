@@ -36,6 +36,7 @@ fn editing_one_consumer_refreshes_only_its_branch() -> Result<()> {
     w.handle(json!({"op":"write","id":"@2","revision":1,"lean":"exact True.intro"}))?;
     assert_eq!(w.handle(json!({}))?["finishRequest"]["id"], "@7");
     for bad in [
+        json!({"op":"write","id":"@7","revision":1,"area":"Elsewhere"}),
         json!({"op":"write","id":"@7","revision":1,"name":"invalid name"}),
         json!({"op":"write","id":"@7","revision":1,"uses":[{"id":"@6","revision":1}]}),
         json!({"op":"write","id":"@7","revision":1,"addLinks":[{"rel":"uses","id":"@7"}]}),
@@ -183,6 +184,41 @@ fn one_fresh_replay_after_a_helper_change() -> Result<()> {
     let root = diamond(&w)?;
     let finish = json!({"op":"finalize","id":"@7","revision":1});
     let first = w.handle(finish.clone())?;
+    // An unreadable environment must withdraw live evidence without hiding
+    // the cause. Fixing the environment should restore the original verdict.
+    let pin = dir.path().join("lean-toolchain");
+    let frame = w.handle(json!({"op":"snapshot","compact":true}))?;
+    std::fs::write(&pin, "\n")?;
+    let unavailable =
+        w.handle(json!({"op":"snapshot","compact":true,"pageGuard":frame["pageGuard"]}))?;
+    for reply in [
+        &unavailable,
+        &w.handle(json!({}))?,
+        &read(&w, root.as_str().unwrap()),
+    ] {
+        assert!(
+            reply["environmentWarning"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Invalid lean-toolchain"),
+            "{reply}"
+        );
+        assert_ne!(reply["status"], "replayed");
+    }
+    assert!(
+        w.handle(json!({"op":"export","id":"@7","revision":1}))
+            .is_err()
+    );
+    let repeated =
+        w.handle(json!({"op":"snapshot","compact":true,"pageGuard":unavailable["pageGuard"]}))?;
+    assert_eq!(repeated["unchanged"], true);
+    assert!(repeated.get("records").is_none());
+    std::fs::remove_file(pin)?;
+    let recovered =
+        w.handle(json!({"op":"snapshot","compact":true,"pageGuard":unavailable["pageGuard"]}))?;
+    assert!(recovered["environmentWarning"].is_null());
+    assert_eq!(recovered["pageGuard"], frame["pageGuard"]);
+    assert_eq!(read(&w, root.as_str().unwrap())["status"], "replayed");
     let source = std::fs::read_to_string(first["file"].as_str().unwrap())?;
     w.handle(json!({"op":"write","id":"@2","revision":1,"lean":"exact True.intro"}))?;
     assert_eq!(read(&w, "@7")["status"], "stale");

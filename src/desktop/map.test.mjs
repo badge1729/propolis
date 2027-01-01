@@ -18,12 +18,51 @@ test('Home uses the workspace map renderer without binding navigation',t=>{
   const {links}=connections(graph({root:'r',records:items}));
   const card=id=>({html:id,label:id});
   const view=mapViewport();
-  view.show(plane,{items,root:'r',by:'area',id:'r',links,card});
-  assert.equal(layer.innerHTML,drawMap(workspaceMap(items,'r','area',links,920),'r',card));
+  const groups=organize(items);
+  view.show(plane,{groups,id:'r',links,card});
+  assert.equal(layer.innerHTML,drawMap(workspaceMap(groups,links,920),'r',card));
   assert.equal(plane.onpointerdown,undefined);
   assert.equal(plane.onkeydown,undefined);
   view.disconnect();
 });
+test('returning from Home binds each map gesture once',t=>{
+  globalThis.ResizeObserver=class {observe(){} disconnect(){}};
+  globalThis.document={activeElement:null};
+  t.after(()=>{delete globalThis.ResizeObserver;delete globalThis.document});
+  const classList={toggle(){}},layer={style:{},classList,contains:()=>false,querySelector:()=>null};
+  const plane=Object.assign(new EventTarget(),{clientWidth:800,clientHeight:500,classList,style:{},
+    getBoundingClientRect:()=>({x:0,y:0}),querySelector:()=>layer,querySelectorAll:()=>[]});
+  const view=mapViewport();
+  let rendered=0;
+  const model={groups:organize([problem]),id:'r',links:[],card(id){rendered++;return {html:id,label:id}}};
+  const show=()=>view.show(plane,{...model});
+  const wheel=()=>plane.dispatchEvent(Object.assign(new Event('wheel',{cancelable:true}),
+    {ctrlKey:true,deltaY:-100,clientX:0,clientY:0}));
+  show();
+  const transform=layer.style.transform;
+  plane.clientHeight=650;
+  show();
+  assert.equal(rendered,1);
+  assert.notEqual(layer.style.transform,transform);
+  plane.clientWidth=1000;
+  show();
+  assert.equal(rendered,2);
+  plane.clientHeight=0;
+  model.groups=organize([problem,{id:'new'}]);
+  show();
+  plane.clientHeight=650;
+  show();
+  assert.match(layer.innerHTML,/data-id="new"/);
+  wheel();
+  const first=view.zoom;
+  view.disconnect();
+  show();
+  wheel();
+  assert.equal(view.zoom,first);
+  view.disconnect();
+  assert.ok(wheel());
+});
+
 test('map presses animate the selected card only on navigation and respect reduced motion',t=>{
   const noop=()=>{},classList={toggle:noop},animations=[];
   let reduced=false;
@@ -36,7 +75,7 @@ test('map presses animate the selected card only on navigation and respect reduc
   const plane={clientWidth:800,clientHeight:500,classList,querySelectorAll:()=>[],addEventListener:noop,
     style:{},querySelector:key=>key==='.node[aria-pressed=true]'?selected:layer};
   const view=mapViewport();
-  view.show(plane,{items:[problem],root:'r',by:'area',id:'r',links:[],card:id=>({html:id,label:id})});
+  view.show(plane,{groups:organize([problem]),id:'r',links:[],card:id=>({html:id,label:id})});
   view.scale(1.5);
   assert.equal(animations.length,0);
   view.press();
@@ -111,7 +150,7 @@ test('arrows share a highlight with the shaft and point at distinct ports even f
   const links=[['r','@1'],['@1','r'],['@2','r'],['@1','r']].map(([from,to],i)=>
     Object.freeze({from,to,labels:['references'],stale:i===3}));
   for(const width of [450,1000]){
-    for(const scene of [workspaceMap(shared,'r','area',links,width),focusMap('r',links,width)]){
+    for(const scene of [workspaceMap(organize(shared),links,width),focusMap('r',links,width)]){
       checkScene(scene);
       const tips=scene.links.filter(l=>l.to==='r').map(l=>route(scene,l).tip.join(','));
       assert.equal(new Set(tips).size,3);
@@ -135,7 +174,7 @@ test('crowded maps include every neighbor and all components at narrow and wide 
   assert.equal(near.get('@1').size,43);
   for(const width of [440,520,655,720,1120,1600]){
     for(const by of ['area','agent']){
-      const scene=workspaceMap(model.items,'r',by,links,width);
+      const scene=workspaceMap(organize(model.items,by),links,width);
       assert.equal(scene.cards.size,86);
       assert.equal(scene.links.length,links.length);
       checkScene(scene);
@@ -163,14 +202,14 @@ test('stale and current links stay distinct while missing records never become i
   assert.equal(result.links.length,2);
   assert.equal(result.cards.size,2);
   assert.notEqual(route(result,links[0]).path,route(result,links[1]).path);
-  const filtered=workspaceMap([model.byId.get('b')],'r','area',links,900);
+  const filtered=workspaceMap(organize([model.byId.get('b')]),links,900);
   assert.equal(filtered.links.length,0);
   checkScene(filtered);
 });
 
 test('map headers, IDs and accessible names cannot inject HTML',()=>{
   const unsafe='"><img src=x>';
-  const scene=workspaceMap([{id:unsafe,area:unsafe},{id:'b'}],'r','area',
+  const scene=workspaceMap(organize([{id:unsafe,area:unsafe},{id:'b'}]),
     [{from:unsafe,to:'b',stale:true}],900);
   const html=drawMap(scene,'b',()=>({html:'Safe',label:unsafe}));
   assert.doesNotMatch(html,/<img/);
@@ -180,7 +219,7 @@ test('map headers, IDs and accessible names cannot inject HTML',()=>{
 });
 
 test('only the selected map card receives the shared glass lens',()=>{
-  const scene=workspaceMap(shared,'r','area',[],900);
+  const scene=workspaceMap(organize(shared),[],900);
   for(const id of ['r','@2','@4']){
     const html=drawMap(scene,id,()=>({html:'Record',label:'Open'}));
     const buttons=html.match(/<button\b.*?<\/button>/g);
@@ -256,6 +295,28 @@ test('deep proof chains are laid out without recursive traversal',()=>{
   assert.equal(scene.cards.get('@4095').rank,0);
 });
 
+test('dense fans keep local arrows and Fit avoids thousands of hidden controls',()=>{
+  const items=[problem,...Array.from({length:4999},(_,i)=>({id:'@'+i,kind:'proof',area:'Main'}))];
+  const links=items.slice(1).map(({id})=>({from:id,to:'r'}));
+  const scene=workspaceMap(organize(items),links,1200);
+  const card=id=>({label:id,html:id});
+  const initial=drawMap(scene,'r',card,mapWindow(scene,0,0,1200,750,1));
+  assert.ok(initial.match(/class="wire /g).length<100);
+  assert.match(initial,/data-from="@0" data-to="r"/);
+  const panned=drawMap(scene,'@4998',card,mapWindow(scene,0,0,1200,750,1));
+  assert.match(panned,/class="wire active" data-from="@4998" data-to="r"/);
+  assert.ok(panned.match(/class="wire /g).length<100);
+  const end=scene.cards.get('@4998');
+  const bottom=drawMap(scene,'@4998',card,mapWindow(scene,0,-end.y,1200,750,1));
+  assert.match(bottom,/data-from="@4998" data-to="r"/);
+  const fit=mapWindow(scene,0,0,1200,750,750/scene.height);
+  const overview=drawMap(scene,'@12',card,fit,'@4');
+  assert.match(overview,/edges map-overview/);
+  assert.equal(overview.match(/<button/g).length,4);
+  assert.equal(overview.match(/data-slot="selection"/g).length,1);
+  assert.equal(scene.links.length,4999);
+});
+
 test('large maps window cards and wires while preserving focus, selection and crossing edges',()=>{
   const nodes=Array.from({length:10000},(_,i)=>({id:'@'+i}));
   const edges=nodes.slice(1).map(({id},i)=>({from:nodes[i].id,to:id}));
@@ -277,4 +338,13 @@ test('large maps window cards and wires while preserving focus, selection and cr
   assert.doesNotMatch(html,/data-id="@100"|data-id="@9000"|data-from="@20"/);
   assert.equal(scene.cards.size,10000);
   assert.equal(scene.links.length,10000);
+});
+
+test('both branches of a diamond stay exact beside a dense fan',()=>{
+  const items=[problem,...Array.from({length:600},(_,i)=>({id:'@'+i,kind:'proof',area:'Main'}))];
+  const diamond=[{from:'@0',to:'@1'},{from:'@0',to:'@2'},{from:'@1',to:'r'},{from:'@2',to:'r'}];
+  const links=diamond.concat(items.slice(4).map(({id})=>({from:id,to:'r'})));
+  const scene=workspaceMap(organize(items),links,1200);
+  const html=drawMap(scene,'@0',id=>({label:id,html:id}),mapWindow(scene,0,0,1200,750,1));
+  for(const {from,to} of diamond)assert.ok(html.includes('data-from="'+from+'" data-to="'+to+'"'));
 });

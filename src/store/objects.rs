@@ -2,13 +2,12 @@
 use super::{Store, digest};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
 const INLINE_LIMIT: usize = 8192;
 
 impl Store {
-    pub(super) fn packed(&self, value: &impl Serialize) -> Result<String> {
-        let data = serde_json::to_string(value)?;
+    pub(super) fn packed(&self, data: String) -> Result<String> {
         if data.len() < INLINE_LIMIT {
             return Ok(data);
         }
@@ -29,6 +28,20 @@ impl Store {
         Ok(format!("#{hash}"))
     }
 
+    // SQLite can read a BLOB length from its header, without loading the
+    // input graph again when a worker returns a large result.
+    pub(super) fn request_size(&self, id: &str) -> Result<usize> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT CASE WHEN substr(request,1,1)='#'
+                THEN (SELECT length(bytes) FROM attachments WHERE hash=substr(request,2))
+                ELSE length(CAST(request AS BLOB)) END FROM jobs WHERE id=?1",
+            )?
+            .query_row([id], |row| row.get::<_, i64>(0))?
+            .try_into()?)
+    }
+
     pub(super) fn unpack<T: DeserializeOwned>(&self, data: &str) -> Result<T> {
         let Some(hash) = data.strip_prefix('#') else {
             return Ok(serde_json::from_str(data)?);
@@ -40,10 +53,12 @@ impl Store {
         let mut query = self
             .db
             .prepare_cached("SELECT bytes FROM attachments WHERE hash=?1")?;
-        let bytes: Vec<u8> = query
-            .query_row([hash], |row| row.get(0))
+        let mut rows = query.query([hash])?;
+        let row = rows
+            .next()?
             .with_context(|| format!("Missing object {hash}"))?;
-        ensure!(digest(&bytes) == hash, "Corrupt object {hash}");
-        Ok(serde_json::from_slice(&bytes)?)
+        let bytes = row.get_ref(0)?.as_blob()?;
+        ensure!(digest(bytes) == hash, "Corrupt object {hash}");
+        Ok(serde_json::from_slice(bytes)?)
     }
 }

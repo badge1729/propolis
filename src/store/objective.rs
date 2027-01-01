@@ -6,7 +6,24 @@ use rusqlite::{OptionalExtension, params};
 
 use serde_json::{Value, json};
 
+// Only an explicit rejection concerns the submitted proof. An error while
+// reading the opening or its acceptance history is a storage failure.
+#[derive(Debug)]
+struct ObjectiveRejected(String);
+
+impl std::fmt::Display for ObjectiveRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ObjectiveRejected {}
+
 impl Store {
+    pub(crate) fn objective_rejected(error: &anyhow::Error) -> bool {
+        error.is::<ObjectiveRejected>()
+    }
+
     // Report source changes, never infer logical equivalence from text.
     pub(crate) fn objective_review(&self, root: &str) -> Result<Value> {
         let opening = self.record(root, root, 1)?;
@@ -68,7 +85,7 @@ impl Store {
     pub(crate) fn require_opening(&self, root: &str, version: i64) -> Result<()> {
         ensure!(
             self.matches_opening(root, version)?,
-            "The Lean target differs from the original formal objective. Resolve the original claim to finalize. Use certify:true and export for a revised statement."
+            ObjectiveRejected("The Lean target differs from the original formal objective. Resolve the original claim to finalize. Use certify:true and export for a revised statement.".into())
         );
         Ok(())
     }
@@ -82,10 +99,10 @@ impl Store {
             return Ok(accepted);
         }
         let head = self.head_revision(root, root)?;
-        anyhow::bail!(
+        anyhow::bail!(ObjectiveRejected(format!(
             "The formal objective changed. Review the opening question and revised target. To accept it, check the root with pin:true using {}",
             serde_json::json!({"op":"check","root":root,"id":root,"revision":head,"pin":true})
-        );
+        )));
     }
 
     /// Suggestions, queue admission and publication share this decision.

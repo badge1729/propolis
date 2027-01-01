@@ -6,6 +6,39 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
+// v0.5.0 read decimals through serde_json's f64 decoder. Reading a saved
+// witness could change its last digit before an edit, restore or execution.
+// Reproduce that single read only for canonical old f64 spellings. Never
+// approximate an integer, compare with a tolerance or rewrite saved data.
+pub(crate) fn reloaded_witness(original: &Value) -> Option<Value> {
+    fn reload(value: &mut Value) -> Option<()> {
+        match value {
+            Value::Array(a) => a.iter_mut().try_for_each(reload)?,
+            Value::Object(o) => o.values_mut().try_for_each(reload)?,
+            Value::Number(n) if n.is_f64() => {
+                if serde_json::Number::from_f64(n.as_f64()?)? != *n {
+                    return None;
+                }
+                *n = serde_json::Number::from_f64(serde_json::from_str(n.as_str()).ok()?)?;
+            }
+            _ => {}
+        }
+        Some(())
+    }
+    let mut copy = original.clone();
+    reload(&mut copy)?;
+    (copy != *original).then_some(copy)
+}
+
+#[test]
+fn legacy_decimal_reload_is_exact_and_only_applies_to_old_spellings() {
+    let reload = |s| reloaded_witness(&serde_json::from_str(s).unwrap());
+    let changed = reload(r#"{"x":[4.437294669123948e-35]}"#).unwrap();
+    assert_eq!(changed.to_string(), r#"{"x":[4.4372946691239477e-35]}"#);
+    assert!(reload("4.43729466912394799999e-35").is_none());
+    assert!(reload("1329227995784915872903807060280344577").is_none());
+}
+
 pub(crate) fn opens_record(q: &Value) -> bool {
     q["op"] == "start" || q["op"] == "write" && q.get("objective").is_some()
 }

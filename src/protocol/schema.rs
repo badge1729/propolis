@@ -121,8 +121,14 @@ fn property(op: Op, key: &str) -> Value {
         "since" if op == Op::Events => {
             json!({"type":"integer","minimum":0,"description":"Exclusive event cursor. Follow nextRequest for later activity in this investigation."})
         }
-        "kind" if op == Op::Search => {
-            json!({"type":"string","examples":PRIMITIVES,"description":"Use proof to browse Lean declarations. Reuse a checked result by its pin and name."})
+        "kind" if matches!(op, Op::Search | Op::Library) => {
+            json!({"type":"string","examples":PRIMITIVES,"description":"Use proof to browse Lean declarations. Use file without area to find local source files."})
+        }
+        "mathlib" => {
+            json!({"type":"boolean","description":"Search Mathlib with a query. Omit area and use kind:file or omit kind."})
+        }
+        "projectFiles" => {
+            json!({"type":"boolean","description":"Include local sources with a query or kind:file. Omit area and other kinds."})
         }
         "kind" => json!({"type":"string","examples":PRIMITIVES}),
         "root" => json!({"type":"string","description":"Investigation UUID"}),
@@ -150,7 +156,7 @@ fn property(op: Op, key: &str) -> Value {
         }
         "certify" => json!({"type":"boolean","description":"Replay a proof before export"}),
         "witness" => {
-            json!({"description":"JSON test case for the first statement input. Include scope."})
+            json!({"description":"JSON test case for the first statement input. Include scope. Use tag counterexample only for a negative finding."})
         }
         "against" => {
             json!({"type":"integer","minimum":1,"description":"Replay a saved witness against this revision of the original statement"})
@@ -211,8 +217,7 @@ fn property(op: Op, key: &str) -> Value {
             json!({"type":"integer","minimum":0,"description":"With id, page downstream records breadth first, starting at zero. Follow pageRequest."})
         }
         "offset" | "waitMs" | "since" => json!({"type":"integer","minimum":0}),
-        "check" | "pin" | "wait" | "detail" | "compact" | "projectFiles" | "mathlib" | "review"
-        | "scratch" => {
+        "check" | "pin" | "wait" | "detail" | "compact" | "review" | "scratch" => {
             json!({"type":"boolean"})
         }
         _ => json!({"type":"string"}),

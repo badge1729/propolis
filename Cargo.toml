@@ -1,7 +1,7 @@
 [package]
 name = "propolis"
 default-run = "propolis"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -20,23 +20,27 @@ include = [
 
 [dependencies]
 anyhow = "1"
+caseless = "0.2"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 fs2 = "0.4"
 hex = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false }
+rawzip = "0.5.3"
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Witnesses can contain integers and decimal coefficients beyond f64 precision.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 tempfile = "3"
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
-zip = { version = "8", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["event", "fs", "net"] }
 tiny_http = "0.12"
 
 [dev-dependencies]

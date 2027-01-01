@@ -6,6 +6,7 @@ import {activitySummary,activityEvents,changedDocuments,diagnostics,graph,
 import {connections,focusMap,workspaceMap} from '../ui/map.js';
 import {highlighter,searchFor} from '../ui/content.js';
 import {reader} from '../ui/reader.js';
+import {organize} from '../ui/organization.js';
 
 test('proofs keep their own pins and point to the goal without changing it',()=>{
   const snapshot={format:'propolis/4',root:'root',records:[
@@ -23,7 +24,7 @@ test('proofs keep their own pins and point to the goal without changing it',()=>
   assert.equal(current.byId.get('root').content,undefined);
   assert.equal(current.byId.get('root').isRoot,true);
   assert.deepEqual(current.uses.get('root'),['@3']);
-  const overview=workspaceMap(current.items,'root','area',connections(current).links,960);
+  const overview=workspaceMap(organize(current.items),connections(current).links,960);
   assert.deepEqual(overview.links.map(l=>[l.from,l.to]).sort(),[['@2','@1'],['@3','@2'],['@3','root']]);
   assert.equal(activitySummary(current.items).checked,3);
 
@@ -100,6 +101,40 @@ test('late replies never cross selections, projects, runs or authority changes',
   assert.equal(calls.length,5);
 });
 
+test('a saved fallback retries once on the next frame and keeps the recovered receipt',()=>{
+  const calls=[],view=reader(q=>calls.push(q));
+  const proof={id:'@1',revision:2,status:'replayed',job:{id:'j',status:'finished'}};
+  view.open(proof);
+  view.accept({request:1,data:{...proof,status:'historical',content:'trivial'}});
+  assert.ok(view.open(proof).changed);
+  assert.equal(calls.length,1);
+  view.refresh();
+  assert.ok(view.open(proof).loading);
+  view.accept({request:2,data:{...proof,check:{revision:2,status:'checked'}}});
+  view.refresh();
+  assert.equal(view.open(proof).check.status,'checked');
+  assert.equal(calls.length,2);
+});
+
+test('the current objective keeps its review and old proofs keep their pinned statements only',()=>{
+  const view=reader(()=>{});
+  const root={id:'p',isRoot:true,kind:'statement',revision:2,status:'open'};
+  const review={root:'p',opening:{title:'Parity'},acceptedRevision:2,changes:[]};
+  view.open(root);
+  view.accept({request:1,data:{...root,objectiveReview:review}});
+  assert.equal(view.open(root).objectiveReview,review);
+  const proof={id:'f',kind:'proof',status:'stale',stale:true,revision:2};
+  const stored={...proof,check:{revision:2},proposition:'Even 6'};
+  view.open(proof);
+  view.accept({request:2,data:stored});
+  assert.equal(view.open(proof).proposition,'Even 6');
+  assert.equal(view.open(proof).check,undefined);
+  view.open(proof,1);
+  view.accept({request:3,data:{...stored,revision:1,proposition:'Even 4'}});
+  assert.equal(view.open(proof,1).proposition,'Even 4');
+  assert.equal(view.open(proof,1).check,undefined);
+});
+
 test('a counterexample retains its exact witness and scope without changing the statement verdict',()=>{
   const model=graph({root:'r',records:[
     {id:'r',kind:'statement',status:'open'},
@@ -107,10 +142,14 @@ test('a counterexample retains its exact witness and scope without changing the 
   ]});
   const program=model.byId.get('p'),view=reader(()=>{});
   view.open(program);
-  const witness={n:0,values:[false,'<value>']};
-  view.accept({request:1,data:{...program,witness,scope:'0 ≤ n < 10',result:{output:'0'}}});
+  const witnessText='{"n":0,"values":[123456789012345678901234567890,false,"<value>"]}';
+  view.accept({request:1,data:{...program,witnessText,scope:'0 ≤ n < 10',result:{output:'0'}}});
   const doc=view.open(program);
-  assert.deepEqual(doc.witness,witness);
+  assert.equal(doc.witnessText,witnessText);
+  const next={...program,revision:2};
+  view.open(next,1);
+  view.accept({request:2,data:{...program,witnessText}});
+  assert.equal(view.open(next,1).witnessText,witnessText);
   assert.equal(doc.scope,'0 ≤ n < 10');
   assert.equal(doc.result.output,'0');
   assert.equal(model.byId.get('r').status,'open');

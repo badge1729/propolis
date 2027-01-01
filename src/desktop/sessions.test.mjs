@@ -1,18 +1,69 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {homeSessions,mergeDocument,workspaceSections,workspaceTransition} from '../ui/sessions.js';
+import {homeSessions,sessionPage,mergeDocument,workspaceSections,workspaceTransition} from '../ui/sessions.js';
 import {reader} from '../ui/reader.js';
+import {browserHost} from '../ui/browser.js';
 import {referenceButton,prose} from '../ui/content.js';
 
 const auto={root:''};
+test('a superseded browser tab hides its workspace and stops sending commands',async t=>{
+  const location=new URL('http://127.0.0.1:3124/ui/index.html#launch');
+  const app={},home={},requests=[];
+  const closed=Promise.withResolvers();
+  const overrides={
+    location,sessionStorage:{setItem(){throw Error('Tab storage disabled')}},history:{replaceState(){location.hash=''}},
+    document:{
+      getElementById:id=>id==='app'?app:home,addEventListener(){},
+      createElement:()=>({setAttribute(){}}),body:{append:closed.resolve}
+    },
+    async fetch(path,{headers,body}){
+      requests.push([path,headers['X-Propolis-Page'],body]);
+      if(path==='/attach')return Response.json({page:'new',preferences:{wrap:'0'}});
+      return new Response(null,{status:409});
+    }
+  };
+  for(const [name,value] of Object.entries(overrides)){
+    const before=Object.getOwnPropertyDescriptor(globalThis,name);
+    t.after(()=>before?Object.defineProperty(globalThis,name,before):delete globalThis[name]);
+    Object.defineProperty(globalThis,name,{value,configurable:true});
+  }
+  const host=await browserHost();
+  assert.equal(location.hash,'');
+  assert.equal(host.preferences.wrap,'0');
+  host.postMessage({type:'observe'});
+  host.postMessage({type:'import'});
+  assert.match((await closed.promise).textContent,/another tab/);
+  host.postMessage({type:'export'});
+  assert.equal(app.inert,true);
+  assert.equal(home.hidden,true);
+  assert.deepEqual(requests,[['/attach',undefined,''],['/events','new','{"type":"observe"}']]);
+});
+
 test('home returns project-specific matches across active and saved sessions in update order',()=>{
   const catalog={sessions:[{selector:'a:r',project:'first',title:'Parity',updated:'2026-01-01'}],
     saved:[{selector:'b:r',agent:'Ada',title:'Parity',updated:'2026-01-02'}]};
-  assert.deepEqual(homeSessions(catalog,' PARITY ').map(r=>r.selector),['b:r','a:r']);
-  assert.equal(homeSessions(catalog,'ada')[0].selector,'b:r');
-  assert.equal(homeSessions(catalog,'first')[0].active,true);
-  assert.equal(homeSessions(catalog,'',true)[0].selector,'a:r');
+  const all=homeSessions(catalog);
+  assert.deepEqual(sessionPage(all,' PARITY ').rows.map(r=>r.selector),['b:r','a:r']);
+  assert.equal(sessionPage(all,'ada').rows[0].selector,'b:r');
+  assert.equal(sessionPage(all,'first').rows[0].active,true);
+  assert.equal(sessionPage(all,'',true).rows[0].selector,'a:r');
   assert.equal(catalog.sessions[0].active,undefined);
+});
+
+test('home bounds rendered rows while searching the entire catalog and handling removals',()=>{
+  const saved=Array.from({length:10001},(_,i)=>({project:'Study '+i,updated:String(i).padStart(5,'0')}));
+  const all=homeSessions({saved});
+  const first=sessionPage(all);
+  assert.equal(first.total,10001);
+  assert.equal(first.rows.length,32);
+  assert.deepEqual(sessionPage(all,'Study 0').rows,[saved[0]]);
+  assert.equal(sessionPage(all,'',true).rows[0],saved[0]);
+  assert.equal(all[0],saved.at(-1));
+  const last=sessionPage(all,'',false,999);
+  assert.equal(last.pager.number,312);
+  assert.equal(last.rows.length,17);
+  const two=all.slice(0,2);
+  assert.deepEqual(sessionPage(two,'',false,312),{rows:two,total:2,pager:null});
 });
 
 test('returning from home retries pending detail and ignores the old reply',()=>{
@@ -68,13 +119,16 @@ test('a reply from before a burst of edits triggers one up-to-date search',async
   view.find('coefficient');
   await flush();
   for(let i=0;i<5;i++)view.refresh(false,'a:goal');
-  assert.equal(view.accept({request:1,data:{hits:[],total:0}}),false);
-  assert.equal(view.find('coefficient'),undefined);
+  const early={hits:[{id:'@2',revision:1,snippet:'Leading coefficient'}],total:1};
+  assert.equal(view.accept({request:1,data:early}),true);
+  assert.equal(view.find('coefficient'),early);
   await flush();
   assert.deepEqual(calls.map(q=>q.request),[1,2]);
-  const page={hits:[{id:'@2',revision:1,snippet:'Leading coefficient'}],total:1};
+  view.refresh(false,'a:goal');
+  const page={hits:[...early.hits,{id:'@3',revision:1,snippet:'Next coefficient'}],total:2};
   assert.ok(view.accept({request:2,data:page}));
   assert.equal(view.find('coefficient'),page);
+  view.find('');
 });
 
 test('tested statements, stale evidence and prose open the recorded claim',()=>{
@@ -143,11 +197,18 @@ test('a pinned definition opens its exact revision, independently of a restored 
 
 test('following the same investigation across restarts preserves navigation and reloads verification',()=>{
   const active=frame('a'),disk=frame('a',true);
-  for(const [before,after] of [[active,disk],[disk,active]]){
+  const unavailable={...active,data:null,unavailable:true};
+  for(const [before,after] of [[active,disk],[disk,active],[active,unavailable],[unavailable,active]]){
     assert.deepEqual(workspaceTransition(before,after,auto),{switched:false,refresh:true});
   }
+  assert.deepEqual(workspaceTransition(unavailable,frame('b'),auto),{switched:true,refresh:true});
   const pinned={...active,root:active.selector};
   assert.deepEqual(workspaceTransition(active,pinned,{root:pinned.root}),{switched:false,refresh:false});
+  const missing={...unavailable,selector:null,root:pinned.root};
+  for(const [before,after] of [[pinned,missing],[missing,pinned]]){
+    assert.deepEqual(workspaceTransition(before,after,pinned),{switched:false,refresh:true});
+  }
+  assert.deepEqual(workspaceTransition(missing,frame('b'),auto),{switched:true,refresh:true});
 });
 
 test('late frames cannot override a manual selection or a paused view',()=>{

@@ -1,7 +1,9 @@
 //! Stage outside the writer lock, then commit only the current certificate.
 use crate::{
-    Record, Workspace, lean,
+    Record, Workspace,
+    model::Live,
     publication::{Manuscript, Package},
+    store::Store,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -12,41 +14,67 @@ impl Workspace {
         proof: &Record,
         job: &str,
         manuscript: Option<Manuscript>,
+        timeout_ms: Option<u64>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value> {
         let verified = self
-            .await_certificate(proof, job, cancelled)
+            .await_certificate(
+                proof,
+                job,
+                crate::certification_wait_ms(timeout_ms),
+                cancelled,
+            )
             .map_err(super::ReplayFailure::error)?;
         let shared = &self.shared;
-        let env = &verified.identity.environment;
-        let current = |db: &crate::store::Store| {
-            db.certified(
-                &proof.root,
-                &proof.id,
-                proof.revision,
-                &shared.epoch,
-                env,
-                Some(job),
-            )
+        let env = &verified.environment;
+        let live = Live {
+            epoch: &shared.epoch,
+            environment: &|| Ok(env),
         };
-        let cert = current(&shared.lock().db)?;
+        // A manuscript can change while Lean is checking. Catch that before
+        // starting Lake or TeX and repeat the same check at publication.
+        let current = || -> Result<_> {
+            let state = shared.lock();
+            ensure!(!state.stopping, "Workspace closing");
+            ensure!(!cancelled(), "Publication cancelled");
+            if let Some(paper) = &manuscript {
+                paper.check_current(&state.db)?;
+            }
+            Ok(state)
+        };
+        let cert = current()?.db.with_certificate(
+            &proof.root,
+            &proof.id,
+            proof.revision,
+            live,
+            Some(job),
+            Store::render_export,
+        )?;
         ensure!(
-            cert.receipt.verification.identity == verified.identity,
+            cert.receipt.verification.identity == verified,
             "The certified source changed before publication"
         );
         let package = Package::build(&shared.project, &cert, manuscript.as_ref(), cancelled)?;
-        ensure!(!cancelled(), "Publication cancelled");
-        ensure!(
-            lean::fingerprint(&shared.project)? == *env,
-            "Lean project changed while packaging"
-        );
         let validated = || -> Result<_> {
-            let state = shared.lock();
-            ensure!(!state.stopping, "Workspace closing");
-            if let Some(paper) = &manuscript {
-                paper.check_current(&state.db, &proof.root)?;
-            }
-            current(&state.db)?;
+            ensure!(
+                shared.fingerprint(cancelled)? == *env,
+                "Lean project changed while packaging"
+            );
+            let state = current()?;
+            state.db.with_certificate(
+                &proof.root,
+                &proof.id,
+                proof.revision,
+                live,
+                Some(job),
+                |_, _, selected, _| {
+                    ensure!(
+                        selected.verification.identity == verified,
+                        "The certified source changed during publication"
+                    );
+                    Ok(())
+                },
+            )?;
             ensure!(!cancelled(), "Publication cancelled");
             Ok(state)
         };
@@ -59,15 +87,10 @@ impl Workspace {
             drop(validated()?);
         }
         let export = cert.receipt;
-        let receipt = if manuscript.is_some() {
-            "verification/Receipt.json"
-        } else {
-            "Proof.json"
-        };
         let mut reply = json!({
             "status":"finalized","verdict":export.status,
             "root":proof.root,"id":proof.id,"revision":proof.revision,
-            "file":dir.join(package.proof), "receipt":dir.join(receipt),
+            "file":dir.join(package.format.proof()), "receipt":dir.join(package.format.receipt()),
             "originalObjective":export.original_objective,
             "acceptedObjective":export.accepted_objective,"review":export.review,
             "verification":export.verification,"job":job

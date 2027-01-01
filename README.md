@@ -17,20 +17,20 @@
 
 ## Getting started
 
-Give your agent the problem and a link to the guide on first use.
+Give your agent the problem and the [agent guide](AGENTS.md). For an existing investigation, include the executable path, project directory and root UUID.
 
 ```text
 Solve [problem] in Propolis.
 Follow https://github.com/badge1729/propolis/blob/main/AGENTS.md
 ```
 
-With shell and internet access, the agent can install Propolis, set up Lean and resume existing work. After that, ask **"Solve [problem] in Propolis."**
+If needed, an agent with shell and internet access can [install Propolis](docs/getting-started.md#published-releases) and set up Lean.
 
 ## The workspace
 
-Agents working on the same problem share notes, experiments and proofs across sessions. Each result records which versions of earlier work it uses. When a lemma changes, Propolis flags the arguments that need review.
+[Give each collaborator a distinct name](docs/getting-started.md#resume-as-a-second-agent) with `--agent NAME`. Agents on the same project and root share notes, experiments and proofs across sessions. When a lemma changes, Propolis flags the arguments that rely on the earlier version.
 
-Run `propolis ui` to [follow the work](src/desktop/README.md). Home lists active and saved investigations. On macOS and Linux it opens in your browser. On Windows x64 the viewer opens automatically when an agent starts work.
+Run `propolis ui` to [follow the work](src/desktop/README.md). Home lists active and saved investigations. On macOS and Linux it opens in your browser. On Windows x64 the viewer opens automatically when the first agent uses a persistent investigation after sign-in.
 
 [![The written proof of Vieta descent on the Markov surface, alongside its statements and checked lemmas.](docs/images/investigation.png)](docs/images/investigation.png)
 
@@ -42,13 +42,13 @@ Run `propolis ui` to [follow the work](src/desktop/README.md). Home lists active
 
 The agent formalizes the question in [Lean 4](https://lean-lang.org/), develops the proof and writes a mathematical explanation. The proof map traces the definitions and lemmas used in the final theorem.
 
-Propolis marks the problem resolved when Lean verifies a proof or refutation of the full formal statement. Check that the statement captures the original question and that the written argument agrees with it.
+Resolution requires a [fresh Lean certificate](docs/operations.md#finalize-a-proof) for an unconditional proof or refutation of the full root statement. Check that the formal statement captures the original question and that the written argument agrees with it.
 
 [![Five Lean lemmas feed into the certified Markov descent theorem. Amber arrows highlight its direct dependencies and the objective it proves.](docs/images/proof-map.png)](docs/images/proof-map.png)
 
 The agent returns a **PDF** and a [publication folder](docs/operations.md#publish-a-paper) with editable Markdown and LaTeX, a standalone Lean project and a verification receipt. To reproduce the formal build, run `lake build` inside the folder.
 
-For a [Palomar package](docs/operations.md#palomar), add **"Include a Palomar version."** Check `propolis doctor` before starting. Use Lean 4.36.0 with matching dependencies for this format. It includes separate challenge and solution modules, Comparator configuration and submission metadata. Confirm authorship and licensing before sharing.
+For a [Palomar package](docs/operations.md#palomar), add **"Include a Palomar version."** Check `palomar.supported` in `propolis doctor --project DIR` before Lean setup. Use a compatible toolchain (tested with Lean 4.36.0) and matching dependencies. The package includes challenge and solution modules, Comparator configuration and submission metadata. Confirm authorship and licensing before sharing.
 
 ## Move or review a project
 

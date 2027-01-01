@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Conclusion<'a> {
@@ -37,7 +38,7 @@ pub(crate) struct Verification {
     #[serde(flatten)]
     pub claim: Option<Claim>,
     #[serde(flatten)]
-    details: std::collections::BTreeMap<String, Value>,
+    details: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -63,7 +64,7 @@ pub(crate) struct WorkerResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reused: Option<Value>,
     #[serde(flatten)]
-    pub diagnostics: std::collections::BTreeMap<String, Value>,
+    pub diagnostics: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,8 +125,7 @@ impl Record {
     // direction and premises. Only the latter decides which job can publish.
     pub(crate) fn conclusion(&self, certified: bool) -> Result<Conclusion<'_>> {
         let link = self.target().context("Proof without target")?;
-        let conditional = self.refs("requires").next().is_some();
-        let status = if conditional {
+        let status = if self.has_premises() {
             Verdict::Conditional
         } else if link.rel == "refutes" {
             Verdict::Refuted
@@ -166,18 +166,16 @@ impl Record {
     pub(crate) fn live_proof(
         &self,
         db: &Store,
-        epoch: &str,
-        env: &str,
+        live: crate::model::Live<'_>,
     ) -> Result<Option<Conclusion<'_>>> {
-        let Some(mut raw) = db.latest_result(self)? else {
+        let Some(job) = db.latest(self)?.filter(Job::checked) else {
             return Ok(None);
         };
-        let job = &raw;
-        if !job.current(epoch, env) || !job.checked() {
+        let Some((epoch, env)) = live.current(&job) else {
             return Ok(None);
-        }
+        };
         let mode = job.mode.context("Missing Lean mode")?;
-        let mut check = raw.take_result()?;
+        let mut check = db.job(&job.id, false)?.take_result()?;
         self.evaluate(
             db,
             epoch,
@@ -200,8 +198,9 @@ impl Record {
         inherit: bool,
     ) -> Result<Conclusion<'a>> {
         let receipt = check.validated(self, env, mode)?;
-        if !receipt.fresh_replay
-            && inherit
+        if receipt.fresh_replay {
+            self.accepted_evidence(db, &receipt.identity)?;
+        } else if inherit
             && let Some(cert) = self.verified_certificate(db, epoch, env)?
             && receipt.identity == cert.verification.identity
         {
@@ -210,15 +209,81 @@ impl Record {
                 check.proof_trace = cert.trace;
             }
             check.certificate_job = Some(cert.id);
+        } else {
+            return self.conclusion(false);
         }
-        let verification = check
-            .verification
-            .as_ref()
-            .context("Missing verification")?;
-        if verification.fresh_replay {
-            self.accepted_evidence(db, &verification.identity)?;
+        self.conclusion(true)
+    }
+}
+
+// Proofs carry the audit inside verification. A pinned statement carries it
+// directly on the result. Historical receipts may omit these details.
+fn validate_audit(fields: &BTreeMap<String, Value>) -> Result<()> {
+    if let Some(axioms) = fields.get("axioms") {
+        crate::lean::checked_axioms(axioms)?;
+    }
+    if let Some(imports) = fields.get("importCheck") {
+        crate::lean::check_imports(imports)?;
+    }
+    Ok(())
+}
+
+impl Verification {
+    fn validate_replay(&self, mode: Mode) -> Result<()> {
+        ensure!(
+            self.kernel_replay
+                && self.fresh_replay == (mode == Mode::Certify)
+                && self.mode.is_none_or(|m| m == mode),
+            "Verification mode mismatch or missing kernel replay"
+        );
+        validate_audit(&self.details)?;
+        if let (Some(pin), Some(version)) = (&self.toolchain, self.details.get("leanVersion")) {
+            crate::lean::check_version(pin, version.as_str().context("Invalid Lean version")?)?;
         }
-        self.conclusion(verification.fresh_replay)
+        Ok(())
+    }
+
+    // A standalone receipt can establish internal consistency only. Binding
+    // the formal statement to the original question still needs the workspace.
+    pub(crate) fn validate_publication(&self, root: &str, status: Verdict) -> Result<()> {
+        self.validate_replay(Mode::Certify)?;
+        let claim = self.claim.as_ref().context("Missing certified claim")?;
+        ensure!(
+            claim.root
+                && !root.is_empty()
+                && claim.target == root
+                && matches!(
+                    (claim.direction.as_str(), status),
+                    ("proves", Verdict::Replayed) | ("refutes", Verdict::Refuted)
+                ),
+            "Publication verdict and certified claim disagree"
+        );
+        let valid_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let revision = self
+            .objective_revision
+            .context("Missing objective revision")?;
+        ensure!(
+            revision > 0
+                && self.objective_status.as_deref().is_none_or(|s| match s {
+                    "original" => revision == 1,
+                    "firstFormalization" | "revised" => revision > 1,
+                    _ => false,
+                })
+                && self
+                    .identity
+                    .objective_hash
+                    .as_deref()
+                    .is_some_and(valid_hash)
+                && valid_hash(&self.identity.environment)
+                && valid_hash(&self.identity.target_hash)
+                && ["compilerSha256", "manifestSha256"].iter().all(|key| self
+                    .details
+                    .get(*key)
+                    .is_none_or(|v| v.as_str().is_some_and(valid_hash)))
+                && crate::lean::identifier(&self.identity.theorem),
+            "Incomplete publication identity"
+        );
+        Ok(())
     }
 }
 
@@ -256,17 +321,40 @@ impl WorkerResult {
         serde_json::json!(self)
     }
 
+    // Check the raw attempt before a read can inherit a stronger certificate.
+    // Optional diagnostics cannot contradict the successful verdict.
+    fn validate_success(&self, mode: Mode, environment: Option<&str>) -> Result<()> {
+        ensure!(
+            self.error.is_none(),
+            "Successful Lean result reports an error"
+        );
+        for (field, value) in &self.diagnostics {
+            let consistent = match field.as_str() {
+                "kernelReplay" => value.as_bool() == Some(true),
+                "errors" | "gaps" | "goals" => value.as_array().is_some_and(Vec::is_empty),
+                "statementOnly" => value.as_bool() == Some(self.status == Outcome::Valid),
+                "mode" => Mode::deserialize(value)? == mode,
+                "environment" => value.as_str().is_some_and(|env| Some(env) == environment),
+                "leanVersion" | "axioms" | "importCheck" => self
+                    .verification
+                    .as_ref()
+                    .and_then(|receipt| receipt.details.get(field))
+                    .is_none_or(|reported| reported == value),
+                _ => continue,
+            };
+            ensure!(consistent, "Inconsistent {field} in successful Lean result");
+        }
+        validate_audit(&self.diagnostics)
+    }
+
     pub fn validated(&self, proof: &Record, env: &str, mode: Mode) -> Result<&Verification> {
+        self.validate_success(mode, Some(env))?;
         let receipt = self
             .verification
             .as_ref()
             .context("Missing theorem identity")?;
         let identity = &receipt.identity;
-        ensure!(
-            receipt.fresh_replay == (mode == Mode::Certify)
-                && receipt.mode.is_none_or(|m| m == mode),
-            "Verification mode mismatch"
-        );
+        receipt.validate_replay(mode)?;
         self.identity()?;
         ensure!(
             self.challenge
@@ -282,7 +370,6 @@ impl WorkerResult {
         ensure!(
             proof.kind() == Kind::Proof
                 && self.status == Outcome::Checked
-                && receipt.kernel_replay
                 && identity.environment == env
                 && identity.theorem == proof.lean_name()
                 && !identity.target_hash.is_empty()
@@ -300,6 +387,14 @@ impl Job {
         db: &Store,
         result: &'a WorkerResult,
     ) -> Result<Option<(i64, &'a str)>> {
+        if result.status == Outcome::Finished {
+            let record = (!self.scratch)
+                .then(|| db.record(&self.root, &self.subject, self.revision))
+                .transpose()?;
+            let inputs = crate::experiment::validate_run(&self.request, result, record.as_ref())?;
+            self.validate_program_inputs(db, record.as_ref(), inputs)?;
+            return Ok(None);
+        }
         if self.scratch || !matches!(result.status, Outcome::Checked | Outcome::Valid) {
             return Ok(None);
         }
@@ -346,6 +441,7 @@ impl Job {
                 .context("Missing Lean environment")?;
             result.validated(&record, env, mode)?;
         } else {
+            result.validate_success(mode, self.environment.as_deref())?;
             ensure!(result.verification.is_none(), "Unexpected theorem receipt");
         }
         match (expected, hash) {
@@ -360,6 +456,7 @@ impl Job {
 /// for clients, while decisions use the validated identity.
 pub(crate) struct VerifiedProof {
     pub id: String,
+    pub accepted: Option<(&'static str, i64)>,
     pub source: String,
     pub challenge: Option<String>,
     pub verification: Verification,
@@ -379,18 +476,15 @@ impl Record {
         let Some(mut cert) = db.certificate(self, epoch, env)? else {
             return Ok(None);
         };
-        if let Some((version, hash)) =
-            cert.evidence(db, cert.result.as_deref().context("Missing certificate")?)?
-        {
-            db.verify_objective(&cert.root, version, hash)?;
-        }
-        let id = cert.id.clone();
         let check = cert.take_result()?;
+        cert.evidence(db, &check)?;
+        let verification = check.verification.context("Missing verification")?;
         Ok(Some(VerifiedProof {
-            id,
+            id: cert.attempt.id,
+            accepted: self.accepted_evidence(db, &verification.identity)?,
             source: check.source.context("Missing proof source")?,
             challenge: check.challenge,
-            verification: check.verification.context("Missing verification")?,
+            verification,
             trace: check.proof_trace,
             inputs: check.reused.unwrap_or_default(),
         }))

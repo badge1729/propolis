@@ -127,6 +127,14 @@ fn ambiguous_or_invalid_names_never_create_a_root() -> Result<()> {
     let error = w.handle(json!({"op":"open","objective":"A"})).unwrap_err();
     assert!(error.to_string().contains("list"));
     assert_eq!(w.handle(json!({}))?["total"], 2);
+    for request in [
+        json!({"op":"context","id":"@1","offset":1}),
+        json!({"op":"context","area":"Geometry"}),
+        json!({"op":"context","kind":"proof"}),
+        json!({"op":"context","since":1}),
+    ] {
+        assert!(w.handle(request).unwrap_err().to_string().contains("root"));
+    }
     Ok(())
 }
 

@@ -15,15 +15,30 @@ const source = readFileSync(process.argv[2]);
 const hash = data => createHash('sha256').update(data).digest('hex');
 const release = 'https://github.com/badge1729/propolis/releases';
 const directory = realpathSync(mkdtempSync(join(tmpdir(), 'propolis-test-')));
-const bin = join(directory, 'install dir');
+const home = join(directory, 'test home');
+const bin = windows ? join(directory, 'install dir') : join(home, '.local', 'bin');
 const binary = join(bin, exe);
 const manifest = join(directory, 'SHA256SUMS');
 const payload = join(directory, asset);
 const installer = resolve('scripts', windows ? 'install.ps1' : 'install.sh');
 const env = {
-  ...process.env, PROPOLIS_INSTALL_DIR: bin, PROPOLIS_VERSION: 'latest',
-  ...(!windows && { PATH: directory + ':' + process.env.PATH }),
+  ...process.env, PROPOLIS_NO_UI: '1', PROPOLIS_VERSION: 'latest',
+  ...(!windows && { HOME: home, PATH: directory + ':' + process.env.PATH }),
 };
+delete env.PROPOLIS_TEST_RACE;
+if (windows) env.PROPOLIS_INSTALL_DIR = bin;
+else delete env.PROPOLIS_INSTALL_DIR; // Exercise the Unix default inside the fixture.
+
+function run(program, args) {
+  const result = spawnSync(program, args, {
+    cwd: directory, env, encoding: 'utf8', windowsHide: true, timeout: 60_000, killSignal: 'SIGKILL',
+  });
+  // Only a normal exit can establish that the installer rejected bad input.
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  assert.ok(Number.isInteger(result.status));
+  return result;
+}
 
 function install(version) {
   const args = windows ? [
@@ -36,16 +51,16 @@ function install(version) {
           }
           if ($Uri -notlike '${release}/download/v1.2.3/*') { throw "Unexpected URL $Uri" }
           [IO.File]::Copy((Join-Path $PWD (Split-Path -Leaf $Uri)), $OutFile, $true)
-          if ($env:PROPOLIS_TEST_RACE -eq '1' -and $Uri -like '*/${asset}') {
-              [IO.File]::WriteAllText((Join-Path $env:PROPOLIS_INSTALL_DIR '${exe}'), 'concurrent')
+          if ($Uri -like '*/${asset}') {
+              $target = Join-Path $env:PROPOLIS_INSTALL_DIR '${exe}'
+              if ($env:PROPOLIS_TEST_RACE -eq 'file') { [IO.File]::WriteAllText($target, 'concurrent') }
+              if ($env:PROPOLIS_TEST_RACE -eq 'directory') { [void] [IO.Directory]::CreateDirectory($target) }
           }
       }
       & { ${readFileSync(installer, 'utf8')} } ${version ? '-Version ' + version : ''}
     `,
   ] : [installer, ...(version ? ['--version', version] : [])];
-  return spawnSync(windows ? 'powershell.exe' : 'sh', args, {
-    cwd: directory, env, encoding: 'utf8',
-  });
+  return run(windows ? 'powershell.exe' : 'sh', args);
 }
 
 function checkInstall(version) {
@@ -64,8 +79,11 @@ while [ "$#" -gt 0 ]; do
         ${release}/latest) echo ${release}/tag/v1.2.3; exit ;;
         ${release}/download/v1.2.3/*)
             cp "\${1##*/}" "$output"
-            if [ "$1" = "${release}/download/v1.2.3/${asset}" ] && [ "\${PROPOLIS_TEST_RACE:-}" = 1 ]; then
-                printf concurrent > "$PROPOLIS_INSTALL_DIR/${exe}"
+            if [ "$1" = "${release}/download/v1.2.3/${asset}" ]; then
+                case "\${PROPOLIS_TEST_RACE:-}" in
+                    file) printf concurrent > "$PROPOLIS_INSTALL_DIR/${exe}" ;;
+                    directory) mkdir "$PROPOLIS_INSTALL_DIR/${exe}" ;;
+                esac
             fi
             exit ;;
     esac
@@ -83,22 +101,33 @@ exit 1
   writeFileSync(payload, source);
   writeFileSync(manifest, entry);
   checkInstall('v1.2.3');
-  assert.equal(spawnSync(binary, ['--version']).status, 0);
+  assert.equal(run(binary, ['--version']).status, 0);
+  env.PROPOLIS_INSTALL_DIR = bin;
   writeFileSync(payload, 'corrupt download');
   checkInstall('1.2.3'); // The matching installation must skip the binary download.
   const fresh = join(directory, 'fresh');
   env.PROPOLIS_INSTALL_DIR = fresh;
-  assert.notEqual(install().status, 0);
+  const corrupt = install();
+  assert.notEqual(corrupt.status, 0);
+  assert.match(corrupt.stderr, /SHA-256\s+mismatch/);
   assert.deepEqual(readdirSync(fresh), []);
   writeFileSync(payload, source);
   writeFileSync(manifest, entry + entry);
-  assert.notEqual(install().status, 0);
+  const duplicate = install();
+  assert.notEqual(duplicate.status, 0);
+  assert.match(duplicate.stderr, /Expected\s+one\s+SHA256SUMS\s+entry/);
   assert.deepEqual(readdirSync(fresh), []);
   writeFileSync(manifest, entry);
-  env.PROPOLIS_TEST_RACE = '1';
+  env.PROPOLIS_TEST_RACE = 'file';
   assert.notEqual(install().status, 0);
   assert.equal(readFileSync(join(fresh, exe), 'utf8'), 'concurrent');
-  env.PROPOLIS_TEST_RACE = '0';
+  const race = join(directory, 'directory race');
+  env.PROPOLIS_INSTALL_DIR = race;
+  env.PROPOLIS_TEST_RACE = 'directory';
+  assert.notEqual(install().status, 0);
+  assert.deepEqual(readdirSync(race), [exe]);
+  assert.deepEqual(readdirSync(join(race, exe)), []);
+  delete env.PROPOLIS_TEST_RACE;
   env.PROPOLIS_INSTALL_DIR = bin;
   writeFileSync(binary, 'prior version');
   const existing = install();

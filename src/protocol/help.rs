@@ -20,10 +20,11 @@ pub fn schema() -> Value {
         (Op::Search, "query mathlib"),
         (
             Op::Write,
-            "title kind content uses requires related inputs formal proves refutes lean revision append",
+            "title kind content uses requires related inputs formal proves refutes lean name revision append",
         ),
         (Op::Run, "python scratch"),
         (Op::Check, "certify compareTo"),
+        (Op::Finalize, "paper"),
     ] {
         for key in fields.split_whitespace() {
             properties[key] = SPECS[&op]["properties"][key].clone();
@@ -44,26 +45,24 @@ pub fn guide() -> Value {
         "operations":PRIMARY,"kinds":PRIMITIVES,
         "workflow":[
             crate::WORKSPACE_HINT,
-            "Run propolis agent \"Question\" --project DIR or resume with --root UUID and send {}. Keep the stream open. Use --distinct only for a different problem.",
-            "Use trusted projects. Lean and programs run with your privileges. Run propolis setup lean --project DIR if needed.",
+            "Run propolis agent \"Question\" --project DIR and read the first reply. To resume, replace the title with --root UUID and send {}. Add --agent NAME for each collaborator. Keep the stream open.",
+            "Use trusted projects. Lean and programs run with your privileges. For Palomar, check the project toolchain first. Run propolis setup lean --project DIR if needed.",
             "Find work with search or context. Follow readRequest, pageRequest and next. Use scratch:true for trial checks and runs.",
             crate::WRITING_HINT,
             "Edit with write, id and revision. Send changed fields only. Each link field replaces its group. Use pins for dependencies, related for background, requires for assumptions and inputs for program data.",
             "Match formal to the original definitions, assumptions and quantifiers. Keep variants separate. Search kind:proof for helpers, include their pins in uses and call them by name. After tactic edits, recheck the dependent proof directly.",
             "Save a named Lean proof targeting the root with proves or refutes. Discharge all premises.",
             super::COMPLETION,
-            "In memory, certify and export. For Palomar, confirm licensing and attribution, check doctor before starting (tested Lean 4.36.0) and report Comparator status."
+            "In memory, certify and export. For Palomar, confirm licensing and attribution, check palomar.supported in propolis doctor --project DIR (tested Lean 4.36.0) and report Comparator status."
         ],
         "examples":[
-            {"op":"open","objective":"Consecutive sums","formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
-            {"op":"run","title":"Check the first twelve cases","scope":"0 through 11","python":"print(all(n+(n+1) == 2*n+1 for n in range(12)))"},
-            {"op":"write","title":"Consecutive sums through n = 11","area":"Arithmetic","content":"**Tested range** $0 ≤ n ≤ 11$\n\nEvery tested sum equals $2n+1$. Try reassociating for general $n$.","uses":["@1"]},
-            {"op":"context","id":"ROOT"},
-            {"op":"write","proves":"ROOT","name":"consecutive_sum","related":["@2"],"lean":"intro n\nrw [Nat.two_mul, Nat.add_assoc]"},
+            {"op":"open","objective":"Consecutive sums"},
+            {"op":"write","id":"ROOT","revision":1,"formal":"∀ n : Nat, n + (n + 1) = 2 * n + 1"},
+            {"op":"write","proves":{"id":"ROOT","revision":2},"name":"consecutive_sum","lean":"intro n\nrw [Nat.two_mul, Nat.add_assoc]"},
             {"op":"write","title":"Sum of consecutive natural numbers","content":"For every natural number $n$, the sum of $n$ and its successor is $2n+1$.\n\n**Proof.** Associativity gives $n+(n+1)=(n+n)+1$. Since $n+n=2n$, this proves the claim."},
-            {"op":"finalize","id":"@3","revision":1,"paper":"@4"}
+            {"op":"finalize","id":"@1","revision":1,"paper":"@2"}
         ],
-        "placeholders":"This example starts in an empty project. Replace ROOT, local IDs and revisions with the values returned by Propolis."
+        "placeholders":"Start in an empty project. Skip open if the stream already opened the question. Substitute the returned root, IDs and revisions."
     })
 }
 

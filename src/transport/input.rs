@@ -13,6 +13,30 @@ pub fn request_lines(input: impl BufRead) -> impl Iterator<Item = io::Result<Req
     bounded_lines(input, MAX_REQUEST)
 }
 
+/// Read one complete frame or drain it. Return false at EOF. A buffer
+/// longer than the limit signals an oversized frame, never a valid prefix.
+pub(crate) fn read_line(
+    input: &mut impl BufRead,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<bool> {
+    bytes.clear();
+    // Allow CRLF at the exact byte limit. Drain excess without allocating.
+    let mut frame = Read::by_ref(input).take(limit as u64 + 2);
+    if frame.read_until(b'\n', bytes)? == 0 {
+        return Ok(false);
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    } else if bytes.len() > limit {
+        input.skip_until(b'\n')?;
+    }
+    Ok(true)
+}
+
 fn bounded_lines(
     mut input: impl BufRead,
     limit: usize,
@@ -20,24 +44,10 @@ fn bounded_lines(
     let mut bytes = Vec::new();
     std::iter::from_fn(move || {
         loop {
-            // Allow a CRLF terminator even at the exact byte limit. Discard any
-            // excess directly from the reader without growing the allocation.
-            bytes.clear();
-            let mut frame = Read::by_ref(&mut input).take(limit as u64 + 2);
-            match frame.read_until(b'\n', &mut bytes) {
-                Ok(0) => return None,
+            match read_line(&mut input, &mut bytes, limit) {
+                Ok(false) => return None,
                 Err(e) => return Some(Err(e)),
-                Ok(_) => {}
-            }
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-                if bytes.last() == Some(&b'\r') {
-                    bytes.pop();
-                }
-            } else if bytes.len() > limit
-                && let Err(e) = input.skip_until(b'\n')
-            {
-                return Some(Err(e));
+                Ok(true) => {}
             }
             if bytes.len() > limit {
                 return Some(Ok(RequestLine::TooLarge));

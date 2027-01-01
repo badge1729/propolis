@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, ser::SerializeMap};
 use serde_json::Value;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct Statement {
     pub formal: String,
     pub modules: Vec<String>,
@@ -12,7 +12,7 @@ pub struct Statement {
 
 /// Problems and arguments retain their historical storage identities.
 /// Lean source may be explicitly labelled or implicit in the record kind.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Hash)]
 #[serde(try_from = "Fields")]
 pub enum Body {
     #[default]
@@ -45,19 +45,19 @@ impl Body {
             Self::Program { .. } => Kind::Program,
         }
     }
-    fn statement(&self) -> Option<&Statement> {
+    pub(crate) fn statement(&self) -> Option<&Statement> {
         match self {
             Self::Problem(s) | Self::Statement(s) => Some(s),
             _ => None,
         }
     }
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Proof { name, .. } => name,
             _ => "",
         }
     }
-    fn language(&self) -> &str {
+    pub(crate) fn language(&self) -> &str {
         match self {
             Self::Program { language, .. } => language,
             Self::Definition {
@@ -70,7 +70,7 @@ impl Body {
             _ => "",
         }
     }
-    fn witness(&self) -> Option<&Value> {
+    pub(crate) fn witness(&self) -> Option<&Value> {
         match self {
             Self::Program { witness, .. } => witness.as_ref(),
             _ => None,

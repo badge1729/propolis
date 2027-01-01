@@ -56,7 +56,8 @@ impl Pending {
     }
 
     fn cancelled(&self, id: &Value, number: u64) -> bool {
-        self.state.lock().unwrap().requests.get(id) != Some(&Phase::Running(number))
+        let state = self.state.lock().unwrap();
+        state.disconnected || state.requests.get(id) != Some(&Phase::Running(number))
     }
 
     fn finish(&self, id: &Value, number: u64, answer: Value) {
@@ -134,8 +135,16 @@ impl Pending {
 }
 
 pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
-    let mut initialized = false;
     let pending = Arc::new(Pending::default());
+    let result = serve(&client, &pending);
+    // Read errors and synchronous replies can also terminate the session.
+    // Release outstanding waits even when no tool worker observed the failure.
+    pending.state.lock().unwrap().disconnected = true;
+    result
+}
+
+fn serve(client: &Arc<Client>, pending: &Arc<Pending>) -> Result<()> {
+    let mut initialized = false;
     for (ticket, line) in request_lines(io::stdin().lock()).enumerate() {
         let mut req = match line? {
             RequestLine::Message(q) => q,
@@ -232,6 +241,22 @@ pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_flush_withdraws_other_waits() {
+        let pending = Pending::default();
+        let mut state = pending.state.lock().unwrap();
+        state.active = 2;
+        state.requests.insert(json!(1), Phase::Running(1));
+        state.requests.insert(json!(2), Phase::Running(2));
+        drop(state);
+        pending.finish_with(&json!(1), 1, || Err(io::ErrorKind::BrokenPipe.into()));
+        assert!(pending.cancelled(&json!(2), 2));
+        pending.finish_with(&json!(2), 2, || panic!("sent after disconnect"));
+        let state = pending.state.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert!(state.requests.is_empty());
+    }
 
     #[test]
     fn flushing_an_answer_allows_cancellation_and_keeps_the_writer_counted() {

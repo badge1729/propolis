@@ -10,9 +10,10 @@ mod isolated;
 mod lifetime;
 mod mcp;
 mod server;
-use crate::Workspace;
+use crate::{Workspace, local::lockfile};
 use anyhow::{Context, Result, bail, ensure};
 pub use catalog::{UpdateGuard, live_projects, prepare_update, recent_projects, sessions};
+pub(crate) use input::read_line;
 pub use input::{RequestLine, request_lines};
 pub use mcp::mcp_stdio;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -32,11 +34,31 @@ pub const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_REPLY: usize = 256 * 1024 * 1024;
 const STARTUP: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_millis(10);
+const CANCEL_SLOTS: usize = 4;
+const MAX_CLIENTS: usize = 128;
+
+// The service and a session-bound Windows launcher must agree about which
+// clients need to finish before shutdown. Event subscriptions can reconnect.
+enum Activity {
+    Viewer,
+    Subscription,
+    Work,
+}
+
+fn activity(packet: &Value) -> Activity {
+    match packet["request"]["op"].as_str() {
+        Some("list" | "snapshot" | "events" | "read" | "search") if packet["observe"] == true => {
+            Activity::Viewer
+        }
+        Some("events") => Activity::Subscription,
+        _ => Activity::Work,
+    }
+}
 
 // A long wait may occupy a thread on both sides of the connection. Leave
 // room to cancel durable jobs at each admission point, even at saturation.
 fn has_capacity(active: usize, normal: usize, request: &Value) -> bool {
-    active < normal || (active < normal + 4 && request["op"] == "cancel")
+    active < normal || (active < normal + CANCEL_SLOTS && request["op"] == "cancel")
 }
 
 pub fn project_path(project: &Path) -> Result<PathBuf> {
@@ -54,6 +76,8 @@ pub fn project_path(project: &Path) -> Result<PathBuf> {
     };
     #[cfg(windows)]
     let dir = native_path(&dir);
+    // Each project has to round-trip through JSON in service registrations and replies.
+    ensure!(dir.to_str().is_some(), "Project path must be valid UTF-8");
     fs::read_dir(&dir)
         .with_context(|| format!("Cannot read project directory {}", dir.display()))?;
     Ok(dir)
@@ -99,11 +123,26 @@ fn profile_dir() -> Result<PathBuf> {
     )
 }
 
+#[cfg(unix)]
+fn require_private(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Session directory must be private (0700)"
+    );
+    Ok(())
+}
+
 fn session_dir() -> Result<PathBuf> {
     let dir = match env::var_os("PROPOLIS_WORKSPACE_SESSION_DIR") {
         Some(path) => PathBuf::from(path),
         #[cfg(windows)]
-        None => profile_dir()?,
+        // Older clients created the profile directory with inherited permissions.
+        // Keep their files untouched and put new registrations in a private child.
+        None => profile_dir()?.join("private"),
         #[cfg(unix)]
         None => {
             // SAFETY: geteuid has no preconditions.
@@ -118,24 +157,21 @@ fn session_dir() -> Result<PathBuf> {
         dir.is_absolute(),
         "Use an absolute private session directory"
     );
-    let mut builder = fs::DirBuilder::new();
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(dir.parent().context("Expected a session subdirectory")?)?;
+        isolated::private(&dir, true).context(
+            "Use an owner-only session directory or specify a new directory for Propolis to create",
+        )?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.recursive(true).create(&dir)?;
-    let meta = fs::symlink_metadata(&dir)?;
-    ensure!(meta.is_dir(), "Unsafe session directory");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        ensure!(
-            meta.uid() == uid && meta.mode() & 0o077 == 0,
-            "Session directory must be private (0700)"
-        );
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+        require_private(&dir)?;
     }
     Ok(dir)
 }
@@ -148,6 +184,7 @@ fn registry(_project: &Path, _create: bool) -> Result<PathBuf> {
         if !_create
             && let Ok(dir) = profile_dir()
             && path_marker(&dir, _project).is_file()
+            && isolated::private(&dir, false).is_ok()
             && discover(&dir, _project)?.is_some()
         {
             return Ok(dir);
@@ -183,6 +220,11 @@ struct Endpoint {
     #[serde(default)]
     api: u8,
     project: PathBuf,
+    // Unix markers are named by path. Bind them to the actual open lock
+    // so an old service cannot receive edits for a replacement directory.
+    #[cfg(unix)]
+    #[serde(default)]
+    lease: Option<(u64, u64)>,
     instance: Uuid,
     #[serde(default)]
     executable: Option<PathBuf>,
@@ -192,13 +234,12 @@ struct Endpoint {
     auto: bool,
 }
 
-fn read_json(path: &Path, limit: usize) -> Result<Value> {
-    let info = fs::symlink_metadata(path)?;
-    ensure!(
-        info.is_file() && info.len() <= limit as u64,
-        "Invalid message or size exceeds {limit} bytes"
-    );
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
+    ensure!(path.symlink_metadata()?.is_file(), "Invalid session file");
+    Ok(serde_json::from_slice(&crate::read_bounded(
+        path,
+        limit as u64,
+    )?)?)
 }
 
 pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -212,21 +253,31 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn locked(path: &Path) -> io::Result<bool> {
+fn locked(path: &Path) -> Result<bool> {
+    if crate::local::file(path)?.is_none() {
+        return Ok(false);
+    }
     let file = match fs::File::open(path) {
+        // A retiring owner can remove its generation between stat and open.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         other => other?,
     };
     match fs2::FileExt::try_lock_shared(&file) {
         Ok(()) => Ok(false),
         Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
 impl Endpoint {
+    #[cfg(unix)]
+    fn lock_id(meta: fs::Metadata) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+
     fn read(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_value(read_json(path, 128 * 1024)?)?)
+        read_json(path, 128 * 1024)
     }
 
     fn inbox(&self, dir: &Path) -> PathBuf {
@@ -247,12 +298,27 @@ fn leased(dir: &Path, project: &Path) -> Result<Option<(Endpoint, PathBuf)>> {
     let Ok(endpoint) = Endpoint::read(&path) else {
         return Ok(None);
     };
+    let inbox = endpoint.inbox(dir);
+    if !locked(&inbox.join("owner"))? {
+        return Ok(None);
+    }
     ensure!(
         endpoint.project == project || project_key(&endpoint.project) == project_key(project),
         "Mismatched service project"
     );
-    let inbox = endpoint.inbox(dir);
-    Ok(locked(&inbox.join("owner"))?.then_some((endpoint, inbox)))
+    #[cfg(unix)]
+    {
+        let lock = project.join(".propolis/service.lock");
+        let matches = match endpoint.lease {
+            Some(id) => crate::local::file(&lock)?.map(Endpoint::lock_id) == Some(id),
+            None => locked(&lock)?,
+        };
+        ensure!(
+            matches,
+            "The running project moved. Restore its directory before reconnecting."
+        );
+    }
+    Ok(Some((endpoint, inbox)))
 }
 
 fn discover(dir: &Path, project: &Path) -> Result<Option<PathBuf>> {
@@ -275,15 +341,18 @@ fn connect(project: &Path) -> Result<PathBuf> {
     discover(&registry(project, false)?, project)?.context("Project service unavailable")
 }
 
-fn lockfile(project: &Path, name: &str) -> Result<fs::File> {
-    let home = project.join(".propolis");
-    fs::create_dir_all(&home)?;
-    Ok(fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .read(true)
-        .open(home.join(name))?)
+fn lock_for(file: &fs::File, timeout: Duration) -> io::Result<()> {
+    let until = Instant::now() + timeout;
+    while let Err(error) = fs2::FileExt::try_lock_exclusive(file) {
+        if error.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(error);
+        }
+        if Instant::now() >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(RETRY);
+    }
+    Ok(())
 }
 
 fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) -> Result<PathBuf> {
@@ -291,23 +360,15 @@ fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) ->
     if let Some(inbox) = discover(&dir, project)? {
         return Ok(inbox);
     }
+    // Only a new owner must publish its executable in the JSON registration.
+    // Check before start.lock would turn an empty directory into a project.
+    let program = executable
+        .to_str()
+        .context("Executable path must be valid UTF-8")?;
     // Simultaneous clients must agree on the first server. The OS releases
     // this lock even when a client is killed during startup.
     let lock = lockfile(project, "start.lock")?;
-    let waiting = Instant::now();
-    loop {
-        match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => break,
-            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                ensure!(
-                    waiting.elapsed() < STARTUP,
-                    "Timed out waiting for another client to start Propolis"
-                );
-                thread::sleep(RETRY);
-            }
-            Err(e) => return Err(e).context("Acquiring the project startup lock"),
-        }
-    }
+    lock_for(&lock, STARTUP).context("Waiting for another client to start Propolis")?;
     if let Some(inbox) = discover(&dir, project)? {
         return Ok(inbox);
     }
@@ -319,7 +380,7 @@ fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) ->
     );
     // Do not let an update replace the image between spawn and publication.
     let _starting = catalog::starting(executable)?;
-    let mut command = Command::new(executable);
+    let mut command = Command::new(program);
     command
         .arg("serve")
         .arg("--auto")
@@ -372,25 +433,26 @@ fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) ->
     }
 }
 
+// Move large documents into the envelope without serializing a second copy.
+fn packet(q: Value) -> Value {
+    let mut packet = json!({});
+    packet["request"] = q;
+    packet
+}
+
 pub fn request_live(project: &Path, q: Value) -> Result<Value> {
-    exchange(
-        &connect(&project_path(project)?)?,
-        json!({"request":q}),
-        None,
-        || false,
-    )
+    exchange(&connect(&project_path(project)?)?, packet(q), None, || {
+        false
+    })
 }
 
 pub use request_live as request;
 
 pub(crate) fn observe(project: &Path, q: Value) -> Result<Value> {
     let wait = Duration::from_secs(if q["op"] == "list" { 1 } else { 5 });
-    exchange(
-        &connect(project)?,
-        json!({"request":q,"observe":true}),
-        Some(wait),
-        || false,
-    )
+    let mut packet = packet(q);
+    packet["observe"] = true.into();
+    exchange(&connect(project)?, packet, Some(wait), || false)
 }
 
 pub fn stop(project: &Path) -> Result<Value> {
@@ -408,7 +470,7 @@ pub fn stop(project: &Path) -> Result<Value> {
 /// Shared client for MCP, JSON lines and one-shot CLI requests.
 pub struct Client {
     opened: Option<fn(&Path, Uuid)>,
-    remembered: std::sync::Once,
+    remembered: AtomicBool,
     project: PathBuf,
     workspace: Option<Workspace>,
     agent: Option<String>,
@@ -432,7 +494,7 @@ impl Client {
             project,
             workspace,
             opened: None,
-            remembered: std::sync::Once::new(),
+            remembered: AtomicBool::new(false),
             agent,
             root: None,
             launcher: None,
@@ -466,6 +528,11 @@ impl Client {
     }
 
     fn call_observed(&self, mut q: Value, cancelled: impl Fn() -> bool) -> Result<Value> {
+        ensure!(!cancelled(), "Call cancelled before dispatch");
+        // Opening by title overrides the default for this call only.
+        let default_root = self
+            .root
+            .filter(|_| q.get("objective").is_none() && !crate::compat::opens_record(&q));
         let args = q
             .as_object_mut()
             .context("Expected a JSON request object")?;
@@ -473,11 +540,7 @@ impl Client {
             args.entry("agent")
                 .or_insert_with(|| Value::String(agent.clone()));
         }
-        // An explicit objective selects an investigation for this call, just
-        // as an explicit root does. Leave the session's default unchanged.
-        if let Some(root) = self.root
-            && !args.contains_key("objective")
-        {
+        if let Some(root) = default_root {
             args.entry("root").or_insert_with(|| json!(root));
         }
         match &self.workspace {
@@ -490,11 +553,14 @@ impl Client {
                     })?,
                     None => connect(&self.project)?,
                 };
-                let reply = exchange(&inbox, json!({"request":q}), None, cancelled)?;
-                if let Some(exe) = &self.launcher {
-                    self.remembered.call_once(|| {
-                        let _ = catalog::remember(exe, &self.project);
-                    });
+                let reply = exchange(&inbox, packet(q), None, cancelled)?;
+                if let Some(exe) = &self.launcher
+                    && !self.remembered.swap(true, Ordering::Relaxed)
+                    && catalog::remember(exe, &self.project).is_err()
+                {
+                    // Other calls need not queue behind an advisory write.
+                    // Let a later request retry after contention clears.
+                    self.remembered.store(false, Ordering::Relaxed);
                 }
                 if let Some(opened) = self.opened
                     && let Some(root) = reply["root"].as_str().and_then(|id| id.parse().ok())
@@ -525,6 +591,21 @@ mod tests {
         assert!(!has_capacity(64, 64, &poll));
         assert!(has_capacity(64, 64, &cancel));
         assert!(!has_capacity(68, 64, &cancel));
+    }
+
+    #[test]
+    fn a_suspended_history_writer_cannot_hold_a_committed_reply() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = lockfile(dir.path(), "recent.lock")?;
+        let second = lockfile(dir.path(), "recent.lock")?;
+        lock_for(&first, Duration::ZERO)?;
+        assert_eq!(
+            lock_for(&second, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(first);
+        lock_for(&second, Duration::ZERO)?;
+        Ok(())
     }
 
     #[test]

@@ -27,7 +27,7 @@ assert 1 < d < total and total % d == 0
 print(f'{d} divides {total}')"#;
     let run = w.handle(json!({
         "op":"run","root":root,"agent":"lab","title":"Test a proper divisor",
-        "inputs":[claim["id"]],"scope":"n = 4","witness":{"n":4,"divisor":3},
+        "inputs":[claim["id"]],"tag":"counterexample","scope":"n = 4","witness":{"n":4,"divisor":3},
         "python":test,"timeoutMs":TIMEOUT_MS,"waitMs":WAIT_MS,"detail":true
     }))?;
     ensure!(

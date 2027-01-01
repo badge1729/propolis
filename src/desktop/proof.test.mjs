@@ -44,6 +44,12 @@ test('a receipt selects actual Lean references, even through an independently un
   assert.match(diagram,/data-from="helper" data-to="p"/);
   assert.doesNotMatch(diagram,/declared|unused|notes/);
   assert.equal(diagram.match(/data-slot="selection"/g).length,1);
+  index.route=route;
+  const step=proofRoute(index,'g','helper','p');
+  assert.equal(step.id,'helper');
+  assert.equal(step.nodes,route.nodes);
+  assert.equal(step.links,route.links);
+  assert.notEqual(proofRoute(index,'g','helper').nodes,route.nodes);
 });
 
 test('a replay or a certificate for a revised statement leaves the original objective open',()=>{
@@ -67,6 +73,19 @@ test('a replay or a certificate for a revised statement leaves the original obje
   assert.ok(revised.links.every(link=>!link.declared));
   Object.assign(objective,{status:'conflict',revised:false});
   assert.equal(proofRoute(index,'g','p').steps.get('g').status,'conflict');
+});
+
+test('opposing traces preserve the conflict on a non-root statement',()=>{
+  const index=example(),lemma=index.byId.get('lemma');
+  for(const [id,rel,status] of [['helper','proves','replayed'],['p','refutes','refuted']]){
+    const target=pin('lemma',rel);
+    Object.assign(index.byId.get(id),{status,links:[target],
+      proofTrace:{subject:pin(id),target,inputs:[],edges:[],complete:true}});
+    lemma.status=status;
+    assert.equal(proofRoute(index,'g',id).steps.get('lemma').status,status);
+  }
+  lemma.status='conflict';
+  for(const id of ['helper','p'])assert.equal(proofRoute(index,'g',id).steps.get('lemma').status,'conflict');
 });
 
 test('the map selects the decisive proof and never lends its verdict to another attempt',()=>{
@@ -186,9 +205,28 @@ test('a goal with no proof has no invented path from a different subgoal',()=>{
   index.items=index.items.filter(i=>i.id!=='p');
   const route=proofRoute(index,'g','notes');
   assert.equal(route.id,'g');
+  assert.equal(route.steps.get('g').status,'open');
   assert.deepEqual(route.nodes.map(s=>s.id),['g']);
   assert.equal(route.links.length,0);
   assert.match(route.caption,/No proof yet/);
+  Object.assign(index.byId.get('g'),{status:'open',proofs:[],validation:'repair'});
+  assert.equal(proofRoute(index,'g','notes').steps.get('g').status,'repair');
+});
+
+test('returning to a transitive input waits for its trace and respects a newer selection',()=>{
+  const index=example(),proof=index.byId.get('p'),view=reader(()=>{});
+  const {proofTrace}=proof;
+  delete proof.proofTrace;
+  index.byId.get('helper').revision=2; // Renamed after the proof pinned revision one.
+  const route=id=>proofRoute(index,'g',id,'p',view.open);
+  const pending=index.route=route('base');
+  assert.equal(pending.id,'g');
+  assert.equal(pending.selection,'base');
+  const clicked=route('helper');
+  assert.equal(clicked.selection,'helper');
+  view.accept({request:1,data:{...proof,proofTrace}});
+  assert.equal(route(pending.selection).id,'base');
+  assert.equal(route(clicked.selection).id,'helper');
 });
 
 test('compact frames load only the selected trace and reject an older job',()=>{
@@ -203,7 +241,11 @@ test('compact frames load only the selected trace and reject an older job',()=>{
   assert.equal(sent.length,1);
   const data={...proof,check:{proofTrace}};
   view.accept({request:sent[0].request,data});
-  assert.deepEqual(paths(route()),expected);
+  index.route=route();
+  assert.deepEqual(paths(index.route),expected);
+  const step=proofRoute(index,'g','helper','p',view.open);
+  assert.equal(step.nodes,index.route.nodes);
+  assert.equal(step.links,index.route.links);
   proof.job={id:'two',status:'finished'};
   assert.match(route().caption,/Loading/);
   view.accept({request:sent[1].request,data});

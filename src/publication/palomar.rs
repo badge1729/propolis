@@ -17,22 +17,11 @@ pub(crate) fn metadata_schema() -> Value {
 }
 
 pub(super) fn toolchain(pin: &str) -> Result<()> {
-    let version = pin
-        .strip_prefix("leanprover/lean4:v")
+    let (_, [major, minor, patch], rc) = lean::official_release(pin)
         .context("Palomar requires an explicit leanprover/lean4:vX.Y.Z toolchain")?;
-    let (base, rc) = version
-        .split_once("-rc")
-        .map_or((version, None), |(v, n)| (v, Some(n)));
-    let parts = base
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let rc = rc.map(str::parse::<u32>).transpose()?.unwrap_or(u32::MAX);
+    let version = (minor, patch, rc.unwrap_or(u32::MAX));
     ensure!(
-        parts.len() == 3
-            && parts[0] == 4
-            && (parts[1], parts[2], rc) >= (35, 0, 2)
-            && version != "4.38.0-rc1",
+        major == 4 && version >= (35, 0, 2) && version != (38, 0, 1),
         "Palomar requires Lean >= v4.35.0-rc2 excluding v4.38.0-rc1. Select a compatible release in lean-toolchain and recheck, or use format paper."
     );
     Ok(())
@@ -108,6 +97,13 @@ pub(super) fn validate(m: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn comparator(theorem: &str) -> Value {
+    json!({
+        "challenge_module":"Challenge","solution_module":"Solution","theorem_names":[theorem],
+        "permitted_axioms":["propext","Quot.sound","Classical.choice"]
+    })
+}
+
 pub(super) fn files(
     p: &Manuscript,
     challenge: &str,
@@ -144,13 +140,7 @@ pub(super) fn files(
     let yaml = pretty(&formalization)?;
     ensure!(yaml.len() <= 256 * 1024, "Palomar metadata too large");
     files.insert("formalization.yaml".into(), yaml);
-    files.insert(
-        "comparator.json".into(),
-        pretty(&json!({
-            "challenge_module":"Challenge","solution_module":"Solution","theorem_names":[theorem],
-            "permitted_axioms":["propext","Quot.sound","Classical.choice"]
-        }))?,
-    );
+    files.insert("comparator.json".into(), pretty(&comparator(theorem))?);
     files.insert("Challenge.lean".into(), challenge.as_bytes().to_vec());
     let terms = include_str!("../../LICENSE")
         .split_once("Permission is hereby granted")

@@ -50,14 +50,23 @@ export function proofRoute(index,root,selection,preferred,load){
   const requested=byId.get(preferred)||selected;
   const specific=requested?.kind==='proof'&&target(requested)?requested:null;
   const goalId=target(specific)?.id||(selected?.kind==='statement'?selection:root);
-  const objective=goalId===root?byId.get(root):null;
+  const statement=byId.get(goalId);
+  const objective=goalId===root?statement:null;
   const decisive=new Set(objective?.proofs);
-  const attempts=items.filter(i=>i.kind==='proof'&&target(i)?.id===goalId)
+  const prior=index.route?.goalId===goalId?index.route:null;
+  const attempts=prior?.attempts??items.filter(i=>i.kind==='proof'&&target(i)?.id===goalId)
     .sort((a,b)=>priority(a,decisive)-priority(b,decisive));
   const proof=specific??attempts[0];
   const detail=proof&&!proof.proofTrace&&(checked(proof)||proof.previouslyChecked)?load?.(proof):null;
+  // A new snapshot replaces the index. Within one snapshot, moving between
+  // steps of the same loaded proof changes only the highlighted card.
+  // The reader returns a new wrapper on each open, retaining the trace itself.
+  if(prior&&prior.proof===proof&&prior.detail?.proofTrace===detail?.proofTrace&&
+      prior.detail?.loading===detail?.loading&&prior.steps.has(selection)){
+    return {...prior,id:selection,selection};
+  }
   const trace=receipt(index,root,detail??proof);
-  const goal=trace?.target||target(proof)||byId.get(goalId);
+  const goal=trace?.target||target(proof)||statement;
   const premises=trace?.requires??proof?.links?.filter(p=>p.rel==='requires')??[];
   const earlier=!!trace?.historical,stale=proof&&stage(proof)==='stale';
   const refutes=goal?.rel==='refutes',conditional=premises.length>0||proof?.status==='conditional';
@@ -81,18 +90,18 @@ export function proofRoute(index,root,selection,preferred,load){
     near.get(from).add(to);
     near.get(to).add(from);
   }
-  // A checked attempt may concern a revised target, or another route may
-  // have resolved the objective. Only the service can attribute that verdict.
+  // The statement carries the verdict across all attempts, including conflicts.
+  // Only a decisive certificate can resolve the original objective.
+  const goalStatus=statement&&stage(statement);
   let conclusion='Target';
-  if(earlier)conclusion='Earlier check';
+  if(!proof)conclusion=goalStatus&&!verified(goalStatus)?goalStatus:'open';
+  else if(earlier)conclusion='Earlier check';
   else if(trace&&conditional)conclusion='conditional';
-  else if(trace&&!objective)conclusion=refutes?'refuted':'replayed';
-  else if(trace){
-    const status=stage(objective);
-    if(!verified(status))conclusion=status;
-    else if(proof.certified&&decisive.has(proof.id)&&proof.status===objective.status)conclusion=status;
+  else if(trace&&goalStatus){
+    const eligible=!objective||proof.certified&&decisive.has(proof.id);
+    if(!verified(goalStatus)||eligible&&proof.status===statement.status)conclusion=goalStatus;
   }
-  add(goal,proof?conclusion:'open');
+  add(goal,conclusion);
   if(proof){
     const status=earlier?'Earlier check':trace&&proof.certified&&!conditional?'certified':stage(proof);
     add(trace?.subject||proof,status,(conditional?'Conditional '+role:refutes?'Refutation':'Proof')+' · '+(proof.name||proof.id));
@@ -136,5 +145,8 @@ export function proofRoute(index,root,selection,preferred,load){
     caption=[verdict,scope,dependencies,assumptions].filter(Boolean).join(' · ');
   }
   const id=steps.has(selection)?selection:steps.has(goalId)?goalId:proof?.id;
-  return {id,proof,goalId,attempts,attemptIndex:attempts.indexOf(proof),steps,nodes:[...steps.values()],near,links,caption};
+  // A pinned helper can hide a transitive input until its trace arrives.
+  // Show a real card in the meantime without replacing the user's selection.
+  return {id,selection:detail?.loading&&selected?selection:id,proof,detail,goalId,attempts,
+    attemptIndex:attempts.indexOf(proof),steps,nodes:[...steps.values()],near,links,caption};
 }

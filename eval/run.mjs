@@ -88,6 +88,21 @@ export function replay(task, answer, checker) {
   });
 }
 
+function adapterOutput(stdout) {
+  const { answer, usage } = JSON.parse(stdout);
+  assert.notEqual(answer, undefined, 'Missing answer');
+  assert.ok(Number.isFinite(usage.usd) && usage.usd >= 0, 'Invalid cost');
+  const counts = ['inputTokens', 'outputTokens', 'cachedTokens', 'toolCalls'];
+  for (const key of ['recoveryTokens', 'repeatedFailures']) if (key in usage) counts.push(key);
+  for (const key of counts) {
+    assert.ok(Number.isSafeInteger(usage[key]) && usage[key] >= 0, 'Missing or invalid ' + key);
+  }
+  if ('checksMs' in usage) {
+    assert.ok(Array.isArray(usage.checksMs) && usage.checksMs.every(n => Number.isFinite(n) && n >= 0));
+  }
+  return { answer, usage };
+}
+
 function trial(task, bin, config) {
   const { adapter, settings, checker } = config;
   const result = project(bin, workspace => {
@@ -102,32 +117,35 @@ function trial(task, bin, config) {
     const timedOut = child.error?.code === 'ETIMEDOUT';
     if (child.error && !timedOut) throw child.error;
     const trial = { root, elapsedMs, trace: [] };
+    // A timeout or a rejected trace does not erase usage already returned by the provider.
+    let outputError;
+    try { Object.assign(trial, adapterOutput(child.stdout)); }
+    catch (error) { outputError = error.message; }
+    if (!timedOut && child.status !== 0) {
+      return { ...trial, verdict: 'adapter-error', reason: `Adapter exited with ${child.signal ?? child.status}` };
+    }
     try {
-      for (const line of readFileSync(tracePath, 'utf8').trim().split(/\r?\n/)) trial.trace.push(JSON.parse(line));
-      if (timedOut) return { ...trial, verdict: 'timeout' };
-      assert.equal(child.status, 0, 'Adapter failed');
-      const { answer, usage } = JSON.parse(child.stdout);
-      assert.notEqual(answer, undefined, 'Missing answer');
-      assert.ok(Number.isFinite(usage.usd) && usage.usd >= 0, 'Invalid cost');
-      const counts = ['inputTokens', 'outputTokens', 'cachedTokens', 'toolCalls'];
-      for (const key of ['recoveryTokens', 'repeatedFailures']) if (key in usage) counts.push(key);
-      for (const key of counts) {
-        assert.ok(Number.isSafeInteger(usage[key]) && usage[key] >= 0, 'Missing or invalid ' + key);
+      const lines = readFileSync(tracePath, 'utf8').trim().split(/\r?\n/);
+      for (const [i, line] of lines.entries()) {
+        try { trial.trace.push(JSON.parse(line)); }
+        catch (error) {
+          if (!timedOut || !i || i < lines.length - 1) throw error;
+          // The timeout interrupted the final append. Count only complete records.
+          trial.truncatedTrace = true;
+        }
       }
-      if ('checksMs' in usage) {
-        assert.ok(Array.isArray(usage.checksMs) && usage.checksMs.every(n => Number.isFinite(n) && n >= 0));
-      }
-      const observed = activity({ ...trial, answer, usage }, bin, settings.agents);
-      let verdict;
-      if (usage.usd > settings.maxUsd) verdict = 'over-budget';
-      else if (elapsedMs > settings.timeoutMs) verdict = 'timeout';
-      else if (bin && observed.reached < settings.agents) verdict = 'workspace-failed';
-      else if (answer === null) verdict = 'unsolved';
-      else if (!observed.complete) verdict = 'incomplete';
-      return { ...trial, answer, usage, verdict };
+      if (timedOut) trial.verdict = 'timeout';
+      else if (outputError) return { ...trial, verdict: 'adapter-error', reason: outputError };
+      const observed = activity(trial, bin, settings.agents);
+      if (timedOut) return trial;
+      if (trial.usage.usd > settings.maxUsd) trial.verdict = 'over-budget';
+      else if (elapsedMs > settings.timeoutMs) trial.verdict = 'timeout';
+      else if (bin && observed.reached < settings.agents) trial.verdict = 'workspace-failed';
+      else if (trial.answer === null) trial.verdict = 'unsolved';
+      else if (!observed.complete) trial.verdict = 'incomplete';
+      return trial;
     } catch (error) {
-      const contaminated = error instanceof Contamination;
-      return { ...trial, verdict: timedOut ? 'timeout' : contaminated ? 'contaminated' : 'invalid-trace',
+      return { ...trial, verdict: error instanceof Contamination ? 'contaminated' : 'invalid-trace',
         reason: error.message };
     }
   });

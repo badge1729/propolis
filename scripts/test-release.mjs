@@ -27,6 +27,14 @@ function run(...args) {
 try {
   copyFileSync(source, exe);
   const version = execFileSync(exe, ['--version'], options).trim();
+  if (process.platform === 'win32') {
+    // A GUI-subsystem executable can return before PowerShell gets its reply.
+    const captured = execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      '$LASTEXITCODE = 99; $v = & $env:PROPOLIS_TEST_EXE --version; if ($LASTEXITCODE -ne 0) { exit 1 }; $v',
+    ], { ...options, env: { ...options.env, PROPOLIS_TEST_EXE: exe } });
+    assert.equal(captured.trim(), version);
+  }
   if (process.env.GITHUB_REF_NAME?.startsWith('release/')) {
     assert.equal(process.env.GITHUB_REF_NAME, version.replace(/^propolis /, 'release/v'));
   }

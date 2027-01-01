@@ -1,12 +1,12 @@
 //! Durable job requests, indexed metadata and results.
-use super::{Store, digest};
+use super::{Store, digest, research};
 use crate::{Record, now};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Lane {
     Lean,
@@ -276,12 +276,6 @@ impl Job {
         matches!(self.outcome, Some(Outcome::Open | Outcome::Repair))
     }
 
-    pub fn current(&self, epoch: &str, env: &str) -> bool {
-        !env.is_empty()
-            && self.epoch.as_deref() == Some(epoch)
-            && self.environment.as_deref() == Some(env)
-    }
-
     pub fn program_finished(&self) -> bool {
         self.lane == Lane::Program && self.status == Phase::Finished
     }
@@ -327,9 +321,16 @@ fn scope_receipt(receipt: &mut WorkerResult, root: &str) -> Result<()> {
     Ok(())
 }
 
-const JOB_COLUMNS: &str = "id,root,subject,version,lane,status,metadata";
+// Recovery and queue claims must never overwrite an existing result, even
+// when only the metadata is needed. Leave the payload in SQLite until read.
+const JOB_COLUMNS: &str =
+    "id,root,subject,version,lane,status,metadata,result IS NOT NULL AS has_result";
 const LATEST: &str = "root=?1 AND subject=?2 AND version=?3
     AND json_extract(metadata,'$.scratch') IS NOT 1 ORDER BY rowid DESC LIMIT 1";
+
+// Leave space for timestamps, lifecycle fields and a terminal error. Even if
+// a result proves too large, cancellation and recovery can still complete.
+const TERMINAL_RESERVE: usize = 4096;
 
 enum Detail {
     Metadata,
@@ -359,10 +360,12 @@ fn decode_job(row: &Row<'_>) -> Result<(Job, Option<String>)> {
             && job.status.name() == row.get_ref("status")?.as_str()?,
         "Job metadata mismatch for {id}"
     );
+    let has_result: bool = row.get("has_result")?;
     ensure!(
         job.input_hash.is_some()
-            && job.result_hash.is_some() == job.outcome.is_some()
-            && job.outcome.is_some() != job.status.active(),
+            && job.result_hash.is_some() == has_result
+            && job.outcome.is_some() == has_result
+            && job.status.active() != has_result,
         "Incomplete job metadata for {id}"
     );
     let checksum = job.result_hash.take();
@@ -417,14 +420,6 @@ impl Store {
             "status IN ('queued','starting','running') AND (?1 IS NULL OR root=?1) ORDER BY rowid",
             [root],
         )
-    }
-
-    pub fn busy(&self) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','starting','running'))",
-            [],
-            |row| row.get(0),
-        )?)
     }
 
     pub(super) fn interrupt_pending_jobs(&self) -> Result<()> {
@@ -483,20 +478,13 @@ impl Store {
         if matches!(detail, Detail::Full) {
             job.request = self.request(&job, row)?;
         }
-        let result = row.get_ref("result")?.as_str_or_null()?;
         if let Some(expected) = checksum {
-            let data = result.context("Missing job result")?;
+            let data = row.get_ref("result")?.as_str()?;
             ensure!(
                 expected == payload_hash(data),
                 "Job result hash mismatch for {}",
                 job.id
             );
-        }
-        ensure!(
-            result.is_some() != job.status.active(),
-            "Job state and result disagree"
-        );
-        if let Some(data) = result {
             let mut receipt: WorkerResult = self.unpack(data)?;
             let key = &job;
             scope_receipt(&mut receipt, &key.root)?;
@@ -572,14 +560,14 @@ impl Store {
                       AND json_extract(metadata,'$.epoch')=?4
                       AND json_extract(metadata,'$.environment')=?5
                     ORDER BY rowid DESC LIMIT 1)
-             AND status='finished' AND result IS NOT NULL
+             AND status='finished'
              AND json_extract(metadata,'$.outcome')='checked'",
             params![r.root, r.id, r.version, epoch, env],
             Detail::Full,
         )
     }
 
-    pub fn submit(&self, job: &mut Job, req: &Value) -> Result<()> {
+    pub fn submit(&self, job: &mut Job, req: &impl Serialize) -> Result<()> {
         ensure!(
             job.status == Phase::Queued && job.result_hash.is_none(),
             "Expected a queued job"
@@ -593,15 +581,26 @@ impl Store {
     pub(super) fn insert_attempt(
         &self,
         job: &mut Job,
-        req: &Value,
+        req: &impl Serialize,
         result: Option<&WorkerResult>,
     ) -> Result<()> {
         job.validate()?;
-        let request = self.packed(req)?;
+        let request = serde_json::to_string(req)?;
+        let request_bytes = request.len();
+        research::check_size(request_bytes)?;
+        let request = self.packed(request)?;
         job.input_hash = Some(payload_hash(&request));
-        let result = result.map(|r| self.packed(r)).transpose()?;
+        let result = result
+            .map(|r| self.packed(serde_json::to_string(r)?))
+            .transpose()?;
         let mut metadata = job.clone();
         metadata.result_hash = result.as_deref().map(payload_hash);
+        let metadata = serde_json::to_string(&metadata)?;
+        // Imports have already passed the actual v2 line limit. Reserve room
+        // only on new submissions whose result is still unknown.
+        if job.status == Phase::Queued {
+            research::check_size(request_bytes + metadata.len() + TERMINAL_RESERVE)?;
+        }
         self.db.execute(
             "INSERT INTO jobs(id,root,subject,version,lane,status,metadata,request,result)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -612,7 +611,7 @@ impl Store {
                 job.version,
                 job.lane.name(),
                 job.status.name(),
-                serde_json::to_string(&metadata)?,
+                metadata,
                 request,
                 result
             ],
@@ -687,9 +686,19 @@ impl Store {
                 before.id
             );
             let payload = if let Transition::Complete(receipt, _) = action {
-                let data = self.packed(receipt)?;
+                let data = serde_json::to_string(receipt)?;
                 updated.outcome = Some(receipt.status);
                 updated.elapsed_ms = receipt.elapsed_ms;
+                // The stored input digest alone covers the v2 attempt wrapper
+                // and the request/result field names omitted from metadata.
+                if data.len() > TERMINAL_RESERVE / 2 {
+                    research::check_size(
+                        self.request_size(&job.id)?
+                            + data.len()
+                            + serde_json::to_string(&updated)?.len(),
+                    )?;
+                }
+                let data = self.packed(data)?;
                 updated.result_hash = Some(payload_hash(&data));
                 Some(data)
             } else {
@@ -721,23 +730,22 @@ impl Store {
     /// Drive synthetic workers through the same claims as production.
     #[cfg(test)]
     pub fn claim_for_test(&self, job: &mut Job) -> Result<()> {
-        let lane = job.lane.name();
-        let (mut claimed, _) = self.pick(lane)?.context("No queued job")?;
+        let (mut claimed, _) = self.pick(job.lane)?.context("No queued job")?;
         assert_eq!(claimed.id, job.id);
-        if lane == "lean" {
+        if job.lane == Lane::Lean {
             self.mark_running(&mut claimed)?;
         }
         *job = claimed;
         Ok(())
     }
 
-    pub fn pick(&self, lane: &str) -> Result<Option<(Job, Value)>> {
+    pub fn pick(&self, lane: Lane) -> Result<Option<(Job, Value)>> {
         loop {
             let (mut job, request) = {
                 let mut stmt = self.db.prepare_cached(&format!(
                 "SELECT {JOB_COLUMNS},request FROM jobs WHERE lane=?1 AND status='queued' ORDER BY rowid LIMIT 1"
             ))?;
-                let mut rows = stmt.query([lane])?;
+                let mut rows = stmt.query([lane.name()])?;
                 let Some(row) = rows.next()? else {
                     return Ok(None);
                 };

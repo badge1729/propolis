@@ -24,6 +24,10 @@ pub(crate) fn review_output(row: &Value) -> Option<&str> {
 
 pub(crate) const DEFAULT_BUDGET: usize = 4096;
 
+pub(crate) fn page_guard(keys: impl serde::Serialize) -> String {
+    crate::json_digest(&keys).expect("JSON page identities")
+}
+
 fn width(c: char) -> usize {
     match c {
         '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
@@ -81,9 +85,23 @@ pub(crate) fn read_request(root: &Value, row: &Value) -> Value {
     if row["scratch"] == true {
         return json!({"op":"job","root":root,"job":row["job"]["id"]});
     }
-    let mut request = reference(root, row);
+    read_pin(
+        root,
+        &row["id"],
+        row["revision"].as_i64(),
+        row["review"] == true,
+    )
+}
+
+pub(crate) fn read_pin(
+    root: impl serde::Serialize,
+    id: impl serde::Serialize,
+    revision: Option<i64>,
+    review: bool,
+) -> Value {
+    let mut request = reference(root, id, revision);
     request["op"] = json!("read");
-    if row["review"] == true {
+    if review {
         request["review"] = json!(true);
     }
     request
@@ -117,7 +135,7 @@ pub(crate) fn next_job(root: &str, id: &str, q: &Query) -> Value {
     next
 }
 
-pub(crate) fn events_request(root: &Value, since: u64) -> Value {
+pub(crate) fn events_request(root: impl serde::Serialize, since: u64) -> Value {
     json!({"op":"events","root":root,"since":since,"waitMs":10000})
 }
 
@@ -589,11 +607,6 @@ pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
 }
 
 pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
-    let row = |r: &Investigation| {
-        json!({
-            "id":r.id, "title":r.title, "agent":r.agent, "updated":r.updated, "revision":r.revision
-        })
-    };
     let hint = if roots.is_empty() {
         "Open a conjecture with {\"op\":\"open\",\"objective\":\"...\"}. Share its root. Send {\"op\":\"guide\"} for examples."
     } else {
@@ -601,20 +614,23 @@ pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
     };
     // Existing catalog consumers need every saved root. The implicit
     // multi-investigation catalog always stays within its context budget.
-    if q.op == Op::List && q.budget.is_none() && q.limit.is_none() && q.offset.is_none() {
-        return Ok(
-            json!({"total":roots.len(),"investigations":roots.iter().map(row).collect::<Vec<_>>(),"next":hint}),
-        );
+    if q.op == Op::List
+        && q.budget.is_none()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && q.page_guard.is_none()
+    {
+        return Ok(json!({"total":roots.len(),"investigations":roots,"next":hint}));
     }
 
     let cap = q.budget();
     let total = roots.len();
-    let guard = crate::digest(serde_json::to_vec(
-        &roots
+    let guard = page_guard(
+        roots
             .iter()
             .map(|r| (&r.id, r.revision))
             .collect::<Vec<_>>(),
-    )?);
+    );
     if let Some(reply) = q.restart_if_changed(&guard) {
         return Ok(reply);
     }
@@ -626,7 +642,7 @@ pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
     let mut space = cap.saturating_sub(chars(&out) + chars(&continuation));
     let mut rows = vec![];
     for root in roots.iter().skip(start).take(limit) {
-        let mut entry = row(root);
+        let mut entry = serde_json::to_value(root)?;
         if chars(&entry) > space && rows.is_empty() {
             let (title, _) = prefix(&root.title, space / 2, 120);
             entry = json!({"id":root.id,"revision":root.revision,"title":title,"truncated":true});

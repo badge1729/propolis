@@ -21,10 +21,12 @@ bound = int(claim['formal'].split()[-1])
 print(json.dumps([claim['revision'], claim['witness']['n'] < bound]))"#;
     let first = ws.handle(json!({
         "op":"run","inputs":[statement["id"],extra["id"]],"scope":"n = 2",
-        "witness":case,"related":[extra["root"]],"python":test,"detail":true
+        "witness":case,"tag":"counterexample","related":[extra["root"]],"python":test,"detail":true
     }))?;
     assert_eq!(first["status"], "finished", "{first}");
     assert_eq!(first["result"]["evidence"], "experimental");
+    let context = ws.handle(json!({"op":"context","id":statement["id"]}))?;
+    assert_eq!(context["negativeFindings"][0]["id"], first["id"]);
     assert_eq!(
         first["result"]["output"].as_str().unwrap().trim(),
         "[1, false]"
@@ -86,11 +88,13 @@ fn witnesses_require_scope_a_statement_first_and_bounded_nonnull_json() -> Resul
         "op":"run","witness":false,"python":"import json,sys; print(json.dumps(json.load(sys.stdin)[0]['witness']))",
         "inputs":[root["root"]],"scope":"booleans"
     });
+    let nested = (0..123).fold(json!(0), |v, _| Value::Array(vec![v]));
     for (key, bad) in [
         ("inputs", json!([])),
         ("inputs", json!([note["id"], root["root"]])),
         ("scope", json!(" ")),
         ("witness", Value::Null),
+        ("witness", nested),
         ("witness", json!("α".repeat(2048))),
     ] {
         let mut invalid = request.clone();
@@ -108,5 +112,37 @@ fn witnesses_require_scope_a_statement_first_and_bounded_nonnull_json() -> Resul
         let saved = ws.handle(json!({"op":"read","id":run["id"]}))?;
         assert_eq!(saved["witness"], case);
     }
+    Ok(())
+}
+
+#[test]
+fn witness_digits_survive_execution_and_archive_restore() -> Result<()> {
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let archive = dir.path().join("case.prop");
+    let restored = dir.path().join("restored");
+    std::fs::create_dir(&source)?;
+    let ws = Workspace::open(&source, false)?;
+    let root = ws.handle(json!({"op":"open","objective":"Large integers"}))?;
+    let digits =
+        "[1329227995784915872903807060280344577,-999999999999999999999999,0.10000000000000000001]";
+    let run = ws.handle(json!({
+        "op":"run","inputs":[root["root"]],"scope":"One exact input",
+        "witness":serde_json::from_str::<Value>(digits)?,
+        "python":"import decimal, json, sys\nw = json.load(sys.stdin, parse_float=decimal.Decimal)[0]['witness']\nprint('[' + ','.join(map(str, w)) + ']')"
+    }))?;
+    assert_eq!(run["result"]["output"].as_str().unwrap().trim(), digits);
+    assert_eq!(run["witness"].to_string(), digits);
+    drop(ws);
+    propolis::portable::pack(&source, &archive)?;
+    propolis::portable::restore(&archive, &restored)?;
+    let ws = Workspace::open(&restored, false)?;
+    let saved = ws.handle(json!({"op":"read","id":run["id"]}))?;
+    assert_eq!(saved["witness"].to_string(), digits);
+    let context = ws.handle(json!({"op":"context"}))?;
+    assert!(context["negativeFindings"].is_null());
+    assert_eq!(context["experiments"][0]["id"], run["id"]);
+    let job = ws.handle(json!({"op":"job","job":run["job"]["id"],"detail":true}))?;
+    assert_eq!(job["request"]["inputs"][0]["witness"].to_string(), digits);
     Ok(())
 }

@@ -1,7 +1,11 @@
 //! Search results point to specific revisions. Cross-investigation results
 //! and source files are leads only.
-use super::{Kind, Row, State, array, exact_pin, paginate, read_request, short, text};
-use crate::protocol::{Op, Query};
+use super::{Kind, State, array, paginate, read_request, short, text};
+use crate::{
+    model::{Detail, ViewRecord},
+    protocol::{Op, Query, SearchSources},
+    reading::page_guard,
+};
 use anyhow::{Result, ensure};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
@@ -19,18 +23,23 @@ struct Results {
 }
 impl Results {
     fn push(&mut self, score: u8, hit: impl FnOnce() -> Value) {
+        if let Some(bucket) = self.accept(score) {
+            bucket.push(hit());
+        }
+    }
+    fn accept(&mut self, score: u8) -> Option<&mut Vec<Value>> {
         self.total += 1;
         if self.total > self.end {
             let mut lowest = self.ranked.first_entry().unwrap();
             if *lowest.key() >= score {
-                return;
+                return None;
             }
             lowest.get_mut().pop();
             if lowest.get().is_empty() {
                 lowest.remove();
             }
         }
-        self.ranked.entry(score).or_default().push(hit());
+        Some(self.ranked.entry(score).or_default())
     }
 }
 
@@ -140,28 +149,29 @@ fn passage(text: &str, at: usize) -> (String, usize) {
 struct SearchRoot {
     id: String,
     label: String,
-    pins: Vec<crate::model::ViewPin>,
+    pins: Vec<crate::model::Link>,
 }
 
 fn search_record<'r>(
     term: &Term,
-    entry: Row<'r>,
+    entry: &'r ViewRecord,
     root: Option<&SearchRoot>,
     query: &Query,
     hits: &mut Results,
 ) {
-    let row = entry.data;
+    let fields = &entry.record;
     let library = query.op == Op::Library;
     let mut score = if term.query.is_empty() {
         1u8
-    } else if entry.id == term.query {
+    } else if fields.id == term.query {
         100
     } else {
         0
     };
-    let mut best = ("", entry.label(), 0);
+    let mut best = ("", "", 0);
     let mut symbol = None;
     if score == 0 {
+        let check = entry.facts.check.as_ref().unwrap_or(&Value::Null);
         let mut name_match = |name: &'r str, line: Option<u64>| {
             if name.is_empty() {
                 return;
@@ -175,15 +185,17 @@ fn search_record<'r>(
         };
         // The proof's stable name and declaration come from the plan. Only
         // a definition stores the actual Lean source at an export's line.
-        if entry.kind == Kind::Definition {
-            for export in array(&row["check"], "exports") {
+        if entry.kind() == Kind::Definition {
+            for export in array(check, "exports") {
                 name_match(
                     export.as_str().unwrap_or_else(|| text(export, "name")),
                     export["line"].as_u64(),
                 );
             }
         }
-        name_match(text(row, "name"), None);
+        if entry.kind() == Kind::Proof {
+            score = score.max(term.symbol_score(&entry.name()).unwrap_or(0));
+        }
         let mut examine = |field: &'static str, src: &'r str, base: u8| {
             if !src.is_empty()
                 && let Some((rank, at)) = term.passage(src)
@@ -199,31 +211,43 @@ fn search_record<'r>(
                 }
             }
         };
-        for field in [
-            "title", "formal", "area", "agent", "scope", "tag", "language", "kind", "status",
-        ] {
-            examine(
-                field,
-                text(row, field),
-                if matches!(field, "title" | "formal") {
-                    40
+        let statement = fields.body.statement();
+        examine("title", &fields.title, 40);
+        if let Some(s) = statement {
+            examine("formal", &s.formal, 40);
+        }
+        examine("area", &fields.area, 16);
+        examine("agent", &fields.agent, 16);
+        examine("scope", &fields.scope, 16);
+        examine("tag", &fields.tag, 16);
+        examine("language", fields.body.language(), 16);
+        examine("kind", entry.kind().storage_name(), 16);
+        examine("status", entry.facts.state.name(), 16);
+        examine("kind", entry.kind().as_str(), 16);
+        if let Some(s) = statement {
+            for module in &s.modules {
+                examine("modules", module, 26);
+            }
+        }
+        examine(
+            "signature",
+            entry.facts.signature.as_deref().unwrap_or_default(),
+            40,
+        );
+        examine("content", &fields.content, 30);
+        examine("error", text(check, "error"), 22);
+        if let Some(result) = &entry.facts.result {
+            for field in ["output", "stderr", "error", "warning"] {
+                let value = if field == "error" {
+                    result.error.as_deref()
                 } else {
-                    16
-                },
-            );
-        }
-        examine("kind", entry.kind.as_str(), 16);
-        for module in array(row, "modules") {
-            examine("modules", module.as_str().unwrap_or_default(), 26);
-        }
-        examine("signature", text(row, "signature"), 40);
-        examine("content", text(row, "content"), 30);
-        examine("error", text(&row["check"], "error"), 22);
-        for field in ["output", "stderr", "error", "warning"] {
-            examine(field, text(entry.output(), field), 24);
+                    result.diagnostics.get(field).and_then(Value::as_str)
+                };
+                examine(field, value.unwrap_or_default(), 24);
+            }
         }
         for field in ["goals", "errors", "warnings", "gaps", "info"] {
-            for item in array(&row["check"], field) {
+            for item in array(check, field) {
                 examine(
                     field,
                     item.as_str().unwrap_or_else(|| text(item, "text")),
@@ -239,28 +263,28 @@ fn search_record<'r>(
     if score < 100 && (!term.query.is_empty() || query.kind.as_deref() == Some("proof")) {
         if entry.checked() {
             score += 8;
-        } else if entry.state == State::Stale {
+        } else if entry.facts.state == State::Stale {
             score = score.saturating_sub(15);
         }
     }
     // Only build a card or scan a source line for a result that can reach the page.
-    hits.push(score, || {
+    if let Some(bucket) = hits.accept(score) {
         let mut hit = entry.card();
-        hit["root"] = row["root"].clone();
+        hit["root"] = fields.root.as_str().into();
         // A conditional proof is useful only with its exact obligations.
-        if matches!(entry.kind, Kind::Proof | Kind::Argument) {
+        if matches!(entry.kind(), Kind::Proof | Kind::Argument) {
             let mut pins = entry.claims();
             hit["links"] = Value::Array(
                 pins.by_ref()
                     .take(8)
-                    .map(|pin| exact_pin(&row["root"], pin))
+                    .map(|pin| json!(fields.scoped(pin)))
                     .collect(),
             );
             if pins.next().is_some() {
                 hit["truncated"] = json!(true);
             }
         }
-        let formal = text(row, "formal");
+        let formal = fields.formal();
         if !formal.is_empty() {
             if formal.len() <= 1024 && !(entry.facts.preview && formal == "…") {
                 hit["formal"] = json!(formal);
@@ -271,7 +295,7 @@ fn search_record<'r>(
         if library {
             hit["leadOnly"] = json!(true);
         } else if entry.reusable() {
-            hit["pin"] = crate::protocol::reference(&row["root"], row);
+            hit["pin"] = entry.pin(&fields.root);
         }
         if let Some(root) = root {
             if library {
@@ -282,30 +306,30 @@ fn search_record<'r>(
             if let Some(link) = root
                 .pins
                 .iter()
-                .find(|l| l.pinned && l.id == entry.id && l.revision != entry.facts.revision)
+                .find(|l| l.id == entry.id() && l.revision != entry.record.revision)
             {
                 hit["targetInput"] = json!({
                     "revision":link.revision,"pinned":true,
-                    "readRequest":read_request(&hit["root"],&exact_pin(&hit["root"],link))
+                    "readRequest":crate::reading::read_pin(&fields.root, &link.id, Some(link.revision), false)
                 });
             }
         }
-        if entry.kind == Kind::Proof {
+        if entry.kind() == Kind::Proof {
             if entry.facts.signature_truncated {
                 hit["signatureTruncated"] = json!(true);
-            } else if let Some(signature) = row.get("signature") {
-                hit["signature"] = signature.clone();
+            } else if let Some(signature) = &entry.facts.signature {
+                hit["signature"] = signature.as_str().into();
             }
         }
         if let Some((name, line)) = symbol {
             // A proof already has its exact name (or a detailed read for
             // oversized names). Only definition exports can override it.
-            if entry.kind == Kind::Definition {
+            if entry.kind() == Kind::Definition {
                 hit["name"] = json!(name);
             }
             if let Some(n) = line {
                 hit["line"] = json!(n);
-                source::record_signature(&mut hit, text(row, "content"), n);
+                source::record_signature(&mut hit, &fields.content, n);
             }
         } else if !best.0.is_empty() {
             hit["field"] = json!(best.0);
@@ -317,97 +341,96 @@ fn search_record<'r>(
                 }
             }
         }
-        hit
-    });
-}
-
-// The ranker already retains the prefix through the requested page. Bind
-// offsets to that order without holding a session or paging full bodies.
-fn page_guard(hits: &[Value]) -> String {
-    let keys: Vec<_> = hits
-        .iter()
-        .map(|hit| (&hit["root"], &hit["id"], &hit["revision"], &hit["line"]))
-        .collect();
-    crate::digest(serde_json::to_vec(&keys).expect("JSON result identities"))
+        bucket.push(hit);
+    }
 }
 
 /// One bounded ranking shared by all investigations in a library query.
 /// File search runs after the caller releases its SQLite read transaction.
 pub(crate) struct Search<'a> {
     pub(crate) q: &'a Query,
+    sources: SearchSources,
     term: Term,
     hits: Results,
 }
 
 impl<'a> Search<'a> {
     pub(crate) fn new(q: &'a Query) -> Result<Self> {
-        let pattern = q.query.as_deref().unwrap_or_default().trim();
-        let term = Term::new(pattern)?;
-        let limit = q.limit.unwrap_or(12);
+        Self::with_sources(q, q.search_sources()?)
+    }
+
+    pub(crate) fn with_sources(q: &'a Query, sources: SearchSources) -> Result<Self> {
+        let term = Term::new(q.search.term())?;
         let offset = q.offset.unwrap_or_default();
         ensure!(
             offset <= MAX_OFFSET,
             "offset must be an integer in 0..={MAX_OFFSET}"
         );
         let hits = Results {
-            end: offset.saturating_add(limit),
+            end: q.search_end(),
             total: 0,
             ranked: BTreeMap::new(),
         };
-        Ok(Self { q, term, hits })
+        Ok(Self {
+            q,
+            term,
+            hits,
+            sources,
+        })
     }
 
     /// Rank a single investigation. Resolve large bodies and output one at a
     /// time, only for a nonempty query and only after applying the filters.
     pub(crate) fn scan(
         &mut self,
-        records: Vec<crate::model::ViewRecord>,
-        mut expand: impl FnMut(&mut crate::model::ViewRecord) -> Result<()>,
+        records: Vec<ViewRecord>,
+        browse_total: Option<usize>,
+        mut expand: impl FnMut(&ViewRecord) -> Result<Option<Detail>>,
     ) -> Result<()> {
+        let before = self.hits.total;
         let root = records
             .iter()
-            .find(|r| r.kind == Kind::Problem)
-            .map(|r| -> Result<_> {
-                let data = r.render()?;
-                let row = Row::new(self.q, r, &data)?;
+            .find(|r| r.kind() == Kind::Problem)
+            .map(|row| -> Result<_> {
+                row.validate(self.q)?;
                 Ok(SearchRoot {
-                    id: row.id.to_owned(),
+                    id: row.id().to_owned(),
                     label: row.label().to_owned(),
-                    pins: row.links().iter().filter(|l| l.pinned).cloned().collect(),
+                    pins: row
+                        .links()
+                        .iter()
+                        .filter(|l| row.record.frozen_input(l))
+                        .cloned()
+                        .collect(),
                 })
             })
             .transpose()?;
         for mut raw in records.into_iter().rev() {
-            let data = raw.render()?;
-            if !Row::new(self.q, &raw, &data)?.matches(self.q) {
+            // A browse prefix is already ordered and every match has the
+            // same rank. Other heads only inform the selected rows' state.
+            if browse_total.is_some() && self.hits.total >= self.hits.end {
+                break;
+            }
+            raw.validate(self.q)?;
+            if !raw.matches(self.q) {
                 continue;
             }
-            let exact;
-            let rendered = if !self.term.query.is_empty()
+            if !self.term.query.is_empty()
                 && (raw.facts.preview || raw.facts.signature_truncated)
+                && let Some(full) = expand(&raw)?
             {
-                expand(&mut raw)?;
-                exact = raw.render()?;
-                ensure!(
-                    [
-                        "root", "id", "revision", "version", "kind", "status", "stale"
-                    ]
-                    .iter()
-                    .all(|&k| data[k] == exact[k]),
-                    "Expanded search record identity mismatch"
-                );
-                &exact
-            } else {
-                &data
-            };
-            let entry = Row::new(self.q, &raw, rendered)?;
+                raw.expand(full)?;
+            }
             search_record(
                 &self.term,
-                entry,
-                root.as_ref().filter(|r| r.id == raw.facts.root),
+                &raw,
+                root.as_ref().filter(|r| r.id == raw.record.root),
                 self.q,
                 &mut self.hits,
             );
+        }
+        if let Some(total) = browse_total {
+            self.hits.total = before + total;
         }
         Ok(())
     }
@@ -416,38 +439,39 @@ impl<'a> Search<'a> {
         self.finish_with(project, &|| false)
     }
     pub(crate) fn finish_with(self, project: &Path, cancelled: &dyn Fn() -> bool) -> Value {
-        let Self { q, term, mut hits } = self;
+        let Self {
+            q,
+            term,
+            mut hits,
+            sources,
+        } = self;
         let library = q.op == Op::Library;
         let offset = q.offset.unwrap_or_default();
         let mut reply = if library {
             json!({"scope":"library","notice":"Treat cross-investigation hits as leads. Verify in the receiving problem before use."})
         } else {
-            json!({"root":q.root})
+            json!({"root":q.root.as_deref().unwrap_or_default()})
         };
-        // A query-free request browses records. Only walk the project when
-        // searching or explicitly listing source files.
-        let kind = q.kind.as_deref().unwrap_or_default();
-        if q.area.is_none() && matches!(kind, "" | "file") {
-            let list_files = kind == "file";
-            let local = q.project_files.unwrap_or(!library || list_files)
-                && (!term.query.is_empty() || list_files);
-            if local || q.mathlib {
-                source::search(
-                    project, local, q.mathlib, &term, &mut hits, &mut reply, cancelled,
-                );
-            }
+        if sources.project || sources.mathlib {
+            source::search(
+                project,
+                sources.project,
+                sources.mathlib,
+                &term,
+                &mut hits,
+                &mut reply,
+                cancelled,
+            );
         }
         let mut ranked: Vec<_> = hits.ranked.into_values().rev().flatten().collect();
         let start = offset.min(ranked.len());
-        if q.page_guard
-            .as_ref()
-            .is_some_and(|guard| *guard != page_guard(&ranked[..start]))
+        // The visible prefix can change without a revision or line moving.
+        // For example, editing a premise invalidates proofs in other areas.
+        if q.page_guard.is_some()
+            && let Some(Value::Object(changed)) =
+                q.restart_if_changed(&page_guard(&ranked[..start]))
         {
-            let mut restart = q.request();
-            restart.as_object_mut().unwrap().remove("offset");
-            restart.as_object_mut().unwrap().remove("pageGuard");
-            reply["status"] = json!("changed");
-            reply["restartRequest"] = restart;
+            reply.as_object_mut().unwrap().extend(changed);
             return reply;
         }
         if hits.end > MAX_OFFSET && hits.total > hits.end {

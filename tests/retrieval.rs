@@ -44,6 +44,74 @@ fn proof_discovery_follows_the_declared_type_and_exact_premises() -> Result<()> 
 }
 
 #[test]
+fn an_edit_outside_the_area_invalidates_the_visible_proof_and_its_page() -> Result<()> {
+    let dir = tempdir()?;
+    let w = Workspace::open(dir.path(), true)?;
+    w.handle(json!({"op":"open","objective":"Check a premise"}))?;
+    w.handle(json!({"op":"write","formal":"True"}))?;
+    w.handle(json!({"op":"write","area":"Cases","content":"Prove the base case"}))?;
+    let name = "a".repeat(1000); // Larger than the per-record context budget.
+    w.handle(json!({"op":"write","area":"Cases","name":name,"proves":"@1","lean":"trivial"}))?;
+    let first = w.handle(json!({"op":"search","area":"Cases","limit":1}))?;
+    assert_eq!(first["hits"][0]["status"], "unchecked");
+    w.handle(json!({"op":"write","id":"@1","revision":1,"formal":"False"}))?;
+    let moved = w.handle(first["pageRequest"].clone())?;
+    assert_eq!(moved["status"], "changed");
+    let fresh = w.handle(moved["restartRequest"].clone())?;
+    assert_eq!(fresh["hits"][0]["status"], "stale");
+    let context = w.handle(json!({"area":"Cases"}))?;
+    let proof = &context["needsAttention"][0];
+    assert_eq!(proof["id"], fresh["hits"][0]["id"]);
+    assert_eq!(proof["status"], "stale");
+    assert_eq!(proof["truncated"], true);
+    assert!(proof["name"].is_null());
+    assert_eq!(w.handle(proof["readRequest"].clone())?["name"], name);
+    Ok(())
+}
+
+#[test]
+fn a_focused_context_keeps_global_counts_and_proof_discovery() -> Result<()> {
+    let dir = tempdir()?;
+    let w = Workspace::open(dir.path(), true)?;
+    w.handle(json!({"op":"open","objective":"Discovery"}))?;
+    w.handle(json!({"op":"write","formal":"True"}))?;
+    w.handle(json!({"op":"write","proves":"@1","lean":"trivial"}))?;
+    w.handle(json!({"op":"write","content":"Unrelated observation."}))?;
+    w.handle(json!({"op":"write","content":"Follow-up.","related":["@3"]}))?;
+    let focus = w.handle(json!({"op":"context","id":"@3"}))?;
+    assert_eq!(focus["total"], 5);
+    assert_eq!(focus["notes"][0]["id"], "@4");
+    assert!(focus["alternatives"].is_null());
+    let proofs = w.handle(focus["proofsRequest"].clone())?;
+    assert_eq!(proofs["hits"][0]["id"], "@2");
+    Ok(())
+}
+
+#[test]
+fn implicit_history_and_browse_pages_stay_bound_to_the_selected_root() -> Result<()> {
+    let dir = tempdir()?;
+    let w = Workspace::open(dir.path(), true)?;
+    let root = w.handle(json!({"op":"open","objective":"First"}))?["root"].clone();
+    w.handle(json!({"op":"write","content":"Initial"}))?;
+    w.handle(json!({"op":"write","content":"Second"}))?;
+    w.handle(json!({"op":"write","id":"@1","revision":1,"content":"Revised"}))?;
+    let history = w.handle(json!({"op":"history","id":"@1","limit":1}))?;
+    let browse = w.handle(json!({"op":"search","limit":1}))?;
+    assert_eq!(browse["total"], 3);
+    assert_eq!(browse["hits"][0]["id"], "@1");
+    w.handle(json!({"op":"open","objective":"Another investigation"}))?;
+    let older = w.handle(history["pageRequest"].clone())?;
+    assert_eq!(older["root"], root);
+    assert_eq!(older["history"][0]["revision"], 1);
+    let next = w.handle(browse["pageRequest"].clone())?;
+    assert_eq!(next["hits"][0]["id"], "@2");
+    let last = w.handle(next["pageRequest"].clone())?;
+    assert_eq!(last["hits"][0]["id"], root);
+    assert!(last["pageRequest"].is_null());
+    Ok(())
+}
+
+#[test]
 fn a_previewed_claim_never_becomes_a_partial_theorem_signature() -> Result<()> {
     let dir = tempdir()?;
     let w = Workspace::open(dir.path(), false)?;

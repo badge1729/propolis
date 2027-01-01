@@ -8,7 +8,7 @@ use crate::{
     store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use palomar::metadata_schema;
+pub(crate) use palomar::{comparator, metadata_schema};
 pub(crate) fn palomar_support(pin: &str) -> Result<()> {
     palomar::toolchain(pin)
 }
@@ -21,30 +21,73 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The inventory is shared by the publisher, archiver and offline verifier.
-pub(crate) fn artifacts(palomar: bool) -> impl Iterator<Item = &'static str> {
-    let modules: &[&str] = if palomar {
-        &[
-            "Solution.lean",
-            "Challenge.lean",
-            "formalization.yaml",
-            "comparator.json",
-            "LICENSE",
-        ]
-    } else {
-        &["Proof.lean"]
-    };
-    [
-        "Paper.pdf",
-        "paper/Paper.md",
-        "paper/Paper.tex",
-        "README.md",
-        "lakefile.toml",
-        "lake-manifest.json",
-        "lean-toolchain",
-    ]
-    .into_iter()
-    .chain(modules.iter().copied())
+// These are the only files carried by archives and recognized on verification.
+pub(crate) const LEAN_RECEIPT: &str = "Proof.json";
+pub(crate) const PAPER_RECEIPT: &str = "verification/Receipt.json";
+const PROOF: &str = "Proof.lean";
+const SOLUTION: &str = "Solution.lean";
+const PAPER: &[&str] = &[
+    "Paper.pdf",
+    "paper/Paper.md",
+    "paper/Paper.tex",
+    "README.md",
+];
+const LAKE: &[&str] = &["lakefile.toml", "lake-manifest.json", "lean-toolchain"];
+const PALOMAR: &[&str] = &[
+    "Challenge.lean",
+    "formalization.yaml",
+    "comparator.json",
+    "LICENSE",
+];
+
+pub(crate) fn filenames() -> impl Iterator<Item = &'static str> {
+    [LEAN_RECEIPT, PAPER_RECEIPT, PROOF, SOLUTION]
+        .into_iter()
+        .chain(PAPER.iter().chain(LAKE).chain(PALOMAR).copied())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Format {
+    // Lean alone is requested by omitting the manuscript.
+    #[serde(skip_deserializing)]
+    Lean,
+    #[default]
+    Paper,
+    Palomar,
+}
+
+impl Format {
+    pub fn proof(self) -> &'static str {
+        if self == Self::Palomar {
+            SOLUTION
+        } else {
+            PROOF
+        }
+    }
+
+    pub fn receipt(self) -> &'static str {
+        if self == Self::Lean {
+            LEAN_RECEIPT
+        } else {
+            PAPER_RECEIPT
+        }
+    }
+
+    pub fn build_inputs(self) -> impl Iterator<Item = &'static str> {
+        let common = if self == Self::Lean { &[][..] } else { LAKE };
+        let extra = if self == Self::Palomar {
+            PALOMAR
+        } else {
+            &[][..]
+        };
+        std::iter::once(self.proof()).chain(common.iter().chain(extra).copied())
+    }
+
+    pub fn artifacts(self) -> impl Iterator<Item = &'static str> {
+        let paper = if self == Self::Lean { &[][..] } else { PAPER };
+        self.build_inputs().chain(paper.iter().copied())
+    }
 }
 
 pub(crate) fn parent(project: &Path) -> Result<PathBuf> {
@@ -59,7 +102,7 @@ pub(crate) fn parent(project: &Path) -> Result<PathBuf> {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 ensure!(
-                    fs::symlink_metadata(&parent)?.is_dir(),
+                    crate::local::directory(&parent)?,
                     "Expected a directory at {}",
                     parent.display()
                 );
@@ -76,7 +119,8 @@ pub(crate) fn parent(project: &Path) -> Result<PathBuf> {
 pub(crate) struct Request {
     paper: String,
     paper_revision: Option<i64>,
-    format: Option<String>,
+    #[serde(default)]
+    format: Format,
     #[serde(default)]
     metadata: Value,
 }
@@ -85,7 +129,7 @@ pub(crate) struct Manuscript {
     title: String,
     body: String,
     meta: Value,
-    palomar: bool,
+    format: Format,
     pin: String,
 }
 
@@ -108,10 +152,10 @@ impl Request {
         Ok(Some(Box::new(req)))
     }
     pub fn palomar(&self) -> bool {
-        self.format.as_deref() == Some("palomar")
+        self.format == Format::Palomar
     }
-    pub fn load(&self, db: &Store, root: &str, project: &Path) -> Result<Manuscript> {
-        let graph = Graph::new(db.focused(root, &self.paper)?);
+    pub fn load(&self, db: &Store, proof: &Record, project: &Path) -> Result<Manuscript> {
+        let graph = Graph::new(db.inputs(&proof.root, &[&self.paper])?);
         let record = graph.current(&self.paper)?;
         ensure!(
             matches!(record.kind(), Kind::Document | Kind::Argument),
@@ -119,6 +163,22 @@ impl Request {
         );
         if let Some(rev) = self.paper_revision {
             require_revision(rev, record)?;
+        }
+        // Validate the immutable claim before queuing any certification.
+        // A plain document does not need a conclusion link.
+        if let Some(claim) = record.target() {
+            ensure!(
+                !record.has_premises(),
+                "The manuscript assumes additional premises. Select an unconditional written proof."
+            );
+            ensure!(
+                proof
+                    .objective_target()
+                    .is_some_and(|target| claim.id == target.id
+                        && claim.version == target.version
+                        && claim.rel == target.rel),
+                "The manuscript claims a different result. Select a document for this proof or correct its target."
+            );
         }
         let pin = lean::toolchain(project)?;
         if self.palomar() {
@@ -142,21 +202,25 @@ impl Request {
             body: body.trim().into(),
             pin,
             meta: self.metadata.clone(),
-            palomar: self.palomar(),
+            format: self.format,
         })
     }
 }
 
 type Files = BTreeMap<String, Vec<u8>>;
+pub(crate) const RECEIPT_LIMIT: u64 = 256 << 20;
 fn pretty(v: &Value) -> Result<Vec<u8>> {
     let mut b = serde_json::to_vec_pretty(v)?;
     b.push(b'\n');
+    ensure!(
+        b.len() as u64 <= RECEIPT_LIMIT,
+        "Publication metadata exceeds {RECEIPT_LIMIT} bytes"
+    );
     Ok(b)
 }
 
 pub(crate) struct Package {
-    pub proof: &'static str,
-    pub format: &'static str,
+    pub format: Format,
     pub comparator: &'static str,
     staged: tempfile::TempDir,
     name: String,
@@ -173,16 +237,28 @@ fn write(dir: &Path, files: &Files) -> Result<()> {
 impl Package {
     fn stage(
         project: &Path,
-        name: String,
+        theorem: &str,
         files: Files,
-        proof: &'static str,
-        format: &'static str,
+        format: Format,
         comparator: &'static str,
     ) -> Result<Self> {
+        let receipt = files
+            .get(format.receipt())
+            .context("Missing publication receipt")?;
+        let suffix = match format {
+            Format::Lean => "",
+            Format::Paper => "-paper",
+            Format::Palomar => "-palomar",
+        };
+        let stem: String = theorem.chars().take(40).collect();
+        let mut name = format!("{stem}{suffix}-{}", &digest(receipt)[..16]);
+        // Lean namespaces such as Aux.bound must also pack and restore on Windows.
+        if crate::local::windows_device(&name) {
+            name.insert(0, '_');
+        }
         let staged = tempfile::tempdir_in(parent(project)?)?;
         write(staged.path(), &files)?;
         Ok(Self {
-            proof,
             format,
             comparator,
             name,
@@ -215,17 +291,11 @@ impl Package {
     }
 
     fn plain(project: &Path, theorem: &str, source: &str, receipt: &Value) -> Result<Self> {
-        let metadata = pretty(receipt)?;
-        let name = format!(
-            "{}-{}",
-            theorem.chars().take(40).collect::<String>(),
-            &digest(&metadata)[..16]
-        );
         let files = Files::from([
-            ("Proof.lean".into(), source.as_bytes().to_vec()),
-            ("Proof.json".into(), metadata),
+            (PROOF.into(), source.as_bytes().to_vec()),
+            (LEAN_RECEIPT.into(), pretty(receipt)?),
         ]);
-        Self::stage(project, name, files, "Proof.lean", "lean", "not applicable")
+        Self::stage(project, theorem, files, Format::Lean, "not applicable")
     }
 
     #[cfg(test)]
@@ -240,7 +310,7 @@ impl Package {
     pub fn publish(&self, project: &Path) -> Result<(PathBuf, bool)> {
         let dir = parent(project)?.join(&self.name);
         if !dir.try_exists()? {
-            match fs::rename(self.staged.path(), &dir) {
+            match crate::publish_directory(self.staged.path(), &dir) {
                 Ok(()) => return Ok((dir, true)),
                 Err(e) if !dir.try_exists()? => return Err(e).context("Publishing proof package"),
                 Err(_) => {}
@@ -251,14 +321,25 @@ impl Package {
 
     pub fn compare(&self, dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
         let mut count = 0;
-        for entry in walkdir::WalkDir::new(dir).follow_root_links(false) {
+        // A local lake build adds a cache beside the published files.
+        let entries = walkdir::WalkDir::new(dir)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                !(entry.depth() == 1
+                    && entry.file_type().is_dir()
+                    && entry.file_name() == ".lake"
+                    && self.format != Format::Lean)
+            });
+        for entry in entries {
             ensure!(!cancelled(), "Publication cancelled");
             let entry = entry?;
             let file = entry
                 .path()
                 .strip_prefix(dir)?
-                .to_string_lossy()
-                .replace('\\', "/");
+                .to_str()
+                .context("Invalid publication path")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
             if entry.file_type().is_dir()
                 && (file.is_empty()
                     || self
@@ -270,7 +351,10 @@ impl Package {
             }
             ensure!(
                 entry.file_type().is_file()
-                    && self.files.get(&file) == Some(&fs::read(entry.path())?),
+                    && self.files.get(&file).is_some_and(|expected| {
+                        crate::read_bounded(entry.path(), expected.len() as u64)
+                            .is_ok_and(|actual| actual == *expected)
+                    }),
                 "Existing publication changed at {}. Preserve or move it before retrying.",
                 entry.path().display()
             );
@@ -297,8 +381,8 @@ impl Manuscript {
     pub fn pin(&self) -> Value {
         json!({"id":self.document.id,"revision":self.document.revision,"sha256":digest(&self.document.content)})
     }
-    pub fn check_current(&self, db: &Store, root: &str) -> Result<()> {
-        let graph = Graph::new(db.focused(root, &self.document.id)?);
+    pub fn check_current(&self, db: &Store) -> Result<()> {
+        let graph = Graph::new(db.inputs(&self.document.root, &[&self.document.id])?);
         require_revision(self.document.revision, graph.current(&self.document.id)?)
     }
     fn build(
@@ -312,14 +396,11 @@ impl Manuscript {
         let source = cert.source.as_str();
         let theorem = verification.identity.theorem.as_str();
         let challenge = cert.challenge.as_deref();
-        let (format, proof) = if self.palomar {
-            ("palomar", "Solution.lean")
-        } else {
-            ("paper", "Proof.lean")
-        };
+        let format = self.format;
+        let proof = format.proof();
         let mut files = Files::new();
         files.insert(proof.into(), source.as_bytes().to_vec());
-        if self.palomar {
+        if self.format == Format::Palomar {
             let challenge = challenge.context("Missing Palomar challenge")?;
             ensure!(
                 verification.identity.target_hash == digest(challenge),
@@ -330,7 +411,7 @@ impl Manuscript {
         let deadline = Deadline {
             phase: Phase::Publication(cancelled),
             cancel: &AtomicBool::new(false),
-            end: Instant::now() + Duration::from_secs(600),
+            end: Instant::now() + Duration::from_millis(crate::PACKAGE_MS),
         };
         ensure!(
             verification.toolchain.as_deref() == Some(self.pin.as_str()),
@@ -356,14 +437,14 @@ impl Manuscript {
             readme.push_str("\n\n");
         }
         readme.push_str(&format!("[Read the paper](Paper.pdf) | [Written proof](paper/Paper.md) | [Lean source]({proof}) | [Verification receipt](verification/Receipt.json)\n\n## Reproduction\n\nWith Elan installed, run `lake build` from this directory. The project pins `{}`.\n\nPropolis checked `{theorem}` in `{proof}` and rebuilt the project in isolation. The verification applies to the Lean theorem. The exposition and its correspondence to the intended problem require human review.\n\n",self.pin));
-        if self.palomar {
+        if self.format == Format::Palomar {
             readme.push_str(&format!("## Palomar\n\n[Challenge](Challenge.lean) and [solution](Solution.lean) are separate modules. Run `lake comparator` on Linux with Bubblewrap. Comparator at export was {comparator}. Review [attribution and disclosures](formalization.yaml) before submitting.\n\n"));
         }
         readme.push_str("## Typesetting\n\nRun `tectonic --untrusted paper/Paper.tex --outdir .` to rebuild the PDF.\n");
         files.insert("README.md".into(), readme.into_bytes());
         ensure!(
-            artifacts(self.palomar).all(|name| files.contains_key(name))
-                && files.len() == artifacts(self.palomar).count(),
+            format.artifacts().all(|name| files.contains_key(name))
+                && files.len() == format.artifacts().count(),
             "Unexpected publication inventory"
         );
         let hashes: BTreeMap<_, _> = files
@@ -373,13 +454,8 @@ impl Manuscript {
         let receipt = pretty(
             &json!({"format":format,"paper":self.pin(),"verification":verification,"status":export.status,"id":export.id,"revision":export.revision,"root":export.root,"lakeBuild":"passed","comparator":comparator,"sha256":hashes}),
         )?;
-        let name = format!(
-            "{}-{format}-{}",
-            theorem.chars().take(40).collect::<String>(),
-            &digest(&receipt)[..16]
-        );
-        files.insert("verification/Receipt.json".into(), receipt);
-        Package::stage(project, name, files, proof, format, comparator)
+        files.insert(PAPER_RECEIPT.into(), receipt);
+        Package::stage(project, theorem, files, format, comparator)
     }
 
     fn rebuild(
@@ -388,7 +464,7 @@ impl Manuscript {
         files: &mut Files,
         deadline: &Deadline,
     ) -> Result<&'static str> {
-        let modules: &[&str] = if self.palomar {
+        let modules: &[&str] = if self.format == Format::Palomar {
             &["Challenge", "Solution"]
         } else {
             &["Proof"]
@@ -397,51 +473,29 @@ impl Manuscript {
         for name in modules {
             lake.push_str(&format!("\n[[lean_lib]]\nname = \"{name}\"\n"));
         }
-        let manifest = project.join("lake-manifest.json");
-        if manifest.try_exists()? {
-            let original: Value = serde_json::from_slice(&fs::read(manifest)?)?;
-            let packages = original["packages"]
-                .as_array()
-                .context("Missing Lake packages")?;
-            if !packages.is_empty() {
-                let mut pinned = Vec::new();
-                for pkg in packages {
-                    let name = pkg["name"].as_str().context("Missing dependency name")?;
-                    let url = pkg["url"].as_str().unwrap_or_default();
-                    let rev = pkg["rev"].as_str().unwrap_or_default();
-                    let repo = url.strip_prefix("https://github.com/").unwrap_or_default();
-                    let safe = |s: &str| {
-                        !s.is_empty()
-                            && !matches!(s, "." | "..")
-                            && s.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    };
-                    ensure!(
-                        pkg["type"] == "git"
-                            && safe(name)
-                            && repo.split('/').count() == 2
-                            && repo.split('/').all(safe)
-                            && rev.len() == 40
-                            && rev
-                                .bytes()
-                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                            && pkg["subDir"].is_null(),
-                        "Dependency {name} needs a pinned GitHub release. Inline local definitions in the proof workspace."
-                    );
-                    if pkg["inherited"] != true {
-                        lake.push_str(&format!(
-                            "\n[[require]]\nname = \"{name}\"\ngit = \"{url}\"\nrev = \"{rev}\"\n"
-                        ));
-                    }
-                    let config = pkg["configFile"].as_str().unwrap_or("lakefile.lean");
-                    ensure!(
-                        matches!(config, "lakefile.lean" | "lakefile.toml"),
-                        "Unsupported Lake configuration"
-                    );
-                    pinned.push(json!({"type":"git","url":url,"name":name,"rev":rev,"inputRev":rev,"scope":"","configFile":config,"manifestFile":"lake-manifest.json","inherited":pkg["inherited"]==true,"subDir":null}));
-                }
-                files.insert("lake-manifest.json".into(),pretty(&json!({"version":"1.3.0","packagesDir":".lake/packages","packages":pinned,"name":"publication","lakeDir":".lake","fixedToolchain":false}))?);
+        let mut pinned = Vec::new();
+        for package in lean::dependencies(project, false)? {
+            let (name, url, rev) = (&package.name, &package.url, &package.rev);
+            let config = package.publication_config()?;
+            if !package.inherited {
+                lake.push_str(&format!(
+                    "\n[[require]]\nname = \"{name}\"\ngit = \"{url}\"\nrev = \"{rev}\"\n"
+                ));
             }
+            pinned.push(json!({
+                "type":"git", "url":url, "name":name, "rev":rev, "inputRev":rev,
+                "scope":"", "configFile":config, "manifestFile":"lake-manifest.json",
+                "inherited":package.inherited, "subDir":null
+            }));
+        }
+        if !pinned.is_empty() {
+            files.insert(
+                "lake-manifest.json".into(),
+                pretty(&json!({
+                    "version":"1.3.0", "packagesDir":".lake/packages", "packages":pinned,
+                    "name":"publication", "lakeDir":".lake", "fixedToolchain":false
+                }))?,
+            );
         }
         files.insert("lakefile.toml".into(), lake.into_bytes());
         files.insert(
@@ -450,27 +504,30 @@ impl Manuscript {
         );
         let tmp = tempfile::tempdir()?;
         write(tmp.path(), files)?;
-        let status = rebuild(project, tmp.path(), self.palomar, deadline)?;
-        for (name, bytes) in files.iter() {
-            ensure!(
-                fs::read(tmp.path().join(name))? == *bytes,
-                "Build modified {name}"
-            );
-        }
+        let status = rebuild(
+            project,
+            tmp.path(),
+            self.format == Format::Palomar,
+            files
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), digest(bytes))),
+            deadline,
+        )?;
         if !files.contains_key("lake-manifest.json") {
             files.insert(
                 "lake-manifest.json".into(),
-                fs::read(tmp.path().join("lake-manifest.json"))?,
+                lean::manifest(tmp.path())?.context("Build did not produce lake-manifest.json")?,
             );
         }
         Ok(status)
     }
 }
 
-pub(crate) fn rebuild(
+pub(crate) fn rebuild<'a>(
     project: &Path,
     dir: &Path,
     palomar: bool,
+    inputs: impl IntoIterator<Item = (&'a str, String)>,
     deadline: &Deadline,
 ) -> Result<&'static str> {
     let compiler = lean::Compiler::resolve(project, deadline)?;
@@ -491,12 +548,57 @@ pub(crate) fn rebuild(
     } else {
         "unavailable"
     };
+    // A build can run package code. Both export and replay must still
+    // have the exact inputs they were asked to build.
+    for (name, hash) in inputs {
+        deadline.check()?;
+        let path = dir.join(name);
+        ensure!(
+            crate::local::file(&path)?.is_some_and(|file| file.len() <= lean::MAX_RESPONSE)
+                && crate::file_digest(&path)? == hash,
+            "Build modified {name}"
+        );
+    }
     Ok(status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_manuscript_claims_must_match_the_selected_proof() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = crate::Workspace::open(dir.path(), false)?;
+        let opened = ws.handle(json!({"op":"open","objective":"Truth","formal":"True"}))?;
+        let root = opened["root"].as_str().unwrap();
+        ws.handle(json!({"op":"write","proves":root,"lean":"trivial"}))?;
+        ws.handle(json!({"op":"write","content":"By construction.","proves":root}))?;
+        ws.handle(json!({"op":"write","content":"A counterexample.","refutes":root}))?;
+        let err = ws
+            .handle(json!({"op":"finalize","id":"@1","paper":"@3"}))
+            .unwrap_err();
+        assert!(err.to_string().contains("different result"), "{err:#}");
+        ws.handle(json!({"op":"write","formal":"False"}))?;
+        ws.handle(
+            json!({"op":"write","content":"By contradiction.","proves":root,"requires":["@4"]}),
+        )?;
+        let err = ws
+            .handle(json!({"op":"finalize","id":"@1","paper":"@5"}))
+            .unwrap_err();
+        assert!(err.to_string().contains("additional premises"), "{err:#}");
+        assert_eq!(ws.handle(json!({"op":"jobs"}))?["jobs"], json!([]));
+        let db = Store::observer(dir.path())?;
+        let proof = db.record(root, "@1", 1)?;
+        let paper =
+            Request::parse(&json!({"paper":"@2"}))?
+                .unwrap()
+                .load(&db, &proof, dir.path())?;
+        paper.check_current(&db)?;
+        ws.handle(json!({"op":"write","id":paper.document.id,"revision":1,"content":"Revised."}))?;
+        assert!(paper.check_current(&Store::observer(dir.path())?).is_err());
+        Ok(())
+    }
+
     #[test]
     fn require_explicit_attribution_and_license() {
         let mut meta = json!({"authors":["Example"],"maintainers":["Example"],"license":"MIT",
@@ -536,20 +638,40 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let project = tmp.path();
         let publish = || -> Result<PathBuf> {
-            let files = Files::from([("paper/Paper.tex".into(), b"original".to_vec())]);
-            Package::stage(
-                project,
-                "example".into(),
-                files,
-                "Proof.lean",
-                "paper",
-                "not applicable",
-            )?
-            .commit(project)
+            let files = Files::from([
+                (PAPER_RECEIPT.into(), b"{}".to_vec()),
+                ("paper/Paper.tex".into(), b"original".to_vec()),
+                ("lakefile.toml".into(), b"name = \"publication\"".to_vec()),
+            ]);
+            Package::stage(project, "Aux.bound", files, Format::Paper, "not applicable")?
+                .commit(project)
         };
         let dir = publish()?;
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("_Aux.bound-paper-")
+        );
         assert_eq!(publish()?, dir);
+        let cache = dir.join(".lake/build");
+        fs::create_dir_all(&cache)?;
+        fs::write(cache.join("Proof.olean"), "local build")?;
+        assert_eq!(publish()?, dir);
+        assert_eq!(
+            fs::read_to_string(cache.join("Proof.olean"))?,
+            "local build"
+        );
         let file = dir.join("paper/Paper.tex");
+        #[cfg(unix)]
+        {
+            // A literal backslash is part of a Unix filename, never a separator.
+            let other = dir.join(r"paper\Paper.tex");
+            fs::rename(&file, &other)?;
+            assert!(publish().is_err());
+            fs::rename(other, &file)?;
+        }
         fs::write(&file, "edited")?;
         assert!(publish().is_err());
         assert_eq!(fs::read_to_string(file)?, "edited");

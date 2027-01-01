@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
+    io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -34,7 +35,8 @@ fn files() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
 
 fn current(dir: &Path) -> bool {
     files().all(|(name, contents)| {
-        fs::read(dir.join(name)).is_ok_and(|bytes| bytes.as_slice() == *contents)
+        crate::read_bounded(&dir.join(name), contents.len() as u64)
+            .is_ok_and(|bytes| bytes.as_slice() == *contents)
     })
 }
 
@@ -63,7 +65,7 @@ fn unpack_host(cache: &Path) -> Result<PathBuf> {
         fs::write(stage.path().join(name), contents)?;
     }
     // Publish a complete host in one rename. Another launcher may have won.
-    if let Err(error) = fs::rename(stage.path(), &dir)
+    if let Err(error) = crate::publish_directory(stage.path(), &dir)
         && !current(&dir)
     {
         return Err(error)
@@ -139,14 +141,21 @@ pub(super) fn launch(
         .spawn()
         .context("Could not start Propolis Desktop")?;
     let input = child.stdout.take().expect("piped stdout");
-    let output = child.stdin.take().expect("piped stdin");
+    let mut output = BufWriter::new(child.stdin.take().expect("piped stdin"));
     let result = monitor(
         project,
         library,
         selection,
         viewer.as_ref().map(|(_, path)| path.as_path()),
         input,
-        output,
+        move |message| {
+            // Closing the window can overtake the final frame. The reader
+            // reports EOF and the child's exit status still reports failures.
+            match writeln!(output, "{message}").and_then(|()| output.flush()) {
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+                result => result,
+            }
+        },
     );
     let status = child.wait()?;
     ensure!(status.success(), "Propolis Desktop exited with {status}");

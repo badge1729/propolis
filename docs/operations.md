@@ -4,7 +4,7 @@
 
 ## CLI reference
 
-Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. Without `--project`, Propolis finds the nearest Propolis or Lean project, falling back to the current directory.
+Use a trusted project directory for `DIR` and an investigation UUID for `ROOT`. Without `--project`, Propolis finds the nearest Propolis or Lean project, falling back to the current directory. A `.propolis` directory marks a project even when its database is missing. Use `propolis doctor` to check the layout before attempting recovery.
 
 | Command | Purpose |
 | --- | --- |
@@ -54,28 +54,34 @@ propolis verify path/to/publication
 
 A .prop backup includes every investigation and scratch job. Review `scratchJobs` and `scratchLogicalBytes` before distribution. Use the publication folder for sharing a finished result.
 
-These commands are offline. Review the opening question, accepted formal statement, changes, premise pins and the exact proposition of each root proof. A prose question still needs a human to judge the translation. A publication alone cannot establish what was originally asked.
+Offline verification checks the history, file hashes and consistency of publication receipts. It does not run Lean. Review the opening question, accepted formal statement, changes, premise pins and the exact proposition of each root proof. A prose question still needs a human to judge the translation. A publication alone cannot establish what was originally asked.
 
-Only after reviewing the source and dependencies, use `propolis verify PATH --trust`. Lake and Lean run with your account's privileges in a temporary copy and may download dependencies. A project run checks current saved proofs, including unfinished alternatives, and verifies attached publication inventories. Pass a publication directory directly to rebuild that edition. The report lists completed results by proof. `freshRuns` counts attempted groups, including retries to isolate Lean diagnostics. If the verifier itself fails, `aborted` explains why replay stopped. Unchecked proofs receive no verdict. Each resolved objective lists all supporting `proofs` and identifies one as `proof`. A failed proof exits nonzero even if another proof succeeded. A trusted replay with no proofs exits nonzero. To gate a particular investigation use `propolis verify PATH --trust --require-resolved UUID`. This requires fresh, unconditional resolution of the original objective. Other failed attempts remain in the report. Check the translation of prose by hand. Receipts record the compiler executable and manifest hashes. External packages, the installation and LEAN_PATH contents are trusted inputs whose freshness is unverified. Verification never updates the original. Recheck in the restored project to establish local evidence.
+For trusted projects, run `propolis verify PATH --trust`. Lake and Lean run in a temporary copy with your account's privileges and may download dependencies. Verification checks every saved proof and the attached publication inventories. To rebuild a specific edition, pass its publication directory. The original stays untouched.
+
+- Results include the saved `revision` and direct material `inputPins`. Editorial revisions can share a material version. A successful `batchSourceHash` identifies the exact Lean module checked for the group.
+- Stale inputs fail replay. Check the proof explicitly in the workspace and pack again. `freshRuns` counts attempted groups, including retries to isolate diagnostics. An `aborted` message explains an interrupted run. Unchecked proofs receive no verdict.
+- By default, a failed proof or a project with no proofs returns a nonzero exit code. With `propolis verify PATH --trust --require-resolved UUID`, the exit code instead tracks unconditional resolution of that original objective. Other failed attempts remain in the report. An aborted replay always fails.
+
+Receipts record compiler and manifest hashes. The installation, external packages and `LEAN_PATH` are trusted inputs. Verify their freshness separately. Recheck a restored project to establish local evidence.
 
 For troubleshooting, use `propolis doctor --human --project DIR`. Omit `--human` for JSON with findings and recovery actions. The default probe checks executable selection, write access, the existing service, local Lean version and Lake dependencies. Use `--check` for an actual Lean check in a trusted environment.
 
 ## Share a project service
 
-The CLI starts one service per persistent project on demand. Automatic services exit after 30 idle minutes. Clients use a local named pipe on Windows or a Unix domain socket on Linux and macOS. The service opens no network port. If a connection drops during a write, inspect the saved revision before retrying.
+The CLI starts one service per persistent project on demand. Automatic services exit after 30 idle minutes. Clients use a local named pipe on Windows or a Unix domain socket on Linux and macOS. The service opens no network port. Stop the service before moving a project directory. After a timeout or disconnect, check history and jobs before retrying a write. The edit may have committed.
 
 Use a matching client and service. Let active work finish and stop older services with their original executable before switching. Keep pre-v0.5.0 projects with the executable that created them.
 
 Use the same trusted account. The [viewer](../src/desktop/README.md) and `sessions` list projects this installation started or joined, including projects served by another compatible installation. They keep 24 recent paths plus active projects. Each owner registers independently so a damaged recent list cannot block work. Browsing does not start a worker or keep an idle service alive.
 
-On macOS and Linux, run `propolis ui` and keep the terminal open. The [viewer](../src/desktop/README.md) serves the bundled interface on loopback. Keep the launch link private. Archive dialogs on Linux require Zenity or KDialog.
+On macOS and Linux, run `propolis ui` and keep the terminal open. The [viewer](../src/desktop/README.md) serves the bundled interface on loopback. Keep the launch link private. Opening it in another tab transfers control to that tab. Reload to reconnect. Check the destination before retrying a transfer. Archive dialogs on Linux require Zenity or KDialog.
 
 On Windows x64, the first successful agent request that identifies an investigation opens one shared viewer per sign-in. If startup fails before the viewer is ready, another request can retry after a minute. Closing it suppresses future automatic launches until the next sign-in. Set `PROPOLIS_NO_UI=1` to keep a particular run headless. Explicit launches and offscreen captures remain available.
 
 - Windows desktop clients and isolated shells share `.propolis/sessions` inside the project. Propolis creates this directory with a protected access list for the current user and checks it before use. It refuses redirected or broadly accessible session directories. The project list lives in a private `.propolis-sessions` folder beside the executable when writable. Otherwise it uses the profile's temporary session directory. If clients cannot share the list, use `propolis ui --project DIR` to connect directly.
 - Linux and macOS clients use `propolis-<uid>` under `$XDG_RUNTIME_DIR` or the temporary directory if unset.
 
-For a separate set of sessions, set `PROPOLIS_WORKSPACE_SESSION_DIR` to a private absolute local directory outside the project (mode `0700` on Unix). Use that same setting for the agent, viewer and updater. Each override isolates both discovery and communication. Updating or rolling back the same executable still requires all its project services to stop, including those using another directory.
+To isolate sessions, point `PROPOLIS_WORKSPACE_SESSION_DIR` at a new absolute local path outside the project. Existing directories must be private to your account (protected owner-only permissions on Windows, mode `0700` on Unix). Use that same setting for the agent, viewer and updater. Each override isolates both discovery and communication. Updating or rolling back the same executable still requires all its project services to stop, including those using another directory.
 
 - When Windows ties child processes to the launching command, that client waits for other in-flight calls to finish before it exits. For detached jobs (`wait:false`) or work that needs to outlive the shell, run `propolis serve --project DIR` in a persistent terminal.
 - Once the service has started, check `serviceRunning` with `propolis doctor --project DIR` from each client. If the project is locked but the service is unreachable, compare paths and permissions with the original session. Changing the session directory cannot create a second owner.
@@ -83,6 +89,8 @@ For a separate set of sessions, set `PROPOLIS_WORKSPACE_SESSION_DIR` to a privat
 For the [Rust library](../src/lib.rs), use `Workspace` to own the project or `transport::Client` to join a service. Supply a trusted CLI path to `Client::with_autostart` to enable automatic startup.
 
 ## Work on a conjecture
+
+Check each `agent` reply for `"status":"error"`. A failed request leaves the stream open, so a successful process exit alone cannot confirm that every request succeeded.
 
 A title on `agent` produces one initial reply before the first request. On a stream started without a title, send `{"op":"open","objective":"Title"}` to create or resume by title. Initial `content`, Lean `formal` and `modules` are optional. Share the returned `root`. In a project with multiple investigations, set `--root ROOT` on the client or include `root` on subsequent requests. With a root already selected, send `{}` to resume. An explicit `root` or `open` with an `objective` overrides `--root` for that request only.
 
@@ -140,18 +148,22 @@ Keep one `propolis agent` or MCP process open for a sequence of requests. Follow
 
 Give each contributor a distinct `--agent NAME`. Live reads and writes can show recent `team` entries with a `readRequest` for each saved revision. For the full list of saved records, follow `browseRequest` from context. Use the IDs Propolis returns.
 
-To wait for new work, send the returned `eventsRequest`. It waits up to ten seconds for an edit or job update anywhere in the investigation. Follow the event feed's `nextRequest` to continue from the last event, even after an empty reply. Set `waitMs` to `0` for an immediate reply. Record events link to the saved revision and job events link to the exact run or check. A context refresh with `since` summarizes changes and offers `eventsRequest` from that same starting cursor for the full log. Use it when `changesTruncated` is true.
+To wait for new work, send the returned `eventsRequest`. It waits up to ten seconds for an edit or job update anywhere in the investigation. Follow the event feed's `nextRequest` to continue from the last event, even after an empty reply. Set `waitMs` to `0` for an immediate reply. Record events link to the saved revision and job events link to the exact run or check. A context refresh with `since` summarizes changes and offers `eventsRequest` from that same starting cursor for the full log. When `changesTruncated` is true, follow `eventsRequest` to recover omitted edits before advancing the cursor.
 
 ## Run an experiment
 
-Check `doctor` for Python, JavaScript, Rust, shell, SymPy, Sage, PARI/GP and Z3. Install only what the investigation needs. Set `PROPOLIS_PYTHON` to choose a Python interpreter. Try an inline program with `{"op":"run","scratch":true,"python":"print(1**2 > 1)"}`.
+Check `doctor` for Python, JavaScript, Rust, shell, SymPy, Sage, PARI/GP and Z3. Install only what the investigation needs. Set `PROPOLIS_PYTHON` before starting the service to select a Python interpreter. A bare name uses `PATH`. Relative paths resolve from the service's launch directory. Try an inline program with `{"op":"run","scratch":true,"python":"print(1**2 > 1)"}`.
 
-To keep a reproducible test case, save its program, scope and a non-null JSON `witness` of at most 4,096 encoded bytes. Put the tested statement first in `inputs`. The program receives a JSON array on stdin. The first snapshot includes `witness` and `testScope`. PARI/GP and Z3 take self-contained source only, so choose a different runtime for tests that read inputs.
+To keep a reproducible test case, save its program, scope and a non-null JSON `witness` of at most 4,096 encoded bytes and 122 nested containers. Put the tested statement first in `inputs`. The program receives a JSON array on stdin. The first snapshot includes `witness` and `testScope`. PARI/GP and Z3 take self-contained source only.
+
+Test cases appear under experiments. Add `"tag":"counterexample"` only when the case contradicts the statement.
+
+Propolis preserves large integers and decimal digits supplied in JSON. Use an exact parser at both ends when precision matters, such as `json.load(sys.stdin, parse_float=decimal.Decimal)` in Python. A client can round numbers before sending them. For invalid UTF-8 in program output, the receipt includes a warning and replaces malformed bytes with `?`.
 
 ```jsonl
 {"op":"open","objective":"When does squaring increase a natural number?"}
 {"op":"write","title":"Strict increase","formal":"∀ n : Nat, n < n ^ 2"}
-{"op":"run","inputs":["@1"],"scope":"Check the boundary n = 1","witness":{"n":1},"python":"import json, sys\ns = json.load(sys.stdin)[0]\nn = s['witness']['n']\nprint(s['formal'], n, n**2)"}
+{"op":"run","inputs":["@1"],"scope":"Check the boundary n = 1","tag":"counterexample","witness":{"n":1},"python":"import json, sys\ns = json.load(sys.stdin)[0]\nn = s['witness']['n']\nprint(s['formal'], n, n**2)"}
 {"op":"write","id":"@1","revision":1,"formal":"∀ n : Nat, 2 ≤ n → n < n ^ 2"}
 {"op":"run","id":"@2","revision":1,"against":2}
 ```
@@ -159,6 +171,8 @@ To keep a reproducible test case, save its program, scope and a non-null JSON `w
 These lines assume a fresh investigation. The final request creates a new program using revision 2 of the original statement. Check whether the witness still applies. Here the values are still equal, but the revised hypothesis excludes 1. Experiments supply evidence and never establish a formal verdict.
 
 ## Verify a result
+
+If a live read reports `environmentWarning`, Propolis could not check the Lean environment. The viewer shows the cause and withholds current proof status. Correct the reported problem and read again. If the environment changed, recheck the proof.
 
 After changing a helper's tactics, check or finalize the **consumer**. For example, if `@7` uses `@6` which uses `@2`, write the new body of `@2` and send `{"op":"check","id":"@7","revision":1}` with the current revision. Propolis refreshes the inherited helper pins on that path and checks the assembled source in one job. No intermediate checks are needed.
 
@@ -204,7 +218,7 @@ propolis finalize '@1' --project DIR
 
 Add `--root UUID` when the project has multiple investigations. The command selects the current revision and waits for certification. Use `--revision 1` to require a particular revision. For a large proof, `--timeout-ms` sets the Lean execution limit.
 
-For a [publication package](#publish-a-paper), add the manuscript ID as `paper` to the saved proof's `finishRequest`. For Lean alone, send it unchanged.
+For a [publication package](#publish-a-paper), add the manuscript ID as `paper` to the saved proof's `finishRequest`. For Lean alone, send it unchanged. If the proof is already certified or a paper build failed, send `finalize` directly with the current proof ID and revision.
 
 ```jsonl
 {"op":"finalize","id":"@1","revision":1}
@@ -230,7 +244,7 @@ propolis finalize '@3' --paper '@4' --project DIR
 propolis finalize '@3' --paper '@4' --format palomar --metadata metadata.json --project DIR
 ```
 
-The first ID selects the proof, the second selects the manuscript. Add `--paper-revision N` to require a specific revision. JSON and MCP calls use the same fields, with metadata supplied inline.
+The first ID selects the proof, the second selects the manuscript. A plain document needs no links. If you use `proves` or `refutes`, the claim must match the proof's target, version and direction, with no additional `requires` premises. Add `--paper-revision N` to require a specific revision. JSON and MCP calls use the same fields, with metadata supplied inline.
 
 ```json
 {"op":"finalize","id":"@3","paper":"@4","paperRevision":1,"metadata":{"authors":["Example Author"]}}
@@ -267,7 +281,9 @@ The root contains `Challenge.lean` (statement with a placeholder), `Solution.lea
 
 After 60 seconds without a Lean job the service releases its idle compiler. The next Lean request starts it again. Saved work and verification status remain available in the same service.
 
-Runs and checks wait up to 30 seconds by default. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself. Interactive checks give Lean up to 120 seconds each for startup, elaboration and fresh replay. Independent `verify --trust` runs share a ten-minute budget across preparation, startup and all replay groups. An explicit `timeoutMs` sets a single ceiling across those stages, excluding queue time. On timeout inspect the reported stage. Retry with a larger `timeoutMs` or `finalize --timeout-ms` if needed. `finalize` waits for completion and takes no `waitMs`.
+Runs and checks wait up to 30 seconds by default. A completed Lean check reports the inputs verified at completion. Later reads and certification observe the project again. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself. Interactive checks give Lean up to 120 seconds each for startup, elaboration and fresh replay. Independent `verify --trust` runs share a ten-minute budget across preparation, startup and all replay groups. An explicit `timeoutMs` limits all stages of a Lean job together, excluding queue time. On timeout inspect the reported stage. Retry with a larger `timeoutMs` or `finalize --timeout-ms` if needed.
+
+`finalize` waits for certification and takes no `waitMs`. It allows one hour plus any explicit Lean timeout (up to 24 hours) before reporting a pending job. Packaging has a separate ten-minute budget.
 
 - If the job is active, keep sending the returned `next` request until it finishes. Resubmitting the original request can duplicate work.
 - Immediate and deferred results use the same bounded format for saved work and scratch trials. Follow `pageRequest` for more output. Use `{"op":"job","root":"ROOT","job":"JOB","detail":true}` for the full request and result or `{"op":"cancel","root":"ROOT","job":"JOB"}` to cancel one job. A mismatched root is rejected. A finished job can still report proof errors.
@@ -283,6 +299,8 @@ Before upgrading, finish outstanding work and back up the project. A database up
 
 The updater verifies the download and its version before contacting any services. It checks the projects in this installation's session directory, then retires idle automatic services. A busy project blocks the switch. Let its work finish and retry. For a foreground `serve`, stop it explicitly after the work finishes. Close older services that predate the project list with their original executable. The next project request starts the updated service. Restart long-lived agents or MCP clients to load the new executable.
 
-Updates refresh existing unmodified Codex and Claude skills. Review the `skills` field for skipped copies. Missing skills stay uninstalled.
+Updates and rollbacks use the target version's guide to refresh unmodified Codex and Claude skills. Review the `skills` field for skipped copies. Missing skills stay uninstalled. When upgrading from v0.5.0, run `propolis setup codex` or `propolis setup claude` once for any skills you already use. The v0.5.0 updater installs its own guide.
 
 `propolis update --rollback` restores the previous executable offline after checking the backup against its receipt. Before stopping idle services, Propolis checks the selected project and each affected service. For a newer database it prepares a sibling project using the highest compatible schema and most recent valid snapshot. The response lists these copies in `recoveredProjects`. Later work stays in the original project. If no usable image exists, the downgrade stops. Unselected inactive projects are outside this check.
+
+On a downgrade both readers must agree on the SHA-256 digest of the complete research history for each selected workspace or recovery copy. Readers from v0.5.1 hash the current layout directly from a read-only database snapshot. For an older layout they migrate only a disposable copy, leaving the recovery image readable by the older executable. The v0.5.0 reader needs temporary space for a full archive. Version, schema and guide probes have 30 seconds each. Each installer call and each candidate workspace check has ten minutes. If the check fails, the installed executable stays in place.

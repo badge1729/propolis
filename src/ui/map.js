@@ -1,7 +1,6 @@
 // Draw actual snapshot references, including historical pins. A pair has
 // one route per validity, even if several relations share the same target.
 import {esc} from './content.js';
-import {organize} from './organization.js';
 
 export function connections({inputs,byId}){
   const links=[],near=new Map([...byId.keys()].map(id=>[id,new Set()]));
@@ -61,23 +60,26 @@ function spreadPorts(scene){
 // The objective has its own row. Short groups pack into the shortest lane.
 // Split large groups into consecutive runs so a long experiment log cannot
 // force the rest of the workspace into a single, very tall column.
-export function workspaceMap(items,root,by,links,viewport){
+export function workspaceMap(groups,links,viewport){
   const scene=canvas();
-  const rows=items.filter(i=>i.id!==root);
-  const columns=Math.min(Math.max(1,rows.length),Math.max(2,Math.min(5,Math.floor((viewport+gap)/244))));
+  // The sidebar has already grouped and ordered the visible documents.
+  const root=groups.find(g=>g.id==='objective')?.rows[0];
+  const count=groups.reduce((n,g)=>n+g.rows.length,0)-(root?1:0);
+  const columns=Math.min(Math.max(1,count),Math.max(2,Math.min(5,Math.floor((viewport+gap)/244))));
   const width=Math.min(254,Math.max(210,Math.floor((viewport-40+gap)/columns)-gap));
   const span=columns*(width+gap)-gap;
   let start=0;
-  if(items.some(i=>i.id===root)){
+  if(root){
     const box=Math.min(392,Math.max(width,span));
-    place(scene,root,(Math.max(box,span)-box)/2,0,box);
-    scene.cards.get(root).objective=true;
+    place(scene,root.id,(Math.max(box,span)-box)/2,0,box);
+    scene.cards.get(root.id).objective=true;
     start=cardHeight+38;
   }
   scene.gutter=start-18;
   const lanes=Array(columns).fill(start);
-  const size=Math.ceil(rows.length/columns);
-  for(const group of organize(rows,by)){
+  const size=Math.ceil(count/columns);
+  for(const group of groups){
+    if(group.id==='objective')continue;
     for(let offset=0;offset<group.rows.length;offset+=size){
       const lane=lanes.indexOf(Math.min(...lanes));
       const x=lane*(width+gap),y=lanes[lane];
@@ -275,10 +277,11 @@ export function route(scene,{from,to,stale,start,end}){
 export function mapWindow(scene,x,y,w,h,zoom,previous){
   if(scene.cards.size+scene.links.length<400)return;
   const left=-x/zoom,top=-y/zoom,width=w/zoom,height=h/zoom;
-  if(previous&&left>=previous.left&&top>=previous.top&&
+  const overview=zoom<.18&&scene.cards.size>400;
+  if(previous&&previous.overview===overview&&left>=previous.left&&top>=previous.top&&
     left+width<=previous.right&&top+height<=previous.bottom&&
     previous.right-previous.left<=4*width&&previous.bottom-previous.top<=4*height)return previous;
-  return {left:left-width/2,top:top-height/2,right:left+1.5*width,bottom:top+1.5*height};
+  return {left:left-width/2,top:top-height/2,right:left+1.5*width,bottom:top+1.5*height,overview};
 }
 
 // Conservative bounds include bends and arrowheads. Both endpoints can be
@@ -292,10 +295,31 @@ function crosses(scene,edge,view){
   return Math.min(a.x,b.x)<=view.right+48&&Math.max(a.x+a.width,b.x+b.width)>=view.left-48;
 }
 
-function wires(scene,selected,view){
+// Keep exact local links. In a dense fan the distant ends share a rail,
+// so draw one representative per visible port direction and link kind.
+function windowLinks(scene,view,visible,selected){
+  if(!view)return scene.links;
+  const links=scene.links.filter(edge=>crosses(scene,edge,view));
+  if(links.length<=300)return links;
+  const rails=new Set();
+  return links.filter(edge=>{
+    const a=scene.cards.get(edge.from),b=scene.cards.get(edge.to);
+    // A selected card stays mounted outside the window. Preserve its exact
+    // connection to a visible card even when other links share the rail.
+    const from=edge.from===selected||visible(a),to=edge.to===selected||visible(b);
+    if(from&&to)return true;
+    const key=JSON.stringify([from&&edge.from,to&&edge.to,Math.sign(a.x-b.x),Math.sign(a.y-b.y),
+      edge.stale,edge.assumption,edge.declared,edge.historical]);
+    if(rails.has(key))return false;
+    rails.add(key);
+    return true;
+  });
+}
+
+function wires(scene,selected,view,visible){
   // A path and its endpoints share a color even when the hovered card
   // differs from the selection. Fixed SVG marker fills cannot follow it.
-  const links=view?scene.links.filter(edge=>crosses(scene,edge,view)):scene.links;
+  const links=windowLinks(scene,view,visible,selected);
   const paths=links.map(edge=>{
     const {path,source:[x,y],tip:[u,v,angle]}=route(scene,edge);
     const active=edge.from===selected||edge.to===selected;
@@ -312,7 +336,7 @@ export function drawMap(scene,selected,card,view,focused){
   const visible=box=>!view||box.x<=view.right&&box.x+box.width>=view.left&&
     box.y<=view.bottom&&box.y+(box.height??35)>=view.top;
   const style=box=>'left:'+box.x+'px;top:'+box.y+'px;width:'+box.width+'px;';
-  const headings=scene.headers.filter(visible).map(group=>{
+  const headings=view?.overview?'':scene.headers.filter(visible).map(group=>{
     const label=group.name+(group.continued?' · continued':'');
     return '<div class="map-heading" style="'+style(group)+'"><span title="'+esc(label)+'">'+esc(label)+
       '</span><small>'+group.count+'</small></div>';
@@ -320,7 +344,7 @@ export function drawMap(scene,selected,card,view,focused){
   const entries=[...scene.cards];
   // Keep both Tab entry points, the glass selection and keyboard focus.
   const mounted=view?entries.filter(([id,box],i)=>!i||i===entries.length-1||
-    id===selected||id===focused||visible(box)):entries;
+    id===selected||id===focused||!view.overview&&visible(box)):entries;
   const cards=mounted.map(([id,box])=>{
     const {html,label}=card(id,box.relation);
     const lens=id===selected?'<span data-slot="selection" aria-hidden="true"></span>':'';
@@ -328,5 +352,13 @@ export function drawMap(scene,selected,card,view,focused){
       'px" data-act="map-select" data-id="'+esc(id)+'" aria-pressed="'+(id===selected)+
       '" aria-label="'+esc(label)+'" title="'+esc(label)+'">'+lens+html+'</button>';
   }).join('');
-  return wires(scene,selected,view)+headings+cards;
+  if(view?.overview){
+    // At Fit, individual labels can be smaller than one pixel. Preserve the
+    // actual layout in a single path until a click or keyboard focus zooms in.
+    const path=entries.filter(([,box])=>visible(box)).map(([,b])=>
+      'M'+b.x+' '+b.y+'h'+b.width+'v'+b.height+'h-'+b.width+'Z').join('');
+    return '<svg class="edges map-overview" aria-hidden="true" width="'+scene.width+'" height="'+scene.height+
+      '"><path fill="#66666c" d="'+path+'"/></svg>'+cards;
+  }
+  return wires(scene,selected,view,visible)+headings+cards;
 }
