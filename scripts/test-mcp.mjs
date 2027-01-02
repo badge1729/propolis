@@ -90,7 +90,8 @@ function verifyHosts() {
 try {
   const archive = resolve(process.argv[3]);
   mkdirSync(bundle);
-  if (windows) execFileSync('tar.exe', ['-xf', archive, '-C', bundle]);
+  // Git Bash's tar treats a Windows drive letter as a remote host.
+  if (windows) execFileSync(join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xf', archive, '-C', bundle]);
   else execFileSync('unzip', ['-q', archive, '-d', bundle]);
   for (const file of ['plugin.json', '.claude-plugin/plugin.json', '.cursor-plugin/plugin.json']) {
     const manifest = read(join(plugin, file));
