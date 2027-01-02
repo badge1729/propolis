@@ -56,7 +56,15 @@ Run these checks against the local build, adding `.exe` on Windows. They use tem
 ```sh
 node scripts/test-release.mjs target/release/propolis
 node scripts/test-install.mjs target/release/propolis
+python3 scripts/package-plugin.py target/release/propolis target/plugin.zip
+node scripts/test-mcp.mjs target/release/propolis target/plugin.zip
 ```
+
+Pass `--lean` to `test-mcp.mjs` with Python and the pinned Lean toolchain installed to exercise experiments, certification and publication across plugin restarts.
+
+Both packaged launch commands run with an empty PATH. Add `--hosts` with Codex and Claude Code on PATH to install the local marketplace in a temporary Codex profile, run the MCP command Codex resolves, and validate the Claude plugin manifest.
+
+Pass `--bench` to the same command to compare CLI and MCP on separate temporary projects with Lean. The fixture resumes work, resolves a conflicting edit, searches for a helper, revises it, checks the dependent proof and publishes Lean with a receipt. Add `--paper` for a standard PDF. The report counts tool calls, recovery calls, discovery bytes and compact JSON reply bytes. Elapsed time includes a fresh client process per request. Compare repeated runs on the same machine. These are protocol measurements, not model token counts.
 
 A manual run of the [release workflow](.github/workflows/release.yml) tests each download and installer on its native architecture, including Intel and Apple Silicon Macs. Publishing requires a push to a `release/vX.Y.Z` branch. The commit must be on `main` and the version must match `Cargo.toml`. If present, `docs/releases/vX.Y.Z.md` supplies the release notes.
 

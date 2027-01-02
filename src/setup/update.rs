@@ -1,5 +1,6 @@
 //! Stage and verify away from the live installation. The same short
 //! activation step serves an online update and an offline rollback.
+use super::managed;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Two hexadecimal SHA-256 digests separated by one space.
 const RECEIPT_BYTES: u64 = 64 + 1 + 64;
 
-fn release(version: &str) -> Result<[u32; 3]> {
+pub(super) fn release(version: &str) -> Result<[u32; 3]> {
     let invalid = || anyhow::anyhow!("Expected a release version such as v0.5.0");
     let mut parts = version.split('.');
     let mut number = || {
@@ -65,7 +66,7 @@ fn installer(dir: &Path, version: &str, resolve: bool) -> Result<String> {
     Ok(stdout.trim().to_owned())
 }
 
-fn version(path: &Path) -> Result<String> {
+pub(super) fn version(path: &Path) -> Result<String> {
     let mut command = Command::new(path);
     command.arg("--version");
     let stdout = propolis::run_update(command, PROBE).context("Cannot read executable version")?;
@@ -132,6 +133,7 @@ struct Activation {
     backup: PathBuf,
     pending: PathBuf,
     incoming: PathBuf,
+    policy: PathBuf,
 }
 
 impl Activation {
@@ -140,7 +142,8 @@ impl Activation {
         let backup = dir.join(".propolis.previous");
         let pending = dir.join(".propolis.rollback.tmp");
         let incoming = dir.join(".propolis.previous.tmp");
-        for file in [&backup, &state, &pending, &incoming] {
+        let policy = dir.join(".propolis-channel.tmp");
+        for file in [&backup, &state, &pending, &incoming, &policy] {
             if let Ok(meta) = file.symlink_metadata() {
                 ensure!(
                     meta.is_file(),
@@ -154,14 +157,18 @@ impl Activation {
             backup,
             pending,
             incoming,
+            policy,
         })
     }
 
-    fn prepare(&self, before: &str, after: &str) -> Result<()> {
+    fn prepare(&self, before: &str, after: &str, channel: &str) -> Result<()> {
         let dir = self
             .pending
             .parent()
             .context("Missing executable directory")?;
+        // Keep the two-hash journal compatible with earlier rollback targets.
+        // Its presence commits the staged policy to the same recovery decision.
+        managed::write_policy(&self.policy, channel)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         write!(file, "{before} {after}")?;
         file.as_file().sync_all()?;
@@ -212,12 +219,57 @@ impl Activation {
             self.receipt.write_all(pair.as_bytes())?;
             self.receipt.sync_all()?;
         }
+        if self.policy.try_exists()? {
+            if active == after {
+                fs::rename(&self.policy, self.policy.with_file_name(managed::CHANNEL))?;
+            } else {
+                fs::remove_file(&self.policy)?;
+            }
+        }
         fs::remove_file(&self.pending)?;
         Ok(active == after)
     }
 }
 
-pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Value> {
+pub(super) fn recover_pending(exe: &Path) -> Result<()> {
+    let dir = exe.parent().context("Missing executable directory")?;
+    if dir.join(".propolis.rollback.tmp").try_exists()? {
+        let mut activation = Activation::lock(dir)?;
+        let _gate = managed::exclusive(dir)?;
+        activation.recover(&digest(exe)?)?;
+    }
+    Ok(())
+}
+
+// Verified installers call this on both initial installation and reuse.
+pub fn configure(channel: &str) -> Result<()> {
+    ensure!(
+        channel == "latest" || channel == VERSION,
+        "Unexpected installation version"
+    );
+    let exe = env::current_exe()?;
+    let dir = exe.parent().context("Missing executable directory")?;
+    let mut activation = Activation::lock(dir)?;
+    let _gate = managed::exclusive(dir)?;
+    if activation.pending.try_exists()? {
+        activation.recover(&digest(&exe)?)?;
+    }
+    managed::track(
+        dir,
+        if channel == "latest" {
+            "latest"
+        } else {
+            "pinned"
+        },
+    )
+}
+
+pub fn update(
+    pin: Option<String>,
+    rollback: bool,
+    project: &Path,
+    automatic: bool,
+) -> Result<Value> {
     let current = env::current_exe()?;
     let dir = current.parent().context("Missing executable directory")?;
     let name = format!("propolis{}", env::consts::EXE_SUFFIX);
@@ -227,14 +279,33 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
     );
     let path = serde_json::to_value(&current)?;
     let skills = |text: &str| env::home_dir().map(|home| super::refresh(&home, text));
-    let unchanged = || json!({"status":"current","version":VERSION,"executable":path,"drained":[],"skills":skills(&super::bundled())});
     let mut activation = Activation::lock(dir)?;
+    let policy = if rollback || !matches!(pin.as_deref(), None | Some("latest")) {
+        "pinned"
+    } else {
+        "latest"
+    };
+    let unchanged = || -> Result<Value> {
+        let _gate = managed::exclusive(dir)?;
+        managed::track(dir, policy)?;
+        Ok(
+            json!({"status":"current","version":VERSION,"executable":path,"drained":[],"skills":(!automatic).then(||skills(&super::bundled()))}),
+        )
+    };
     ensure!(
         version(&current)? == VERSION,
         "The installation changed. Run the new Propolis client."
     );
     let active = digest(&current)?;
-    if activation.recover(&active)? {
+    let recovered_switch = {
+        let _gate = managed::exclusive(dir)?;
+        let recovered = activation.recover(&active)?;
+        if automatic && !recovered {
+            managed::claim(dir)?;
+        }
+        recovered
+    };
+    if recovered_switch {
         // A retry of --rollback would immediately switch back. Even a
         // default update could undo an offline downgrade by fetching latest.
         return Ok(json!({
@@ -243,6 +314,7 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
             "hint":"Finished the interrupted switch. No additional update or rollback was performed. Repeat the command only if you intend another change."
         }));
     }
+
     let stage = tempfile::tempdir_in(dir)?;
     let staged = stage.path().join(&name);
     let next = if rollback {
@@ -260,13 +332,16 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
             None | Some("latest") => {
                 let latest = installer(stage.path(), "latest", true)?;
                 if release(&latest)? <= release(VERSION)? {
-                    return Ok(unchanged());
+                    return unchanged();
                 }
                 latest
             }
             Some(pin) => pin.strip_prefix('v').unwrap_or(pin).into(),
         };
         check_destination(&target)?;
+        if target == VERSION {
+            return unchanged();
+        }
         installer(stage.path(), &target, false)?;
         ensure!(
             version(&staged)? == target,
@@ -276,7 +351,7 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
     };
     let hash = digest(&staged)?;
     if hash == active {
-        return Ok(unchanged());
+        return unchanged();
     }
 
     let downgrade = release(&next)? < release(VERSION)?;
@@ -309,6 +384,7 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
         Ok(())
     };
     preflight(project)?;
+    let _gate = managed::exclusive(dir)?;
     let mut guard = propolis::transport::prepare_update(&current, preflight)?;
     ensure!(
         digest(&current)? == active,
@@ -324,9 +400,11 @@ pub fn update(pin: Option<String>, rollback: bool, project: &Path) -> Result<Val
                 .with_context(|| format!("Cannot switch to Propolis {next} for {}. Keep the current version or install separately", dir.display()))?;
         }
     }
-    activation.prepare(&active, &hash)?;
-    replace(&current, &staged, &activation.incoming)
-        .context("Replacing the Propolis executable")?;
+    activation.prepare(&active, &hash, policy)?;
+    if let Err(err) = replace(&current, &staged, &activation.incoming) {
+        activation.recover(&digest(&current)?)?;
+        return Err(err).context("Replacing the Propolis executable");
+    }
     let drained = guard.activated();
     let recovered: Vec<_> = recovered
         .into_iter()
@@ -432,25 +510,28 @@ mod tests {
         fs::write(&switch.backup, "prior")?;
         write!(switch.receipt, "{} {active}", digest(&switch.backup)?)?;
 
+        managed::track(dir, "latest")?;
         // A failed rename must not destroy the prior rollback.
-        switch.prepare(&active, &next)?;
+        switch.prepare(&active, &next, "pinned")?;
         fs::copy(&current, &switch.incoming)?;
         drop(switch);
         let mut switch = Activation::lock(dir)?;
         assert!(!switch.recover(&active)?);
+        assert_eq!(fs::read_to_string(dir.join(managed::CHANNEL))?, "latest");
         restore(&switch.backup, &restored, &mut switch.receipt, &active)?;
         assert_eq!(fs::read_to_string(&restored)?, "prior");
 
         // Recover after replacement, including a second interruption while
         // saving the receipt after the backup had already been promoted.
-        switch.prepare(&active, &next)?;
+        switch.prepare(&active, &next, "pinned")?;
         replace(&current, &candidate, &switch.incoming)?;
         drop(switch);
         let mut switch = Activation::lock(dir)?;
         assert!(switch.recover(&digest(&current)?)?);
+        assert_eq!(fs::read_to_string(dir.join(managed::CHANNEL))?, "pinned");
         restore(&switch.backup, &restored, &mut switch.receipt, &next)?;
         assert_eq!(fs::read_to_string(&restored)?, "active");
-        switch.prepare(&active, &next)?;
+        switch.prepare(&active, &next, "pinned")?;
         switch.receipt.set_len(10)?;
         drop(switch);
         let mut switch = Activation::lock(dir)?;

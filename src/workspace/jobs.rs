@@ -418,16 +418,13 @@ fn unrelated_work_cannot_renew_an_idle_compiler() {
 // Apply the record reader's budget and field pagination to job receipts too.
 pub(super) fn render_job(mut job: Job, q: &Query) -> Result<Value> {
     let receipt = q.op == Op::Job;
-    let next = job
-        .status
-        .active()
-        .then(|| reading::next_job(&job.root, &job.id, q));
     if receipt && q.detail && q.field.is_none() {
-        let mut reply = serde_json::to_value(job)?;
-        if let Some(next) = next {
-            reply["next"] = next;
-        }
-        return Ok(reply);
+        let reply = serde_json::to_value(&job)?;
+        return Ok(if job.status.active() {
+            reading::pending(reply, &job.root, &job.id, job.status, q)
+        } else {
+            reply
+        });
     }
     let mut row = if receipt {
         let mut row = json!({"root":job.root,"id":job.id,"subject":job.subject,
@@ -441,9 +438,8 @@ pub(super) fn render_job(mut job: Job, q: &Query) -> Result<Value> {
         json!({"root":job.root,"scratch":true,"job":{"id":job.id,"status":job.status},
             "status":job.outcome.map_or_else(||json!("pending"), |v|json!(v))})
     };
-    if let Some(next) = next {
-        row["next"] = next;
-        return Ok(row);
+    if job.status.active() {
+        return Ok(reading::pending(row, &job.root, &job.id, job.status, q));
     }
     let mut result = job.take_result()?.into_wire();
     let job = job.attempt;
@@ -488,47 +484,25 @@ impl Workspace {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value> {
         let id = q.job.as_deref().context("Provide job")?;
-        let job = self.wait(q.root.as_deref(), id, timeout, q.detail, cancelled)?;
-        render_job(job, q)
-    }
-    pub(super) fn wait(
-        &self,
-        root: Option<&str>,
-        id: &str,
-        timeout: Option<u64>,
-        full: bool,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Job> {
-        let start = Instant::now();
-        let timeout = Duration::from_millis(timeout.unwrap_or(crate::JOB_WAIT_MS));
-        let mut s = self.shared.lock();
-        loop {
-            ensure!(!cancelled(), "Call cancelled");
-            let job = s.scoped_job(root, id)?;
-            if job.status == Phase::Queued
-                && start.elapsed() >= Duration::from_secs(2)
-                && let Some(error) = s.queue_errors.get(&job.lane)
-            {
-                anyhow::bail!("{error}. Job {id} remains queued. Check storage before retrying.");
-            }
-            if !job.status.active() || s.stopping || start.elapsed() >= timeout {
-                return s.db.receipt(job, full);
-            }
-            // Cap each sleep to avoid overflowing the platform's native
-            // wait interval for very large caller-supplied timeouts.
-            let delay = timeout
-                .saturating_sub(start.elapsed())
-                .min(Duration::from_millis(250));
-            s = self
-                .shared
-                .ready
-                .wait_timeout(s, delay)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+        if id.starts_with("publication:") {
+            return self.shared.publication_reply(q, id, timeout, cancelled);
         }
+        let job = self
+            .shared
+            .wait(q.root.as_deref(), id, timeout, q.detail, cancelled)?;
+        render_job(job, q)
     }
     pub(super) fn cancel(&self, root: Option<&str>, id: &str) -> Result<Value> {
         let s = self.shared.lock();
+        if id.starts_with("publication:") {
+            let task = s.publication(root, id)?;
+            if let Some(answer) = task.answer()? {
+                return Ok(answer);
+            }
+            s.running[id].store(true, Ordering::Release);
+            self.shared.ready.notify_all();
+            return Ok(json!({"job":id,"cancelling":true}));
+        }
         let mut j = s.scoped_job(root, id)?;
         let cancelling = if let Some(flag) = s.running.get(id) {
             flag.store(true, Ordering::Release);
@@ -553,7 +527,7 @@ impl Workspace {
         env: &str,
         agent: &str,
         plan: &impl Planned,
-    ) -> Result<String> {
+    ) -> Result<(String, Phase)> {
         let db = &state.db;
         let Submission {
             scratch,
@@ -596,7 +570,7 @@ impl Workspace {
                 "Job {} is already active",
                 key.id
             );
-            return Ok(key.id.to_owned());
+            return Ok((key.id.to_owned(), key.status));
         }
         let id = Uuid::new_v4().to_string();
         let submitted = now();
@@ -658,6 +632,57 @@ impl Workspace {
             );
         }
         db.submit(&mut job, plan)?;
-        Ok(id)
+        Ok((id, job.status))
+    }
+}
+
+impl Shared {
+    pub(super) fn wait_for<T>(
+        &self,
+        timeout: Option<u64>,
+        cancelled: &dyn Fn() -> bool,
+        mut poll: impl FnMut(&State, Duration, bool) -> Result<Option<T>>,
+    ) -> Result<T> {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(timeout.unwrap_or(crate::JOB_WAIT_MS));
+        let mut state = self.lock();
+        loop {
+            ensure!(!cancelled(), "Call cancelled");
+            let elapsed = start.elapsed();
+            if let Some(reply) = poll(&state, elapsed, state.stopping || elapsed >= timeout)? {
+                return Ok(reply);
+            }
+            let delay = timeout
+                .saturating_sub(elapsed)
+                .min(Duration::from_millis(250));
+            state = self
+                .ready
+                .wait_timeout(state, delay)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    pub(super) fn wait(
+        &self,
+        root: Option<&str>,
+        id: &str,
+        timeout: Option<u64>,
+        full: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Job> {
+        self.wait_for(timeout, cancelled, |s, elapsed, expired| {
+            let job = s.scoped_job(root, id)?;
+            if job.status == Phase::Queued
+                && elapsed >= Duration::from_secs(2)
+                && let Some(error) = s.queue_errors.get(&job.lane)
+            {
+                anyhow::bail!("Cannot dequeue job {id}: {error}. Check storage before retrying.");
+            }
+            if expired || !job.status.active() {
+                return s.db.receipt(job, full).map(Some);
+            }
+            Ok(None)
+        })
     }
 }

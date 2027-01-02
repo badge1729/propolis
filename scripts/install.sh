@@ -27,6 +27,7 @@ esac
 asset=propolis-$os-$arch
 releases=https://github.com/badge1729/propolis/releases
 fetch() { curl -q -fsSL --proto '=https' --max-time 180 --retry 2 "$@"; }
+channel=${version#v}
 if [ "$version" = latest ]; then
     location=$(fetch --head -o /dev/null -w '%{url_effective}' "$releases/latest")
     version=${location##*/}
@@ -68,7 +69,12 @@ else
     fetch -o "$staged" "$url/$asset"
     [ "$(checksum "$staged")" = "$expected" ] || fail "SHA-256 mismatch for $asset. Installation cancelled."
     chmod 755 "$staged"
+    [ "$("$staged" --version)" = "propolis $version" ] || fail "Expected Propolis $version. Installation cancelled."
     # Link by basename so a concurrent directory named propolis cannot become the destination.
     ln "$staged" "$directory/" || fail "Cannot install at $exe. Check for a concurrent installation."
 fi
+case "$version" in
+    0.5.0|0.5.1) ;;
+    *) "$exe" install-channel "$channel" >/dev/null ;;
+esac
 printf '%s\n' "$exe"

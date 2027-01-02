@@ -1,0 +1,13 @@
+{
+  "name": "propolis",
+  "version": "0.5.2",
+  "description": "A mathematical workspace for agents to investigate conjectures, check Lean proofs and publish results.",
+  "author": {
+    "name": "badge1729",
+    "url": "https://github.com/badge1729/propolis"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/badge1729/propolis",
+  "mcpServers": "./.mcp.json",
+  "logo": "./mark.svg"
+}

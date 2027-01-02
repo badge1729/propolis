@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "propolis": {
+      "type": "stdio",
+      "command": "propolis",
+      "args": ["mcp"],
+      "env": { "PROPOLIS_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}" }
+    }
+  }
+}

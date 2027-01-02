@@ -27,9 +27,10 @@ impl Workspace {
     // can release its writer while the reader loads records and observes Lean.
     fn snapshot<T>(
         &self,
+        q: &Query,
         cancelled: &dyn Fn() -> bool,
         read: impl FnOnce(&Store, model::Live<'_>) -> Result<T>,
-        render: impl FnOnce(T) -> Result<Value>,
+        render: impl FnOnce(T, &Query) -> Result<Value>,
     ) -> Result<Value> {
         let shared = &self.shared;
         let env = std::cell::OnceCell::new();
@@ -54,14 +55,9 @@ impl Workspace {
             drop(state);
             value
         };
-        let mut reply = render(value)?;
-        if let Some(Err(error)) = env.into_inner() {
-            ensure!(!cancelled(), "Call cancelled");
-            if reply["unchanged"] != true {
-                reply["environmentWarning"] = error.into();
-            }
-        }
-        Ok(reply)
+        ensure!(!cancelled(), "Call cancelled");
+        let warning = env.into_inner().and_then(Result::err);
+        reading::render(q, warning, |query| render(value, query))
     }
 
     pub(super) fn query(&self, mut q: Query, cancelled: &dyn Fn() -> bool) -> Result<Value> {
@@ -103,15 +99,17 @@ impl Workspace {
                 drop(state);
                 let env = shared.fingerprint(cancelled)?;
                 return self.snapshot(
+                    &q,
                     cancelled,
                     |db, live| db.export(root, &q, live.epoch, &env),
-                    Ok,
+                    |reply, _| Ok(reply),
                 );
             }
             _ => {}
         }
         drop(state);
         self.snapshot(
+            &q,
             cancelled,
             |db, live| {
                 let events = match op {
@@ -164,7 +162,7 @@ impl Workspace {
                     guard,
                 })
             },
-            |view| match view {
+            |view, query| match view {
                 View::Ready(reply) => Ok(reply),
                 View::Rows {
                     rows,
@@ -172,7 +170,7 @@ impl Workspace {
                     scope,
                     guard,
                 } => {
-                    let mut reply = views::query_in_scope(&q, &rows, &events, scope)?;
+                    let mut reply = views::query_in_scope(query, &rows, &events, scope)?;
                     if let Some(tag) = guard {
                         reply["pageGuard"] = tag.into();
                     }
@@ -210,6 +208,7 @@ impl Workspace {
             return finish(search);
         }
         self.snapshot(
+            &q,
             cancelled,
             |db, live| {
                 if let Some(root) = &q.root {
@@ -223,7 +222,7 @@ impl Workspace {
                 }
                 Ok(search)
             },
-            finish,
+            |search, _| finish(search),
         )
     }
 
@@ -246,7 +245,7 @@ impl Workspace {
                     .into_iter()
                     .map(|event| {
                         let mut wire = json!(event);
-                        wire["readRequest"] = event.read_request();
+                        wire["readRequest"] = q.route.request(event.read_request());
                         wire
                     })
                     .collect::<Vec<_>>();
@@ -275,12 +274,13 @@ impl Workspace {
     ) -> Result<Value> {
         let id = q.id()?;
         self.snapshot(
+            q,
             cancelled,
             |db, live| {
                 let row = db.read_selected(root, id, q, (!q.review).then_some(live))?;
                 Ok((row, db.activity(root, q)))
             },
-            |(row, activity)| reading::record_reply(row, q, &activity),
+            |(row, activity), query| reading::record_reply(row, query, &activity),
         )
     }
 }
@@ -309,15 +309,14 @@ impl Store {
         session: Option<model::Live<'_>>,
     ) -> Result<Value> {
         let mut row = if let Some(rev) = q.revision
-            && rev
-                != self
-                    .head_revision(root, id)
-                    .map_err(|_| reading::missing(root, id))?
+            && rev != self.head_revision(root, id)?
         {
             self.historical(root, id, rev, q)?
         } else {
             let graph = Graph::new(self.focused(root, id)?);
-            let record = graph.get(id).map_err(|_| reading::missing(root, id))?;
+            let record = graph
+                .get(id)
+                .map_err(|_| crate::Failure::missing(root, id))?;
             let view = graph.subject_row(self, session, record, None)?;
             let mut current = view.render(record)?;
             if let Some(job) = q.job.as_deref()
@@ -494,7 +493,7 @@ fn publication_follows_the_requested_certificate_through_an_overlapping_check() 
             "env",
             "agent",
             &json!({"mode":mode,"target":"True","draft":proof.content,"name":proof.lean_name(),"objective":"proves"}),
-        )
+        ).map(|(id, _)| id)
     };
     let id = enqueue("certify")?;
     let mut job = db.job_summary(&id)?;

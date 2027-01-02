@@ -650,8 +650,10 @@ fn follow_a_busy_investigation_by_cursor_instead_of_guessing_the_next_id() -> Re
     let opened =
         w.handle(json!({"op":"open","objective":"Odd squares","content":"x".repeat(900)}))?;
     let root = &opened["root"];
-    assert_eq!(opened["eventsRequest"]["since"], opened["cursor"]);
-    assert_eq!(opened["browseRequest"]["op"], "search");
+    assert!(opened.get("eventsRequest").is_none() && opened.get("browseRequest").is_none());
+    let detailed = w.handle(json!({"root":root,"detail":true,"since":opened["cursor"]}))?;
+    assert_eq!(detailed["eventsRequest"]["since"], opened["cursor"]);
+    assert_eq!(detailed["browseRequest"]["op"], "search");
     let other = w.handle(json!({"op":"open","objective":"Another investigation"}))?;
     let quiet =
         w.handle(json!({"op":"write","root":root,"agent":"ada","content":"Try induction."}))?;
@@ -670,7 +672,9 @@ fn follow_a_busy_investigation_by_cursor_instead_of_guessing_the_next_id() -> Re
         let err = w
             .handle(json!({"op":op,"root":root,"id":"@40"}))
             .unwrap_err();
-        assert!(err.to_string().contains(&busy["browseRequest"].to_string()));
+        let recovery = propolis::diagnostic(err);
+        assert_eq!(recovery["code"], "unknown_record");
+        assert_eq!(recovery["next"], busy["browseRequest"]);
     }
     assert_eq!(
         w.handle(busy["browseRequest"].clone())?["hits"][0]["id"],

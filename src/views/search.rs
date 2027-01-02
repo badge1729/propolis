@@ -489,7 +489,13 @@ impl<'a> Search<'a> {
             if hit["kind"] == "file" {
                 continue;
             }
-            hit["readRequest"] = read_request(&hit["root"], hit);
+            hit["readRequest"] = q.route.request(read_request(&hit["root"], hit));
+            if let Some(request) = hit
+                .get_mut("targetInput")
+                .and_then(|pin| pin.get_mut("readRequest"))
+            {
+                *request = q.route.request(request.take());
+            }
         }
         reply
     }

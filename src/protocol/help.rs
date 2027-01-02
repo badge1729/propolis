@@ -1,5 +1,5 @@
 //! Agent-facing discovery and the end-to-end doctor exercise.
-use super::{Op, PRIMARY, SPECS};
+use super::{COMPACT, Op, PRIMARY, primary_ops};
 use crate::{Workspace, model::PRIMITIVES};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -8,26 +8,18 @@ use serde_json::{Value, json};
 /// before using advanced fields such as explicit dependency links.
 pub fn schema() -> Value {
     let mut properties = json!({
-        "op":{"type":"string","default":"context","examples":PRIMARY}
+        "op":{"type":"string","default":"context","examples":primary_ops()}
     });
-    for (op, fields) in [
-        (Op::Open, "objective distinct"),
-        (
-            Op::Context,
-            "root agent area id budget detail review offset limit pageGuard",
-        ),
-        (Op::Schema, "for"),
-        (Op::Search, "query mathlib"),
-        (
-            Op::Write,
-            "title kind content uses requires related inputs formal proves refutes lean name revision append",
-        ),
-        (Op::Run, "python scratch"),
-        (Op::Check, "certify compareTo"),
-        (Op::Finalize, "paper"),
-    ] {
-        for key in fields.split_whitespace() {
-            properties[key] = SPECS[&op]["properties"][key].clone();
+    // The overview is a union. Operation-specific constraints belong to
+    // schema(for), never to whichever operation happens to come first.
+    let fields = properties.as_object_mut().unwrap();
+    for op in PRIMARY.iter().map(|p| p.op).chain([Op::Schema]) {
+        for (key, spec) in COMPACT[&op]["properties"].as_object().unwrap() {
+            let field = fields.entry(key).or_insert_with(|| spec.clone());
+            field
+                .as_object_mut()
+                .unwrap()
+                .retain(|attribute, value| spec.get(attribute) == Some(value));
         }
     }
     json!({
@@ -42,7 +34,7 @@ pub fn schema() -> Value {
 /// The everyday workflow and examples sent by the guide operation.
 pub fn guide() -> Value {
     json!({
-        "operations":PRIMARY,"kinds":PRIMITIVES,
+        "operations":primary_ops(),"kinds":PRIMITIVES,
         "workflow":[
             crate::WORKSPACE_HINT,
             "Run propolis agent \"Question\" --project DIR and read the first reply. To resume, replace the title with --root UUID and send {}. Add --agent NAME for each collaborator. Keep the stream open.",
@@ -51,7 +43,8 @@ pub fn guide() -> Value {
             crate::WRITING_HINT,
             "Edit with write, id and revision. Send changed fields only. Each link field replaces its group. Use pins for dependencies, related for background, requires for assumptions and inputs for program data.",
             "Match formal to the original definitions, assumptions and quantifiers. Keep variants separate. Search kind:proof for helpers, include their pins in uses and call them by name. After tactic edits, recheck the dependent proof directly.",
-            "Save a named Lean proof targeting the root with proves or refutes. Discharge all premises.",
+            super::GOAL,
+            "Target the root with proves or refutes. Report remaining gaps.",
             super::COMPLETION,
             "In memory, certify and export. For Palomar, confirm licensing and attribution, check palomar.supported in propolis doctor --project DIR (tested Lean 4.36.0) and report Comparator status."
         ],

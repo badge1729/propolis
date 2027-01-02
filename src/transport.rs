@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use catalog::{UpdateGuard, live_projects, prepare_update, recent_projects, sessions};
 pub(crate) use input::read_line;
 pub use input::{RequestLine, request_lines};
-pub use mcp::mcp_stdio;
+pub use mcp::{mcp_stdio, mcp_workspaces};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use server::serve;
@@ -213,7 +213,10 @@ fn marker(dir: &Path, project: &Path) -> PathBuf {
 }
 
 // v9 uses framed streams. Never send a request to a filesystem-only owner.
-const WORKSPACE_API: u8 = 9;
+// Bump when a new client can send requests an older service cannot handle.
+// API 10 adds bounded waits and continuation tickets to finalize.
+// API 11 sizes workspace-scoped links before pagination.
+const WORKSPACE_API: u8 = 11;
 
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
@@ -270,6 +273,20 @@ fn locked(path: &Path) -> Result<bool> {
 }
 
 impl Endpoint {
+    // API 9 introduced framed control messages. The owner decides atomically
+    // whether it is idle and releases its lease before acknowledging a drain.
+    fn can_drain(&self) -> bool {
+        self.auto && matches!(self.api, 9..=WORKSPACE_API)
+    }
+
+    fn require_current(&self) -> Result<()> {
+        ensure!(
+            self.api == WORKSPACE_API,
+            "The running Propolis service uses a different workspace API. Stop it with the matching executable before upgrading."
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn lock_id(meta: fs::Metadata) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
@@ -325,10 +342,7 @@ fn discover(dir: &Path, project: &Path) -> Result<Option<PathBuf>> {
     let Some((endpoint, inbox)) = leased(dir, project)? else {
         return Ok(None);
     };
-    ensure!(
-        endpoint.api == WORKSPACE_API,
-        "The running Propolis service uses a different workspace API. Stop it with the matching executable before upgrading."
-    );
+    endpoint.require_current()?;
     Ok(Some(inbox))
 }
 
@@ -357,7 +371,9 @@ fn lock_for(file: &fs::File, timeout: Duration) -> io::Result<()> {
 
 fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) -> Result<PathBuf> {
     let dir = registry(project, false).context("Opening the private session registry")?;
-    if let Some(inbox) = discover(&dir, project)? {
+    if let Some((owner, inbox)) = leased(&dir, project)?
+        && owner.api == WORKSPACE_API
+    {
         return Ok(inbox);
     }
     // Only a new owner must publish its executable in the JSON registration.
@@ -369,8 +385,17 @@ fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) ->
     // this lock even when a client is killed during startup.
     let lock = lockfile(project, "start.lock")?;
     lock_for(&lock, STARTUP).context("Waiting for another client to start Propolis")?;
-    if let Some(inbox) = discover(&dir, project)? {
-        return Ok(inbox);
+    let _starting = catalog::starting(executable)?;
+    if let Some((owner, inbox)) = leased(&dir, project)? {
+        if owner.api == WORKSPACE_API {
+            return Ok(inbox);
+        }
+        if !owner.can_drain() {
+            owner.require_current()?;
+        }
+        catalog::update_service(&inbox, "drain").context(
+            "Cannot upgrade the running project service. Let active work finish and retry",
+        )?;
     }
     // An older service may own the project without a compatible marker.
     // Check its lock only under the startup lock, never during publication.
@@ -378,8 +403,6 @@ fn autostart(project: &Path, executable: &Path, launched: impl FnOnce(&Path)) ->
         !locked(&project.join(".propolis/service.lock"))?,
         "This workspace already has an owner. Use the same private session directory and Propolis version as that process."
     );
-    // Do not let an update replace the image between spawn and publication.
-    let _starting = catalog::starting(executable)?;
     let mut command = Command::new(program);
     command
         .arg("serve")
@@ -524,10 +547,15 @@ impl Client {
     }
 
     pub fn call(&self, q: Value) -> Result<Value> {
-        self.call_observed(q, || false)
+        self.call_observed(q, Default::default(), || false)
     }
 
-    fn call_observed(&self, mut q: Value, cancelled: impl Fn() -> bool) -> Result<Value> {
+    fn call_observed(
+        &self,
+        mut q: Value,
+        route: crate::protocol::Route,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value> {
         ensure!(!cancelled(), "Call cancelled before dispatch");
         // Opening by title overrides the default for this call only.
         let default_root = self
@@ -544,7 +572,7 @@ impl Client {
             args.entry("root").or_insert_with(|| json!(root));
         }
         match &self.workspace {
-            Some(workspace) => workspace.handle_observed(q, cancelled),
+            Some(workspace) => workspace.handle_observed(q, route, cancelled),
             None => {
                 let inbox = match &self.launcher {
                     Some(executable) => autostart(&self.project, executable, |_inbox| {
@@ -553,7 +581,11 @@ impl Client {
                     })?,
                     None => connect(&self.project)?,
                 };
-                let reply = exchange(&inbox, packet(q), None, cancelled)?;
+                let mut envelope = packet(q);
+                if route.0.is_some() {
+                    envelope["route"] = json!(route);
+                }
+                let reply = exchange(&inbox, envelope, None, cancelled)?;
                 if let Some(exe) = &self.launcher
                     && !self.remembered.swap(true, Ordering::Relaxed)
                     && catalog::remember(exe, &self.project).is_err()

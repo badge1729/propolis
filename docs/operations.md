@@ -144,9 +144,11 @@ Exact matches resume. If only capitalization, spacing or a trailing question mar
 
 ## Follow teammates
 
+A stale edit returns `code: "revision_conflict"` and a `next` request pinned to the newer revision. Read it and reconcile the changes before submitting a new edit. Propolis never retries a conflicting edit automatically.
+
 Keep one `propolis agent` or MCP process open for a sequence of requests. Follow `proofsRequest` or send `{"op":"search","kind":"proof"}` to browse declarations with checked proofs first. Add `query` to find a theorem by name or type. Each signature comes from the target and ordered premises. For long types follow the detailed `readRequest`. A draft signature helps other agents coordinate. To reuse a checked theorem, include the returned `pin` in `uses` and call its `name` in Lean.
 
-Give each contributor a distinct `--agent NAME`. Live reads and writes can show recent `team` entries with a `readRequest` for each saved revision. For the full list of saved records, follow `browseRequest` from context. Use the IDs Propolis returns.
+Give each contributor a distinct `--agent NAME`. Live reads and writes can show recent `team` entries with a `readRequest` for each saved revision. Follow `browseRequest` from context to list saved records. An empty investigation omits browse and watch links by default. Use `detail:true` for full navigation.
 
 To wait for new work, send the returned `eventsRequest`. It waits up to ten seconds for an edit or job update anywhere in the investigation. Follow the event feed's `nextRequest` to continue from the last event, even after an empty reply. Set `waitMs` to `0` for an immediate reply. Record events link to the saved revision and job events link to the exact run or check. A context refresh with `since` summarizes changes and offers `eventsRequest` from that same starting cursor for the full log. When `changesTruncated` is true, follow `eventsRequest` to recover omitted edits before advancing the cursor.
 
@@ -205,6 +207,10 @@ The check certifies an in-memory proof about odd squares. Use `propolis demo` to
 ## Finalize a proof
 
 Compare the formal claim with the opening question. Follow `originalRequest` when present. Check the definitions, domains, quantifiers and assumptions yourself. Lean checks the formal proposition and cannot judge whether it captures the prose.
+
+MCP limits a single wait to 30 seconds. Follow the returned `next` request through `propolis_run` until the reply is final. Reuse the same workspace. On the CLI, `finalize` blocks by default. JSON callers can set `wait:false` or `waitMs` to receive a publication ticket. Disconnecting the client leaves publication running. A `cancel` request for the ticket stops packaging, while a shared Lean check can still finish.
+
+Each project service runs up to four publications at a time across all clients, including the CLI. It retains up to 64 publication tickets. If the service restarts or a ticket expires, inspect `dist/propolis` before submitting again. The published files and certification records persist independently of the ticket.
 
 In a persistent project, give `finalize` the saved **proof ID**. Use `proves` to target the root or `refutes` to prove its negation. Discharge all extra premises. The example above creates `@1` in a fresh investigation. Use the ID your write returned.
 
@@ -283,9 +289,9 @@ After 60 seconds without a Lean job the service releases its idle compiler. The 
 
 Runs and checks wait up to 30 seconds by default. A completed Lean check reports the inputs verified at completion. Later reads and certification observe the project again. Use `wait:false` for an immediate reply or `waitMs` for a different wait. `timeoutMs` limits execution itself. Interactive checks give Lean up to 120 seconds each for startup, elaboration and fresh replay. Independent `verify --trust` runs share a ten-minute budget across preparation, startup and all replay groups. An explicit `timeoutMs` limits all stages of a Lean job together, excluding queue time. On timeout inspect the reported stage. Retry with a larger `timeoutMs` or `finalize --timeout-ms` if needed.
 
-`finalize` waits for certification and takes no `waitMs`. It allows one hour plus any explicit Lean timeout (up to 24 hours) before reporting a pending job. Packaging has a separate ten-minute budget.
+By default, the CLI waits for certification and packaging. Certification allows one hour plus any explicit Lean timeout (up to 24 hours). Packaging has a separate ten-minute budget. JSON callers can set `waitMs` on `finalize` to limit their wait without shortening either budget.
 
-- If the job is active, keep sending the returned `next` request until it finishes. Resubmitting the original request can duplicate work.
+- An unfinished run, check, publication or job poll returns `status: "pending"`. The phase in `job.status` is `queued`, `starting` or `running`. Send the returned `next` request unchanged until the job finishes. Resubmitting the original request can duplicate work.
 - Immediate and deferred results use the same bounded format for saved work and scratch trials. Follow `pageRequest` for more output. Use `{"op":"job","root":"ROOT","job":"JOB","detail":true}` for the full request and result or `{"op":"cancel","root":"ROOT","job":"JOB"}` to cancel one job. A mismatched root is rejected. A finished job can still report proof errors.
 - If a job was superseded, inspect the current inputs. If a reply is lost, the service may already have saved the edit or started the job. Propolis never automatically resubmits a claimed request. Query `{"op":"jobs"}` and check the saved records before retrying.
 
@@ -295,7 +301,16 @@ Workspace compatibility starts at v0.5.0 (SQLite schema 6, archive version 2). K
 
 Before upgrading, finish outstanding work and back up the project. A database upgrade saves a recovery directory under `.propolis/before-schema-<version>-<unique>/` with the committed database, portable sources, Lean pin, publications and checksums. Allow space for the copy. Schema changes commit together. Keep the recovery directory until you have verified the upgraded project.
 
-`propolis update` checks GitHub and installs a newer published release. An equal or newer local build stays in place. To choose a specific release from v0.5.0 onward, use `propolis update --version X.Y.Z`.
+The default installer and native plugin share the executable in `~/.local/bin`. When following the latest release, a successful work session can trigger a background GitHub check. Successful checks are good for 24 hours. If a download fails or a session opens during the download, another session can retry after 15 minutes. The check sends no project data. The updater releases the session lock during download and defers activation if another session starts. A failed download leaves the installed executable available. The next launch picks up a successful update.
+
+| Action | Command or setting |
+| --- | --- |
+| Update now and follow future releases | `propolis update` |
+| Install and hold a version | `propolis update --version X.Y.Z` |
+| Restore and hold the previous version | `propolis update --rollback` |
+| Suppress background checks for a host | Set `PROPOLIS_AUTO_UPDATE=0` in its environment |
+
+Installing an explicit version pins it, even when the installer reuses the same executable. Close live CLI, viewer and MCP sessions before switching versions or changing the pin. Pinning the running version works offline. If you upgraded with an older updater, launch the v0.5.2 CLI in `~/.local/bin` once to enable shared updates. Standalone copies elsewhere remain manual until you run `propolis update`. An equal or newer build stays in place when following the latest release. Plugin manifests and bundled skills are distributed by the host or local marketplace separately.
 
 The updater verifies the download and its version before contacting any services. It checks the projects in this installation's session directory, then retires idle automatic services. A busy project blocks the switch. Let its work finish and retry. For a foreground `serve`, stop it explicitly after the work finishes. Close older services that predate the project list with their original executable. The next project request starts the updated service. Restart long-lived agents or MCP clients to load the new executable.
 

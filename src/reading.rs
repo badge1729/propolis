@@ -1,7 +1,7 @@
 //! Agent reads are compact by default. Page offsets count Unicode scalar
 //! values in the original field, while budgets include all JSON escaping.
 use crate::{
-    protocol::{Op, Query, reference},
+    protocol::{Op, Query, Route, reference},
     store::Investigation,
 };
 use anyhow::{Context, Result, ensure};
@@ -23,6 +23,47 @@ pub(crate) fn review_output(row: &Value) -> Option<&str> {
 }
 
 pub(crate) const DEFAULT_BUDGET: usize = 4096;
+
+/// Allocate the warning before rendering optional content. The final check
+/// includes escaped text, navigation, and every response-level field.
+pub(crate) fn render(
+    q: &Query,
+    warning: Option<String>,
+    build: impl FnOnce(&Query) -> Result<Value>,
+) -> Result<Value> {
+    let bounded = q.op == Op::Context
+        || matches!(q.op, Op::Read | Op::Write)
+            && (!q.detail || q.field.is_some() || q.offset.is_some() || q.limit.is_some());
+    let cap = q.requested_budget();
+    let key = "environmentWarning";
+    let mut scoped;
+    let reply = if let Some(mut message) = warning {
+        let query = if bounded {
+            let (head, _) = prefix(&message, cap / 4, cap);
+            if head.len() < message.len() {
+                message.truncate(head.len());
+                message.push('…');
+            }
+            scoped = q.clone();
+            scoped.reserved = key.len() + 4 + string_chars(&message);
+            &scoped
+        } else {
+            q
+        };
+        let mut reply = build(query)?;
+        if reply["unchanged"] != true {
+            reply[key] = message.into();
+        }
+        reply
+    } else {
+        build(q)?
+    };
+    ensure!(
+        !bounded || chars(&reply) <= cap,
+        "Increase budget to fit the response"
+    );
+    Ok(reply)
+}
 
 pub(crate) fn page_guard(keys: impl serde::Serialize) -> String {
     crate::json_digest(&keys).expect("JSON page identities")
@@ -107,22 +148,38 @@ pub(crate) fn read_pin(
     request
 }
 
-fn detail_request(record: &Value) -> Value {
+fn detail_request(route: Route, record: &Value) -> Value {
     let mut detail = read_request(&record["root"], record);
     detail["detail"] = json!(true);
     if detail["op"] == "read" && record["job"]["id"].is_string() {
         detail["job"] = record["job"]["id"].clone();
     }
-    detail
+    route.request(detail)
 }
 
-pub(crate) fn next_job(root: &str, id: &str, q: &Query) -> Value {
+// One response shape for every active execution, including publication.
+pub(crate) fn pending(
+    mut row: Value,
+    root: &str,
+    id: &str,
+    phase: crate::store::Phase,
+    q: &Query,
+) -> Value {
+    debug_assert!(phase.active());
+    row["status"] = "pending".into();
+    row["job"]["id"] = id.into();
+    row["job"]["status"] = phase.name().into();
+    row["next"] = next_job(root, id, q);
+    row
+}
+
+fn next_job(root: &str, id: &str, q: &Query) -> Value {
     // Preserve the selected page across waits. The previous wait deadline
     // belongs to that one call, not to the next attempt.
     let mut next = if q.op == Op::Job {
         q.request()
     } else {
-        json!({})
+        q.route.request(json!({}))
     };
     next.as_object_mut().unwrap().remove("waitMs");
     next["op"] = json!("job");
@@ -137,13 +194,6 @@ pub(crate) fn next_job(root: &str, id: &str, q: &Query) -> Value {
 
 pub(crate) fn events_request(root: impl serde::Serialize, since: u64) -> Value {
     json!({"op":"events","root":root,"since":since,"waitMs":10000})
-}
-
-pub(crate) fn missing(root: &str, id: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "Unknown record {id:.64} in this investigation. Send {} to browse saved IDs or follow eventsRequest from context for new work.",
-        json!({"op":"search","root":root})
-    )
 }
 
 // Use only saved revisions. A job can report an older revision or have a
@@ -174,7 +224,7 @@ pub(crate) fn record_reply(row: Value, q: &Query, events: &[crate::store::Event]
         }
         let title = event.title.as_deref().unwrap_or_default();
         let (label, _) = prefix(title, 64, 64);
-        let mut item = json!({"agent":agent,"readRequest":event.read_request()});
+        let mut item = json!({"agent":agent,"readRequest":q.route.request(event.read_request())});
         if !label.is_empty() {
             item["title"] = if label == title {
                 json!(label)
@@ -190,7 +240,7 @@ pub(crate) fn record_reply(row: Value, q: &Query, events: &[crate::store::Event]
     if team.is_empty() && reader == "main" {
         return Ok(out);
     }
-    let request = events_request(&out["root"], cursor);
+    let request = q.route.request(events_request(&out["root"], cursor));
     add(&mut out, "eventsRequest", &request, q.budget());
     while !team.is_empty() && !add(&mut out, "team", &json!(team), q.budget()) {
         team.pop();
@@ -200,10 +250,10 @@ pub(crate) fn record_reply(row: Value, q: &Query, events: &[crate::store::Event]
 
 // Checks can run repeatedly at the same revision. Bind a continuation to
 // the original job so it can never splice together two different results.
-fn continuation(record: &Value, field: &str, cap: usize, offset: usize) -> Value {
-    let mut next = read_request(&record["root"], record);
+fn continuation(q: &Query, record: &Value, field: &str, offset: usize) -> Value {
+    let mut next = q.route.request(read_request(&record["root"], record));
     next["field"] = json!(field);
-    next["budget"] = json!(cap);
+    next["budget"] = json!(q.requested_budget());
     next["offset"] = json!(offset);
     if matches!(field, "source" | "output" | "stderr") && record["job"]["id"].is_string() {
         next["job"] = record["job"]["id"].clone();
@@ -247,7 +297,7 @@ pub(crate) fn page(record: &Value, q: &Query) -> Result<Value> {
         .with_context(|| format!("No {field} available for this revision"))?;
     let total = s.chars().count();
     let start = q.offset.unwrap_or_default();
-    let limit = q.limit.unwrap_or(cap);
+    let limit = q.limit.unwrap_or(q.requested_budget());
     ensure!(
         start <= total,
         "Offset exceeds the {total} characters in {field}"
@@ -278,7 +328,7 @@ pub(crate) fn page(record: &Value, q: &Query) -> Result<Value> {
                     out["witness"] = case.clone();
                 }
             } else {
-                out["detailRequest"] = detail_request(record);
+                out["detailRequest"] = detail_request(q.route, record);
             }
         }
     }
@@ -287,7 +337,7 @@ pub(crate) fn page(record: &Value, q: &Query) -> Result<Value> {
         out["text"] = json!(text);
     } else {
         // Reserve space for the largest possible next offset before slicing.
-        let mut next = continuation(record, field, cap, total);
+        let mut next = continuation(q, record, field, total);
         next["limit"] = json!(limit);
         out["pageRequest"] = next;
         out["nextOffset"] = json!(total);
@@ -356,14 +406,16 @@ pub(crate) fn brief_check(check: &Value, cap: usize) -> Value {
     brief
 }
 
-fn compact(r: &Value, cap: usize) -> Result<Value> {
+fn compact(q: &Query, r: &Value) -> Result<Value> {
+    let cap = q.budget();
+    let route = q.route;
     let mut out = identity(r);
     if r["scratch"] != true && r["subject"].is_null() {
         out["kind"] = r["kind"].clone();
         out["version"] = r["version"].clone();
     }
     out["truncated"] = json!(true);
-    out["detailRequest"] = detail_request(r);
+    out["detailRequest"] = detail_request(route, r);
     // Navigation and identity must survive even if the scope or title alone
     // could fill the reply. All optional presentation goes in the space left.
     if r["next"].is_object() {
@@ -391,7 +443,7 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
     // Optional metadata must not consume the space needed for continuation.
     let reserve = if last.is_some() {
         // The longest job-backed key is one character shorter than content.
-        chars(&continuation(r, "output", cap, cap)) + "pageRequest".len() + 5
+        chars(&continuation(q, r, "output", cap)) + "pageRequest".len() + 5
     } else {
         0
     };
@@ -428,7 +480,7 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
         add(
             &mut out,
             "dependentsRequest",
-            &json!({"op":"context","root":r["root"],"id":r["id"],"offset":0}),
+            &route.request(json!({"op":"context","root":r["root"],"id":r["id"],"offset":0})),
             metadata_cap,
         );
     }
@@ -504,7 +556,7 @@ fn compact(r: &Value, cap: usize) -> Result<Value> {
             }
         }
         if snippet.len() < text.len() {
-            out["pageRequest"] = continuation(r, key, cap, count);
+            out["pageRequest"] = continuation(q, r, key, count);
             break;
         }
     }
@@ -556,6 +608,9 @@ fn redact(row: &mut Value) -> Result<()> {
 }
 
 pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
+    if let Some(finish) = record.get_mut("finishRequest") {
+        *finish = q.route.request(finish.take());
+    }
     if q.review {
         redact(&mut record)?;
     }
@@ -603,7 +658,7 @@ pub(crate) fn read(mut record: Value, q: &Query) -> Result<Value> {
     if !large && chars(&record) <= cap {
         return Ok(record);
     }
-    compact(&record, cap)
+    compact(q, &record)
 }
 
 pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
@@ -637,7 +692,9 @@ pub(crate) fn list(roots: &[Investigation], q: &Query) -> Result<Value> {
     let start = q.offset.unwrap_or_default().min(total);
     let limit = q.limit.unwrap_or(total.max(1));
     let mut out = json!({"investigations":[], "next":hint, "offset":start, "total":total});
-    let mut next = json!({"op":"list","budget":cap,"limit":limit,"offset":total,"pageGuard":guard});
+    let mut next = q
+        .route
+        .request(json!({"op":"list","budget":cap,"limit":limit,"offset":total,"pageGuard":guard}));
     let continuation = json!({"pageRequest":next,"nextOffset":total,"truncated":true});
     let mut space = cap.saturating_sub(chars(&out) + chars(&continuation));
     let mut rows = vec![];
@@ -710,6 +767,47 @@ mod tests {
             assert!(!chunk.is_empty());
         }
         Ok(text)
+    }
+
+    #[test]
+    fn warnings_preserve_the_wire_budget_across_pages() -> Result<()> {
+        let mut r = record();
+        let text = "π🌱".repeat(1300);
+        r["content"] = json!(text);
+        let warning = "Lean unavailable\n".repeat(100);
+        let mut q = small_read();
+        q.route = Route(Some(42));
+        let mut collected = String::new();
+        loop {
+            let reply = render(&q, Some(warning.clone()), |query| read(r.clone(), query))?;
+            assert!(reply.to_string().chars().count() <= 1024);
+            assert!(
+                reply["environmentWarning"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Lean unavailable")
+            );
+            collected.push_str(
+                reply["text"]
+                    .as_str()
+                    .or_else(|| reply["content"].as_str())
+                    .unwrap_or_default(),
+            );
+            let Some(next) = reply.get("pageRequest") else {
+                break;
+            };
+            assert_eq!(next["budget"], 1024);
+            assert_eq!(next["workspace"], "000000000000002a");
+            assert!(
+                q.offset.is_none() || next["offset"].as_u64().unwrap() > q.offset.unwrap() as u64
+            );
+            let mut wire = next.clone();
+            wire.as_object_mut().unwrap().remove("workspace");
+            q = serde_json::from_value(wire)?;
+            q.route = Route(Some(42));
+        }
+        assert_eq!(collected, text);
+        Ok(())
     }
 
     #[test]

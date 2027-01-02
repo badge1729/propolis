@@ -360,6 +360,66 @@ fn hash(path: &std::path::Path) -> String {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+fn pinned_and_tracking_mcp_sessions_block_rollback() {
+    let (p, dir, previous) = rollback_pair();
+    let before = hash(&p.exe);
+    fs::write(
+        dir.join(".propolis.rollback"),
+        format!("{} {before}", hash(&previous)),
+    )
+    .unwrap();
+    for policy in ["latest", "pinned"] {
+        fs::write(dir.join(".propolis-channel"), policy).unwrap();
+        let mut stream = Dialogue::start(p.cli().arg("mcp"));
+        writeln!(
+            stream.child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"})
+        )
+        .unwrap();
+        assert!(stream.read()["result"].is_object());
+        let refused = p.cli().args(["update", "--rollback"]).output().unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("Another session"));
+        assert_eq!(
+            fs::read_to_string(dir.join(".propolis-channel")).unwrap(),
+            policy
+        );
+        assert_eq!(hash(&p.exe), before);
+        stream.finish(b"");
+    }
+    assert_eq!(p.run(&["update", "--rollback"])["status"], "rolled-back");
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_rollback_preserves_policy_and_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (p, dir, previous) = rollback_pair();
+    let before = hash(&p.exe);
+    fs::write(
+        dir.join(".propolis.rollback"),
+        format!("{} {before}", hash(&previous)),
+    )
+    .unwrap();
+    fs::write(dir.join(".propolis-channel"), "latest").unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&p.exe)
+        .unwrap();
+    p.reject(&["update", "--rollback"]);
+    drop(lock);
+    assert_eq!(hash(&p.exe), before);
+    assert_eq!(
+        fs::read_to_string(dir.join(".propolis-channel")).unwrap(),
+        "latest"
+    );
+    assert_eq!(p.run(&["update", "--rollback"])["status"], "rolled-back");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
 fn retrying_an_interrupted_rollback_completes_only_the_committed_switch() {
     let (p, dir, previous) = rollback_pair();
     let (before, after) = (hash(&previous), hash(&p.exe));
@@ -431,10 +491,14 @@ fn offline_rollback_protects_busy_work_and_retires_only_its_own_services() {
     assert_eq!(done["result"]["output"].as_str().unwrap().trim(), "done");
     let skills = p._temp.path().join(".agents/skills/propolis");
     let result = p.run(&update);
+    assert_eq!(
+        fs::read_to_string(dir.join(".propolis-channel")).unwrap(),
+        "pinned"
+    );
     assert_eq!(result["skills"]["codex"], "refreshed");
     assert_eq!(
         fs::read_to_string(skills.join("SKILL.md")).unwrap(),
-        include_str!("../skills/propolis/SKILL.md").replace("\r\n", "\n")
+        include_str!("../plugins/propolis/skills/propolis/SKILL.md").replace("\r\n", "\n")
     );
     assert!(!p._temp.path().join(".claude").exists());
     assert_eq!(result["status"], "rolled-back");
@@ -902,7 +966,7 @@ fn init_respects_the_existing_pin_and_agent_recovers_from_bad_input() {
 fn generated_mcp_configuration_negotiates_and_drains_calls_after_bad_input() {
     let p = Project::new();
     let config = p.run(&["config", "--memory", "--agent", "analyst"]);
-    let server = &config["mcpServers"]["propolis-workspace"];
+    let server = &config["mcpServers"]["propolis"];
     let mut command = Command::new(server["command"].as_str().unwrap());
     command.env("PROPOLIS_NO_UI", "1");
     for item in server["args"].as_array().unwrap() {
@@ -1200,9 +1264,7 @@ fn a_session_can_default_to_an_investigation_without_changing_other_clients() {
     );
 
     let config = p.run(&["config", "--root", root, "--agent", "bob"]);
-    let args = config["mcpServers"]["propolis-workspace"]["args"]
-        .as_array()
-        .unwrap();
+    let args = config["mcpServers"]["propolis"]["args"].as_array().unwrap();
     let mut command = Command::new(EXE);
     command
         .env("PROPOLIS_NO_UI", "1")
@@ -1441,13 +1503,40 @@ fn stale_port_marker_does_not_block_a_new_generation() {
 }
 
 #[test]
-fn a_live_older_service_is_neither_replaced_nor_sent_an_edit() {
+fn idle_upgrade_preserves_the_project_and_waits_for_active_work() {
+    let p = Project::new();
+    let root = p.run(&["open", "Existing"])["root"].clone();
+    let slow = p.waiting_run(&root);
+    let path = p.marker_path();
+    let before = p.instance();
+    let mut marker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    marker["api"] = json!(9);
+    fs::write(&path, marker.to_string()).unwrap();
+    let attempt = p.cli().arg("list").output().unwrap();
+    fs::remove_file(p.project.join("ready")).unwrap();
+    let completed = slow.wait_with_output().unwrap();
+    assert!(!attempt.status.success());
+    assert!(String::from_utf8_lossy(&attempt.stdout).contains("Work is active"));
+    assert_eq!(p.instance(), before);
+    assert_eq!(
+        success_json(&completed)["result"]["output"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "done"
+    );
+    assert_eq!(p.run(&["open", "Existing"])["root"], root);
+    assert_ne!(p.instance(), before);
+}
+
+#[test]
+fn an_unknown_service_is_neither_replaced_nor_sent_an_edit() {
     let p = Project::new();
     let root = p.run(&["open", "Existing"])["root"].clone();
     let path = p.marker_path();
     let original = fs::read(&path).unwrap();
     let mut marker: Value = serde_json::from_slice(&original).unwrap();
-    marker.as_object_mut().unwrap().remove("api");
+    marker["api"] = json!(255);
     fs::write(&path, marker.to_string()).unwrap();
     let attempt = p
         .cli()

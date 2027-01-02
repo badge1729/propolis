@@ -301,6 +301,21 @@ fn exclusive_image(file: &File) -> std::io::Result<()> {
     fs2::FileExt::try_lock_exclusive(file)
 }
 
+pub(super) fn update_service(inbox: &Path, action: &str) -> Result<()> {
+    let response = exchange(
+        inbox,
+        json!({"update":action}),
+        Some(Duration::from_secs(10)),
+        || false,
+    )?;
+    let expected = if action == "drain" { "stopped" } else { "idle" };
+    ensure!(
+        response["status"] == expected,
+        "Unexpected service update response"
+    );
+    Ok(())
+}
+
 /// Only retire idle, automatically started services from this installation.
 /// Check every owner before stopping any. Owners recheck at dispatch, so a
 /// new job racing the update cannot be interrupted by it.
@@ -348,7 +363,7 @@ pub fn prepare_update(
             continue;
         }
         ensure!(
-            e.auto && e.api == WORKSPACE_API,
+            e.can_drain(),
             "Stop the foreground or incompatible service at {} with its original executable after its work finishes",
             project.display()
         );
@@ -365,13 +380,7 @@ pub fn prepare_update(
     let drained = &mut update.restart.drained;
     for action in ["check", "drain"] {
         for (project, inbox) in &targets {
-            exchange(
-                inbox,
-                json!({"update":action}),
-                Some(Duration::from_secs(10)),
-                || false,
-            )
-            .with_context(|| {
+            update_service(inbox, action).with_context(|| {
                 format!(
                     "Unable to update while {} is in use. Already drained: {drained:?}",
                     project.display()

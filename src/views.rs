@@ -107,6 +107,7 @@ impl Target<'_> {
 }
 
 struct Index<'a> {
+    route: crate::protocol::Route,
     scope: Scope,
     root: Row<'a>,
     records: &'a [ViewRecord],
@@ -136,6 +137,7 @@ impl<'a> Index<'a> {
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Unknown investigation. Use list and supply root."))?;
         Ok(Self {
+            route: q.route,
             scope: counts.unwrap_or_else(|| Scope {
                 total: records.len(),
                 has_proofs: records
@@ -156,7 +158,7 @@ impl<'a> Index<'a> {
         self.by_id
             .get(id)
             .copied()
-            .ok_or_else(|| crate::reading::missing(self.root.id(), id))
+            .ok_or_else(|| crate::Failure::missing(self.root.id(), id))
     }
     fn incoming(&self, id: &str) -> &[(Row<'a>, &'a Link)] {
         self.incoming.get(id).map(Vec::as_slice).unwrap_or_default()

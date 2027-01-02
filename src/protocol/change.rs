@@ -67,23 +67,8 @@ impl Mutation {
                 revision,
                 paper: crate::publication::Request::parse(&wire)?,
             },
-            (_, None, None) => {
-                ensure!(
-                    opts.against.is_none(),
-                    "Replay a saved witness by id and revision"
-                );
-                ensure!(
-                    ["append", "addLinks", "removeLinks"]
-                        .iter()
-                        .all(|k| wire.get(k).is_none()),
-                    "Supply id and revision to change a record"
-                );
-                Subject::New
-            }
+            (_, None, None) => Subject::New,
             (_, Some(id), Some(revision)) => {
-                if let Some(field) = super::inline_fields(op).find(|k| wire.get(*k).is_some()) {
-                    bail!("Use write with id and revision to change {field} on a saved record");
-                }
                 let at = Revision { id, revision };
                 match op {
                     Op::Restore => {

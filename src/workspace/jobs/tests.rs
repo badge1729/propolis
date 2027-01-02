@@ -105,8 +105,9 @@ fn queued_checks_coalesce_only_for_identical_requests() -> Result<()> {
     let mut req = json!({"mode":"check", "source":"def x := 3", "timeoutMs":1000});
     // Hold the scheduler lock to make the concurrent submissions deterministic.
     let tx = s.db.transaction()?;
-    let id = ws.enqueue(&s, &r, "env", "alice", &req)?;
-    assert_eq!(ws.enqueue(&s, &r, "env", "bob", &req)?, id);
+    let (id, phase) = ws.enqueue(&s, &r, "env", "alice", &req)?;
+    assert_eq!(phase, Phase::Queued);
+    assert_eq!(ws.enqueue(&s, &r, "env", "bob", &req)?, (id, phase));
     let mut relabelled = r.clone();
     relabelled.revision += 1;
     assert!(ws.enqueue(&s, &relabelled, "env", "bob", &req).is_err());
@@ -123,13 +124,16 @@ fn retries_never_join_a_cancelled_or_lost_lean_worker() -> Result<()> {
     let ws = Workspace::open(project.path(), true)?;
     let r = sample("definition");
     let req = json!({"mode":"check","source":"def x := 3"});
-    let submit = |s: &State| ws.enqueue(s, &r, "env", "agent", &req);
+    let submit = |s: &State| ws.enqueue(s, &r, "env", "agent", &req).map(|(id, _)| id);
     let mut s = ws.shared.lock();
     let first = submit(&s)?;
     let (mut worker, _) = s.db.pick(Lane::Lean)?.unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     s.running.insert(first.clone(), cancel.clone());
-    assert_eq!(submit(&s)?, first);
+    assert_eq!(
+        ws.enqueue(&s, &r, "env", "agent", &req)?,
+        (first.clone(), worker.status)
+    );
     drop(s);
     ws.cancel(None, &first)?;
 
@@ -171,7 +175,7 @@ fn each_event_refers_to_its_own_job_even_at_the_same_revision() -> Result<()> {
         let state = ws.shared.lock();
         let subject = state.db.record(root, "@1", 1)?;
         let finish = |status: &str| -> Result<String> {
-            let id = ws.enqueue(&state, &subject, "env", "agent", &json!({"mode":"check"}))?;
+            let (id, _) = ws.enqueue(&state, &subject, "env", "agent", &json!({"mode":"check"}))?;
             let mut job = state.db.job_summary(&id)?;
             state.db.claim_for_test(&mut job)?;
             state
@@ -199,6 +203,27 @@ fn each_event_refers_to_its_own_job_even_at_the_same_revision() -> Result<()> {
 }
 
 #[test]
+fn active_phases_share_the_same_reply_contract() -> Result<()> {
+    for phase in ["queued", "starting", "running"] {
+        for detail in [true, false] {
+            let job = json!({"id":"j","root":"r","status":phase,"lane":"lean","subject":"@1","version":1,"revision":1});
+            let q = Query {
+                op: Op::Job,
+                detail,
+                route: crate::protocol::Route(Some(42)),
+                ..Query::default()
+            };
+            let reply = render_job(serde_json::from_value(job)?, &q)?;
+            assert_eq!(reply["status"], "pending");
+            assert_eq!(reply["job"], json!({"id":"j","status":phase}));
+            assert_eq!(reply["next"]["workspace"], "000000000000002a");
+            assert_eq!(reply["next"]["job"], "j");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn active_job_continuations_preserve_the_requested_page() -> Result<()> {
     let job = json!({"root":"root","id":"first","subject":"@1","status":"running",
         "revision":1,"version":1,"lane":"program"});
@@ -208,6 +233,8 @@ fn active_job_continuations_preserve_the_requested_page() -> Result<()> {
             "limit":2, "budget":1024,"waitMs":1,"detail":detail
         }))?;
         let waiting = render_job(serde_json::from_value(job.clone())?, &q)?;
+        assert_eq!(waiting["status"], "pending");
+        assert_eq!(waiting["job"]["status"], "running");
         assert_eq!(waiting["next"]["root"], "root");
         assert_eq!(waiting["next"]["wait"], true);
         let next: Query = serde_json::from_value(waiting["next"].clone())?;
@@ -233,7 +260,7 @@ fn changed_queue_payload_is_rejected_before_launch() -> Result<()> {
         let r = sample("experiment");
         s.db.append(&r, "created")?;
         let request = json!({"language":"shell","source":"echo original"});
-        let id = ws.enqueue(&s, &r, "", "agent", &request)?;
+        let (id, _) = ws.enqueue(&s, &r, "", "agent", &request)?;
         let changed = json!({"language":"shell","source":"echo wrong > launched"});
         let tx = s.db.transaction()?;
         tx.execute(
@@ -244,7 +271,7 @@ fn changed_queue_payload_is_rejected_before_launch() -> Result<()> {
         id
     };
     ws.shared.ready.notify_all();
-    let job = ws.wait(None, &id, Some(5000), false, &|| false)?;
+    let job = ws.shared.wait(None, &id, Some(5000), false, &|| false)?;
     assert_eq!(job.status, Phase::Failed, "{job:?}");
     assert!(
         job.attempt
@@ -307,7 +334,7 @@ fn scratch_follows_only_material_input_changes() -> Result<()> {
         version: data.version,
     });
     let req = json!({"scratch":true,"language":"shell","source":"echo ignored"});
-    let id = ws.enqueue(&s, &program, "", "agent", &req)?;
+    let (id, _) = ws.enqueue(&s, &program, "", "agent", &req)?;
     let job = s.db.job(&id, false)?;
     let result = || Ok(WorkerResult::terminal(Outcome::Finished, None));
 
@@ -351,6 +378,7 @@ fn scoped_edits_withdraw_only_affected_work_and_respect_rollback() -> Result<()>
         }
         let req = json!({"scratch":input.is_some(),"language":"shell","source":"echo test"});
         ws.enqueue(&s, &program, "", "agent", &req)
+            .map(|(id, _)| id)
     };
     let active = submit("root", "scratch-a", Some("@2"))?;
     let unrelated = submit("root", "@3", None)?;
@@ -405,7 +433,8 @@ fn scratch_checks_never_seal_the_objective_and_compare_like_targets_only() -> Re
         version: root.version,
     });
     let mut req = json!({"scratch":true,"target":"True","draft":"trivial","mode":"check"});
-    let enqueue = |r: &Record, env: &str, q: &Value| ws.enqueue(&s, r, env, "agent", q);
+    let enqueue =
+        |r: &Record, env: &str, q: &Value| ws.enqueue(&s, r, env, "agent", q).map(|(id, _)| id);
     let first = enqueue(&proof, "env", &req)?;
     let mut job = s.db.job(&first, false)?;
     assert!(job.objective_version.is_none());
@@ -449,7 +478,7 @@ fn lost_worker_receipts_reconcile_without_rerunning_the_program() -> Result<()> 
     let ws = Workspace::open(dir.path(), true)?;
     let id = {
         let s = ws.shared.lock();
-        let id = ws.enqueue(
+        let (id, _) = ws.enqueue(
             &s,
             &sample("program"),
             "",
@@ -490,7 +519,7 @@ fn direct_program_retry_recovers_an_ownerless_run_first() -> Result<()> {
     let previous = {
         let s = ws.shared.lock();
         let program = s.db.record(root["root"].as_str().unwrap(), "@1", 1)?;
-        let id = ws.enqueue(
+        let (id, _) = ws.enqueue(
             &s,
             &program,
             "",
@@ -535,7 +564,7 @@ fn ordinary_checks_do_not_restore_a_certificate_after_failed_replay() -> Result<
     };
     let complete = |mode: &str, success: bool| -> Result<Value> {
         let req = json!({"mode":mode,"target":"True","draft":proof.content,"name":proof.lean_name(),"objective":"proves"});
-        let id = ws.enqueue(&s, proof, "env", "agent", &req)?;
+        let (id, _) = ws.enqueue(&s, proof, "env", "agent", &req)?;
         let mut job = s.db.job(&id, false)?;
         let result = if success {
             json!({"status":"checked","source":"test","environment":"env","objectiveHash":"a".repeat(64),"verification":{

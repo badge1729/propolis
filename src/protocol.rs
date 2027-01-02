@@ -8,7 +8,8 @@ mod schema;
 pub(crate) use command::{
     Command, ContextMode, Execution, Mutation, Query, SearchOptions, SearchSources, Subject, decode,
 };
-use schema::{SPECS, describe, inline_fields, validate};
+pub(crate) use schema::{COMPACT, SPECS};
+use schema::{describe, validate};
 
 mod help;
 pub use help::{demo, guide, schema};
@@ -54,17 +55,75 @@ pub(crate) enum Op {
     Library,
     Snapshot,
 }
-const PRIMARY: &[Op] = &[
-    Op::Open,
-    Op::Context,
-    Op::Search,
-    Op::Read,
-    Op::Write,
-    Op::Run,
-    Op::Check,
-    Op::Finalize,
+
+pub(crate) struct Primary {
+    pub op: Op,
+    pub description: &'static str,
+    pub read_only: bool,
+}
+
+pub(crate) const PRIMARY: &[Primary] = &[
+    Primary {
+        op: Op::Open,
+        read_only: false,
+        description: "Start or resume by objective. Share the returned root UUID.",
+    },
+    Primary {
+        op: Op::Context,
+        read_only: true,
+        description: "Resume by root or focus on a record.",
+    },
+    Primary {
+        op: Op::Search,
+        read_only: true,
+        description: "Find records, Lean helpers or source files. Reuse returned pins.",
+    },
+    Primary {
+        op: Op::Read,
+        read_only: true,
+        description: "Read a record by ID. Supply revision for history.",
+    },
+    Primary {
+        op: Op::Write,
+        read_only: false,
+        description: "Save a record. Edits require id and revision. Omit unchanged lists, replace with [] to clear.",
+    },
+    Primary {
+        op: Op::Run,
+        read_only: false,
+        description: "Run a saved program with id and revision, or supply code. Use scratch for trials.",
+    },
+    Primary {
+        op: Op::Check,
+        read_only: false,
+        description: "Check inline Lean or a saved id and revision. Use scratch for trials or certify for fresh replay.",
+    },
+    Primary {
+        op: Op::Finalize,
+        read_only: false,
+        description: "Certify and export the root proof. Include paper for a PDF. For Palomar use propolis_run with op=finalize, format=palomar and metadata.",
+    },
 ];
-pub(crate) const COMPLETION: &str = "Prove or refute the original root unconditionally in Lean. Save the written proof in Markdown. Add its ID as paper to finishRequest, or send finalize with the proof ID, revision and paper. Return pdf and directory. Use Palomar only on request. Report gaps.";
+
+// Only response links carry the selected workspace. Never store it on a pin.
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Route(pub Option<u64>);
+
+impl Route {
+    pub fn request(self, mut request: Value) -> Value {
+        if let Some(key) = self.0 {
+            request["workspace"] = format!("{key:016x}").into();
+        }
+        request
+    }
+}
+
+fn primary_ops() -> Vec<Op> {
+    PRIMARY.iter().map(|entry| entry.op).collect()
+}
+
+pub(crate) const GOAL: &str = "Prove or refute the original question unconditionally in Lean. Save a rigorous Markdown proof.";
+pub(crate) const COMPLETION: &str = "Add the manuscript ID as paper to finishRequest. Return pdf and directory. Use Palomar only on request.";
 
 const ADVANCED: &[Op] = &[
     Op::Guide,
@@ -101,11 +160,12 @@ fn validate_request(q: &mut Value) -> Result<Op> {
     let op = crate::compat::canonical(q)?;
     let spec = SPECS.get(&op).context("Missing operation schema")?;
     validate(
+        op,
         q,
         spec,
         q["op"].as_str().context("Expected an operation name")?,
     )
-    .map_err(|err| anyhow::anyhow!("{err}. See {}", json!({"op":"schema","for":op})))?;
+    .map_err(|err| crate::Failure::invalid(op, err))?;
     let agent = q["agent"].as_str().unwrap_or("main");
     ensure!(
         !agent.trim().is_empty() && agent.len() <= 128,
@@ -147,16 +207,128 @@ mod tests {
         let fields = schema["properties"].as_object().unwrap();
         for (key, field) in fields {
             if key != "op" {
-                assert!(
-                    field.is_object() && SPECS.values().any(|s| &s["properties"][key] == field),
-                    "{key}"
-                );
+                let specs = PRIMARY
+                    .iter()
+                    .map(|p| p.op)
+                    .chain([Op::Schema])
+                    .filter_map(|op| COMPACT[&op]["properties"].get(key));
+                assert!(specs.clone().next().is_some(), "{key}");
+                for spec in specs {
+                    assert_eq!(field["type"], spec["type"], "{key}");
+                    for (attr, value) in field.as_object().unwrap() {
+                        assert_eq!(spec.get(attr), Some(value), "{key}.{attr}");
+                    }
+                }
             }
         }
-        assert_eq!(fields["op"]["examples"], json!(PRIMARY));
+        assert_eq!(fields["op"]["examples"], json!(primary_ops()));
         assert!(fields.contains_key("for"));
         assert!(fields.contains_key("name"));
         assert!(fields.contains_key("paper"));
+        assert_eq!(fields["timeoutMs"], json!({"type":"integer","minimum":1}));
+        assert_eq!(fields["offset"]["minimum"], 0);
+        assert!(fields["kind"].get("examples").is_some());
+        for op in PRIMARY.iter().map(|p| p.op) {
+            for field in SPECS[&op]["required"].as_array().unwrap() {
+                assert!(
+                    COMPACT[&op]["properties"]
+                        .get(field.as_str().unwrap())
+                        .is_some()
+                );
+            }
+        }
+        assert!(!fields.contains_key("pageGuard"));
+        assert!(SPECS[&Op::Search]["properties"]["pageGuard"].is_object());
+    }
+
+    #[test]
+    fn structural_rules_match_named_and_raw_requests() {
+        for (op, args) in [
+            (Op::Open, json!({"objective":"Title","root":"old"})),
+            (Op::Open, json!({"formal":"P"})),
+            (Op::Context, json!({"limit":1})),
+            (Op::Context, json!({"revision":2})),
+            (Op::Context, json!({"review":true})),
+            (Op::Context, json!({"id":"@1","limit":1,"review":true})),
+            (Op::Context, json!({"id":"@1","limit":1,"area":"A"})),
+            (Op::Run, json!({"id":"@1","revision":1,"python":"pass"})),
+            (Op::Write, json!({"append":"text"})),
+        ] {
+            assert!(
+                validate(op, &args, &COMPACT[&op], "tool").is_err(),
+                "{args}"
+            );
+            let mut raw = args;
+            raw["op"] = json!(op);
+            assert!(validate_request(&mut raw).is_err(), "{raw}");
+        }
+        for (mut raw, expected) in [
+            (
+                json!({"op":"finalize","id":"@1","format":"paper"}),
+                "Provide paper for format",
+            ),
+            (
+                json!({"op":"finalize","id":"@1","paper":"@2","format":"palomar"}),
+                "Provide metadata for format",
+            ),
+            (
+                json!({"op":"read","id":"@1","job":"abc"}),
+                "Provide revision for job",
+            ),
+        ] {
+            assert_eq!(
+                validate_request(&mut raw).unwrap_err().to_string(),
+                expected
+            );
+        }
+        assert!(
+            validate_request(&mut json!({"op":"finalize","id":"@1","paper":"@2","format":"paper"}))
+                .is_ok()
+        );
+        assert!(decode(json!({"op":"context","review":false})).is_ok());
+    }
+
+    #[test]
+    fn every_named_schema_is_a_closed_subset_of_the_operation() {
+        for entry in PRIMARY {
+            let op = entry.op;
+            let named = &COMPACT[&op];
+            let full = &SPECS[&op];
+            let fields = named["properties"].as_object().unwrap();
+            assert_eq!(named["required"], full["required"]);
+            for (key, spec) in fields {
+                assert_eq!(&full["properties"][key], spec, "{op:?}.{key}");
+            }
+            for (key, dependencies) in full["dependentRequired"].as_object().into_iter().flatten() {
+                if fields.contains_key(key) {
+                    assert_eq!(&named["dependentRequired"][key], dependencies);
+                    for dep in dependencies.as_array().unwrap() {
+                        assert!(
+                            fields.contains_key(dep.as_str().unwrap()),
+                            "{op:?}.{key} requires {dep}"
+                        );
+                    }
+                }
+            }
+            if let Some(required) = full["then"]["required"].as_array() {
+                for key in full["if"]["required"].as_array().unwrap() {
+                    if fields.contains_key(key.as_str().unwrap()) {
+                        assert!(
+                            required
+                                .iter()
+                                .all(|k| fields.contains_key(k.as_str().unwrap()))
+                        );
+                    }
+                }
+            }
+        }
+        for op in [Op::Write, Op::Run, Op::Check] {
+            assert!(decode(json!({"op":op,"id":"@1"})).is_err());
+            assert!(decode(json!({"op":op,"revision":1})).is_err());
+            assert_eq!(COMPACT[&op]["dependentRequired"]["id"], json!(["revision"]));
+        }
+        assert!(COMPACT[&Op::Finalize]["properties"].get("format").is_none());
+        assert!(SPECS[&Op::Finalize]["properties"]["metadata"].is_object());
     }
 
     #[test]
@@ -196,7 +368,10 @@ mod tests {
         assert_eq!(guide()["workflow"][0], crate::WORKSPACE_HINT);
         for (path, guide) in [
             ("AGENTS.md", include_str!("../AGENTS.md")),
-            ("SKILL.md", include_str!("../skills/propolis/SKILL.md")),
+            (
+                "SKILL.md",
+                include_str!("../plugins/propolis/skills/propolis/SKILL.md"),
+            ),
         ] {
             assert!(guide.contains(crate::WORKSPACE_HINT), "{path}");
             let mut count = 0;

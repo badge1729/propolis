@@ -1,5 +1,5 @@
 //! One vocabulary for discovery and validation on every transport.
-use super::{ADVANCED, MAX_GRAPH_NODES, MAX_SEARCH_HITS, Op, PRIMARY, operation};
+use super::{ADVANCED, MAX_GRAPH_NODES, MAX_SEARCH_HITS, Op, PRIMARY, operation, primary_ops};
 use crate::model::{PRIMITIVES, RELS};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -7,85 +7,232 @@ use std::{collections::HashMap, sync::LazyLock};
 
 // Saved runs and checks accept only execution options. Supplying a body
 // creates a new record, never an implicit edit to a shared revision.
-pub(super) fn inline_fields(op: Op) -> impl Iterator<Item = &'static str> {
-    let fields = match op {
-        Op::Check => {
-            "formal title area modules name content lean links proves refutes uses requires related"
-        }
-        Op::Run => "title content language inputs links related area tag scope witness",
-        _ => "",
+fn inline(op: Op, compact: bool) -> impl Iterator<Item = &'static str> {
+    let (common, advanced) = match op {
+        Op::Check => (
+            "formal modules name lean proves refutes uses requires",
+            "title area content links related",
+        ),
+        Op::Run => (
+            "inputs",
+            "language title content links related area tag scope witness",
+        ),
+        _ => ("", ""),
     };
     let languages = if op == Op::Run {
         crate::experiment::LANGUAGES
     } else {
         &[]
     };
-    fields.split_whitespace().chain(languages.iter().copied())
+    common
+        .split_whitespace()
+        .chain(languages.iter().copied())
+        .chain(advanced.split_whitespace().filter(move |_| !compact))
 }
 
-fn options(op: Op) -> Value {
-    let (required, optional): (&[&str], &str) = match op {
+// Declare each field once. Named tools omit the advanced group, while raw
+// requests and per-operation schemas always use the complete vocabulary.
+fn options(op: Op, compact: bool) -> Value {
+    let (required, common, advanced): (&[&str], &str, &str) = match op {
         Op::Open => (
             &[],
-            "objective content formal modules area kind budget since distinct",
+            "objective content formal modules distinct",
+            "area kind budget since",
         ),
         Op::Context => (
             &[],
-            "id revision area kind budget since offset limit review pageGuard",
+            "id revision area kind budget since limit review",
+            "offset pageGuard",
         ),
         Op::Search | Op::Library => (
             &[],
-            "query kind area projectFiles mathlib limit offset pageGuard",
+            "query kind area projectFiles mathlib limit",
+            "offset pageGuard",
         ),
-        Op::Read => (&["id"], "revision field offset limit budget job review"),
+        Op::Read => (&["id"], "revision field offset limit budget review", "job"),
         Op::Write => (
             &[],
-            "id revision title content append kind formal name language modules tag area scope links addLinks removeLinks lean proves refutes uses requires inputs related check wait waitMs timeoutMs witness",
+            "id revision title content append kind formal name language modules area lean proves refutes uses requires inputs related check",
+            "tag scope links addLinks removeLinks wait waitMs timeoutMs witness",
         ),
         Op::Check => (
             &[],
-            "id revision certify pin wait waitMs timeoutMs compareTo scratch",
+            "id revision certify pin wait waitMs timeoutMs scratch",
+            "compareTo",
         ),
         Op::Run => (
             &[],
-            "id revision wait waitMs timeoutMs outputLimit against scratch",
+            "id revision wait waitMs timeoutMs scratch",
+            "outputLimit against",
         ),
-        Op::Export => (&["id", "revision"], ""),
+        Op::Export => (&["id", "revision"], "", ""),
         Op::Finalize => (
             &["id"],
-            "revision timeoutMs paper paperRevision format metadata",
+            "revision timeoutMs wait waitMs paper",
+            "paperRevision format metadata",
         ),
         Op::Restore => (
             &["id", "revision", "fromRevision"],
             "check wait waitMs timeoutMs",
+            "",
         ),
-        Op::History => (&["id"], "limit offset pageGuard"),
-        Op::Jobs => (&[], "id limit offset pageGuard"),
-        Op::List => (&[], "budget limit offset pageGuard"),
-        Op::Job => (&["job"], "wait waitMs budget field offset limit"),
-        Op::Cancel => (&["job"], ""),
-        Op::Graph => (&[], "id layer depth limit offset pageGuard"),
-        Op::Events => (&[], "since waitMs limit"),
-        Op::Schema => (&[], "for"),
-        Op::Guide => (&[], ""),
-        Op::Snapshot => (&[], "compact since pageGuard"),
+        Op::History => (&["id"], "limit offset pageGuard", ""),
+        Op::Jobs => (&[], "id limit offset pageGuard", ""),
+        Op::List => (&[], "budget limit offset pageGuard", ""),
+        Op::Job => (&["job"], "wait waitMs budget field offset limit", ""),
+        Op::Cancel => (&["job"], "", ""),
+        Op::Graph => (&[], "id layer depth limit offset pageGuard", ""),
+        Op::Events => (&[], "since waitMs limit", ""),
+        Op::Schema => (&[], "for", ""),
+        Op::Guide => (&[], "", ""),
+        Op::Snapshot => (&[], "compact since pageGuard", ""),
     };
-    let mut properties = json!({"op":{"const":op}});
+    let mut properties = json!({});
+    if !compact {
+        properties["op"] = json!({"const":op});
+    }
     for key in required
         .iter()
         .copied()
-        .chain(optional.split_whitespace())
-        .chain(inline_fields(op))
-        .chain(["root", "agent", "detail"])
+        .chain(common.split_whitespace())
+        .chain(advanced.split_whitespace().filter(|_| !compact))
+        .chain(inline(op, compact))
+        .chain(["root", "agent"])
+        .chain((!compact || matches!(op, Op::Read | Op::Context)).then_some("detail"))
     {
         properties[key] = property(op, key);
     }
-    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+    let mut spec = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    for rule in rules(op, compact) {
+        rule.describe(&mut spec);
+    }
+    spec
+}
+
+// Cross-field constraints belong to operations. Check them directly and
+// publish the same rules to clients without interpreting JSON Schema at runtime.
+struct Rule {
+    keys: &'static str,
+    equals: Option<Value>,
+    needs: Option<&'static str>,
+    excludes: &'static str,
+}
+
+fn rules(op: Op, compact: bool) -> impl Iterator<Item = Rule> {
+    let needs = |keys, field| Rule {
+        keys,
+        equals: None,
+        needs: Some(field),
+        excludes: "",
+    };
+    let rules = match op {
+        Op::Open => vec![
+            needs("content formal modules distinct", "objective"),
+            Rule {
+                keys: "root",
+                equals: None,
+                needs: None,
+                excludes: "objective",
+            },
+        ],
+        Op::Context => vec![
+            needs("revision", "id"),
+            Rule {
+                excludes: "area kind since",
+                ..needs("limit offset pageGuard", "id")
+            },
+            Rule {
+                equals: Some(json!(true)),
+                excludes: "area kind since limit offset pageGuard",
+                ..needs("review", "id")
+            },
+        ],
+        Op::Read => vec![needs("job", "revision")],
+        Op::Job => vec![needs("limit offset", "field")],
+        Op::Write | Op::Check | Op::Run => vec![
+            needs("id", "revision"),
+            needs(
+                match op {
+                    Op::Write => "revision append addLinks removeLinks",
+                    Op::Run => "revision against",
+                    _ => "revision",
+                },
+                "id",
+            ),
+        ],
+        Op::Finalize => vec![
+            needs("paperRevision format metadata", "paper"),
+            Rule {
+                equals: Some(json!("palomar")),
+                ..needs("format", "metadata")
+            },
+        ],
+        _ => vec![],
+    };
+    rules
+        .into_iter()
+        .chain(inline(op, compact).map(|field| Rule {
+            keys: "id",
+            equals: None,
+            needs: None,
+            excludes: field,
+        }))
+}
+
+impl Rule {
+    fn describe(&self, spec: &mut Value) {
+        for key in self.keys.split_whitespace() {
+            if spec["properties"].get(key).is_none() {
+                continue;
+            }
+            if let Some(expected) = &self.equals {
+                spec["if"] = json!({"required":[key],"properties":{(key):{"const":expected}}});
+            }
+            if let Some(field) = self.needs {
+                if self.equals.is_some() {
+                    spec["then"]["required"] = json!([field]);
+                } else {
+                    spec["dependentRequired"][key] = json!([field]);
+                }
+            }
+            for field in self.excludes.split_whitespace() {
+                if spec["properties"].get(field).is_some() {
+                    let constraint = if self.equals.is_some() {
+                        &mut spec["then"]
+                    } else {
+                        &mut spec["dependentSchemas"][key]
+                    };
+                    constraint["properties"][field] = json!(false);
+                }
+            }
+        }
+    }
+
+    fn check(&self, value: &Value) -> Result<()> {
+        for key in self.keys.split_whitespace() {
+            let Some(actual) = value.get(key) else {
+                continue;
+            };
+            if self
+                .equals
+                .as_ref()
+                .is_some_and(|expected| expected != actual)
+            {
+                continue;
+            }
+            if let Some(field) = self.needs {
+                ensure!(value.get(field).is_some(), "Provide {field} for {key}");
+            }
+            for field in self.excludes.split_whitespace() {
+                ensure!(value.get(field).is_none(), "Cannot use {field} with {key}");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn reference() -> Value {
     json!({
-        "description":"Pass the returned {root,id,revision} pin. Local {id,revision} is also accepted. After substantive edits, material links require a revision.",
         "anyOf":[{"type":"string"}, {
             "type":"object","required":["id","revision"],"additionalProperties":false,
             "properties":{"root":{"type":"string"},"id":{"type":"string"},"revision":{"type":"integer","minimum":1}}
@@ -110,7 +257,7 @@ fn property(op: Op, key: &str) -> Value {
             json!({"type":"string","description":"Saved, unconditional Lean proof or refutation of the full original root. Include paper for the standard publication package. Omit paper for Lean and receipt only."})
         }
         "id" => {
-            json!({"type":"string","description":"Use an ID returned by context or search. Follow eventsRequest to wait for new records."})
+            json!({"type":"string","description":"ID from context or search."})
         }
         "query" if op == Op::Search => {
             json!({"type":"string","description":"Omit to browse saved records, newest first. Follow readRequest for the exact revision."})
@@ -133,7 +280,7 @@ fn property(op: Op, key: &str) -> Value {
         "kind" => json!({"type":"string","examples":PRIMITIVES}),
         "root" => json!({"type":"string","description":"Investigation UUID"}),
         "area" => {
-            json!({"type":"string","description":"Optional work area. Reuse existing names or nest with a spaced slash, e.g. Graph theory / Packing."})
+            json!({"type":"string","description":"Reuse areas or nest as A / B."})
         }
         "agent" => json!({"type":"string","description":"Stable author name"}),
         "objective" => {
@@ -149,9 +296,8 @@ fn property(op: Op, key: &str) -> Value {
         "proves" | "refutes" => {
             let mut target = reference();
             let verb = if key == "proves" { "prove" } else { "refute" };
-            target["description"] = json!(format!(
-                "Pin the statement this argument or proof aims to {verb}. Replaces the existing conclusion on edit. A link alone gives no verdict."
-            ));
+            target["description"] =
+                json!(format!("Statement to {verb}. Replaces the prior target."));
             target
         }
         "certify" => json!({"type":"boolean","description":"Replay a proof before export"}),
@@ -185,18 +331,12 @@ fn property(op: Op, key: &str) -> Value {
         "modules" => json!({"type":"array","items":{"type":"string"}}),
         "uses" | "requires" | "inputs" | "related" => {
             let description = match key {
-                "uses" => {
-                    "In prose, cite evidence. In Lean, supply definitions or proof pins from search. Check or finalize a consumer to refresh compatible helper bodies."
-                }
-                "requires" => {
-                    "Statements assumed by an argument or proof. A Lean proof with assumptions establishes an implication."
-                }
-                "inputs" => {
-                    "Ordered records sent to a program on stdin. Also accepted as an alias for uses in prose."
-                }
-                _ => "Background references only. Changes do not mark this work stale.",
+                "uses" => "Evidence or Lean helper pins.",
+                "requires" => "Assumed statements. Lean proves an implication.",
+                "inputs" => "Ordered stdin records, or uses in prose.",
+                _ => "Background only.",
             };
-            json!({"type":"array","description":format!("{description} On edit, replace this list. Omit to keep it or send [] to clear."),"items":reference()})
+            json!({"type":"array","description":description,"items":reference()})
         }
         "limit" if matches!(op, Op::Search | Op::Library) => {
             json!({"type":"integer","minimum":1,"maximum":MAX_SEARCH_HITS})
@@ -224,11 +364,21 @@ fn property(op: Op, key: &str) -> Value {
     }
 }
 
-pub(super) static SPECS: LazyLock<HashMap<Op, Value>> = LazyLock::new(|| {
+pub(crate) static COMPACT: LazyLock<HashMap<Op, Value>> = LazyLock::new(|| {
     PRIMARY
         .iter()
-        .chain(ADVANCED)
-        .map(|&op| (op, options(op)))
+        .map(|entry| entry.op)
+        .chain([Op::Schema])
+        .map(|op| (op, options(op, true)))
+        .collect()
+});
+
+pub(crate) static SPECS: LazyLock<HashMap<Op, Value>> = LazyLock::new(|| {
+    PRIMARY
+        .iter()
+        .map(|entry| entry.op)
+        .chain(ADVANCED.iter().copied())
+        .map(|op| (op, options(op, false)))
         .collect()
 });
 
@@ -237,16 +387,34 @@ pub(crate) fn describe(q: &Value) -> Result<Value> {
         return Ok(SPECS[&operation(name)?].clone());
     }
     Ok(json!({
-        "operations":PRIMARY, "advanced":ADVANCED, "kinds":PRIMITIVES, "links":RELS,
+        "operations":primary_ops(), "advanced":ADVANCED, "kinds":PRIMITIVES, "links":RELS,
         "next":{"op":"schema","for":"write"}
     }))
 }
 
+fn required(value: &Value, names: &Value, path: &str) -> Result<()> {
+    for name in names.as_array().into_iter().flatten() {
+        let key = name.as_str().context("Invalid required field in schema")?;
+        ensure!(value.get(key).is_some(), "Provide {key} for {path}");
+    }
+    Ok(())
+}
+
+pub(super) fn validate(op: Op, value: &Value, spec: &Value, path: &str) -> Result<()> {
+    validate_field(value, spec, path)?;
+    for rule in rules(op, false) {
+        rule.check(value)?;
+    }
+    Ok(())
+}
+
 // The same schema keywords cover the request, arrays and link objects.
-pub(super) fn validate(value: &Value, spec: &Value, path: &str) -> Result<()> {
+fn validate_field(value: &Value, spec: &Value, path: &str) -> Result<()> {
     if let Some(choices) = spec["anyOf"].as_array() {
         ensure!(
-            choices.iter().any(|s| validate(value, s, path).is_ok()),
+            choices
+                .iter()
+                .any(|s| validate_field(value, s, path).is_ok()),
             "Expected an ID or {{root,id,revision}} pin for {path}"
         );
         return Ok(());
@@ -276,21 +444,16 @@ pub(super) fn validate(value: &Value, spec: &Value, path: &str) -> Result<()> {
                         ("run", "source") => "Supply program text in a language field such as python, or use language and content together".into(),
                         _ => format!("Unexpected field {key:.64} on {path}"),
                     })?;
-                validate(field, property, key)?;
+                validate_field(field, property, key)?;
             }
-            if let Some(names) = spec["required"].as_array() {
-                for name in names {
-                    let key = name.as_str().context("Invalid required field in schema")?;
-                    ensure!(object.contains_key(key), "Provide {key} for {path}");
-                }
-            }
+            required(value, &spec["required"], path)?;
         }
         Some("array") => {
             for item in value
                 .as_array()
                 .with_context(|| format!("Expected an array for {path}"))?
             {
-                validate(item, &spec["items"], path)?;
+                validate_field(item, &spec["items"], path)?;
             }
         }
         Some("integer") => {

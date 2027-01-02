@@ -75,7 +75,11 @@ try {
   let objectiveHash
   for (const format of ['paper','palomar']) {
     const extra = format === 'paper' ? [] : ['--format', format]
-    const out = format === "paper" ? stream([JSON.stringify({...finish,timeoutMs:450000})])[1] : JSON.parse(run(...request, '--paper-revision', '1', '--metadata', 'metadata.json', '--timeout-ms', '450000', ...extra))
+    let out = format === "paper" ? stream([JSON.stringify({...finish,timeoutMs:450000,wait:false})])[1] : JSON.parse(run(...request, '--paper-revision', '1', '--metadata', 'metadata.json', '--timeout-ms', '450000', ...extra))
+    if (format === 'paper') {
+      assert.equal(out.status, 'pending')
+      for (let i = 0; i < 40 && out.next; i++) out = stream([JSON.stringify(out.next)])[1]
+    }
     console.log(format, out.directory, out.comparator)
     assert.equal(out.status, 'finalized')
     const original = fs.readFileSync(out.receipt,'utf8')

@@ -125,7 +125,12 @@ impl Brief {
 // Link identities remain exact even when another agent has edited the target.
 fn reference(db: &Index<'_>, owner: Row<'_>, link: &super::Link, review: bool) -> Value {
     let mut pin = db.pin(owner, link);
-    pin["readRequest"] = read_pin(db.root.id(), &link.id, Some(link.revision), review);
+    pin["readRequest"] = db.route.request(read_pin(
+        db.root.id(),
+        &link.id,
+        Some(link.revision),
+        review,
+    ));
     if !review && let Target::Current(target) = db.target(owner, link) {
         pin["status"] = target.facts.state.name().into();
         if link.is_claim() {
@@ -180,8 +185,11 @@ fn retest(db: &Index<'_>, row: Row<'_>) -> Option<Value> {
     {
         return None;
     }
-    Some(json!({"op":"run","root":db.root.id(),"id":row.id(),
-        "revision":row.record.revision,"against":head.record.revision}))
+    Some(
+        db.route
+            .request(json!({"op":"run","root":db.root.id(),"id":row.id(),
+        "revision":row.record.revision,"against":head.record.revision})),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,7 +208,7 @@ fn summary(db: &Index<'_>, row: Row<'_>, view: View, cap: usize) -> Option<Value
         row.card()
     };
     if view == View::Neighbor {
-        data["readRequest"] = row.read(db.root.id(), false);
+        data["readRequest"] = db.route.request(row.read(db.root.id(), false));
     }
     // A long declaration name or escaped label must never hide an obligation
     // or stale proof. Reserve its state and exact read before adding labels.
@@ -327,7 +335,7 @@ fn navigation(
         changes.iter().all(|e| {
             let change = json!({
                 "seq":e.seq,"id":e.id,"agent":e.agent,"status":e.status,
-                "revision":e.revision,"readRequest":e.read_request()
+                "revision":e.revision,"readRequest":db.route.request(e.read_request())
             });
             o.push("changes", change)
         })
@@ -336,15 +344,24 @@ fn navigation(
         out.omit();
     } else {
         out.data.as_object_mut().unwrap().remove("changesTruncated");
-        if out.data.get("eventsRequest").is_none() {
-            out.field("eventsRequest", &events_request(db.root.id(), cursor));
+        if (q.detail || q.since.is_some() || db.scope.total > 1)
+            && out.data.get("eventsRequest").is_none()
+        {
+            out.field(
+                "eventsRequest",
+                &db.route.request(events_request(db.root.id(), cursor)),
+            );
         }
         let mut next = q.request();
         next["since"] = json!(cursor);
         out.field("nextRequest", &next);
     }
+    if !q.detail && db.scope.total <= 1 && q.kind.is_none() && q.area.is_none() {
+        return;
+    }
     let mut browse = Query {
         op: crate::protocol::Op::Search,
+        route: q.route,
         root: q.root.clone(),
         area: q.area.clone(),
         kind: q.kind.clone(),
@@ -364,24 +381,28 @@ fn objective(out: &mut Brief, db: &Index<'_>, q: &Query, focused: bool) {
             out.text("completion", "The current target differs from the opening Lean statement. Only the original objective can resolve this investigation.");
         } else if let Some(message) = db.root.facts.finish.and_then(|f| f.message()) {
             out.text("completion", message);
-        } else {
-            out.text("completion", crate::protocol::COMPLETION);
-            if let Some((_, request)) = db
-                .incoming(db.root.id())
-                .iter()
-                .filter_map(|(proof, _)| {
-                    Some((proof.checked(), proof.facts.finish?.request(&proof.record)?))
-                })
-                .max_by_key(|(checked, _)| *checked)
-            {
-                out.field("finishRequest", &request);
+        } else if let Some((_, request)) = db
+            .incoming(db.root.id())
+            .iter()
+            .filter_map(|(proof, _)| {
+                Some((proof.checked(), proof.facts.finish?.request(&proof.record)?))
+            })
+            .max_by_key(|(checked, _)| *checked)
+        {
+            if request["op"] == "finalize" {
+                out.text("completion", crate::protocol::COMPLETION);
             }
+            out.field("finishRequest", &q.route.request(request));
+        } else if q.since.is_none() {
+            out.text("completion", crate::protocol::GOAL);
         }
     }
     out.text("target", root.record.formal());
     let title = &root.record.title;
     if root.record.revision > 1 {
-        let original = read_pin(root.id(), root.id(), Some(1), q.review);
+        let original = db
+            .route
+            .request(read_pin(root.id(), root.id(), Some(1), q.review));
         out.field("originalRequest", &original);
     }
     if !title.is_empty() {
@@ -424,7 +445,7 @@ fn overview(
             let mut next = proof.pin(db.root.id());
             next["op"] = json!("export");
             json!({"id":proof.id(), "revision":proof.record.revision,
-                "status":proof.facts.state.name(), "nextRequest":next})
+                "status":proof.facts.state.name(), "nextRequest":q.route.request(next)})
         });
         out.within(out.left / 2, |o| o.extend("solutions", solutions));
     }
@@ -432,7 +453,7 @@ fn overview(
         out.field("areaCount", &json!(records.areas.len()));
         let link = |area: &str, count: usize| {
             json!({
-                "area":area,"records":count,"contextRequest":{"op":"context","area":area,"root":db.root.id()}
+                "area":area,"records":count,"contextRequest":q.route.request(json!({"op":"context","area":area,"root":db.root.id()}))
             })
         };
         // A single oversized name must not hide every smaller sibling.
@@ -465,9 +486,9 @@ fn overview(
     }
 }
 
-fn dependent(root: &str, r: Row<'_>, link: &super::Link) -> Value {
+fn dependent(db: &Index<'_>, r: Row<'_>, link: &super::Link) -> Value {
     json!({"id":r.id(),"revision":r.record.revision,"rel":link.rel,"input":link.id,
-        "inputRevision":link.revision,"status":r.facts.state.name(),"readRequest":r.read(root,false)})
+        "inputRevision":link.revision,"status":r.facts.state.name(),"readRequest":db.route.request(r.read(db.root.id(),false))})
 }
 
 // Reserve the continuation before filling the page. Only changes to the
@@ -489,7 +510,9 @@ fn dependents(
     let paged = q.context_mode() == ContextMode::Dependents;
     let start = q.offset.unwrap_or(0).min(total);
     let root = db.root.id();
-    let mut next = json!({"op":"context","root":root,"id":focus.id(),"offset":0});
+    let mut next = q
+        .route
+        .request(json!({"op":"context","root":root,"id":focus.id(),"offset":0}));
     if let Some(limit) = q.limit {
         next["limit"] = json!(limit);
     }
@@ -539,7 +562,7 @@ fn dependents(
             rows.into_iter()
                 .skip(start)
                 .take(limit)
-                .map(|(r, l)| dependent(root, r, l)),
+                .map(|(r, l)| dependent(db, r, l)),
         )
     });
     let count = array(&out.data, "dependents").len();
@@ -590,9 +613,11 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
     });
     let revision = historical.map_or(root.record.revision, |p| p.revision);
     let mut data = json!({"root":root.id(),"revision":revision,
-        "readRequest":focus.read(root.id(),q.review)});
+        "readRequest":db.route.request(focus.read(root.id(),q.review))});
     if focused {
-        data["objectiveRequest"] = read_pin(root.id(), root.id(), Some(revision), q.review);
+        data["objectiveRequest"] =
+            db.route
+                .request(read_pin(root.id(), root.id(), Some(revision), q.review));
         // Reserve a revision-bound focus even if the question fills the budget.
         data["focus"] = focus.identity();
         data["focus"]["truncated"] = json!(true);
@@ -605,7 +630,10 @@ pub(super) fn context(q: &Query, db: &Index<'_>, events: &[crate::store::Event])
         if (q.detail || q.since.is_some()) && events.last().is_some_and(|event| event.seq > q.since)
         {
             // Reserve the recovery link and flag before allocating optional fields.
-            data["eventsRequest"] = events_request(root.id(), q.since.unwrap_or_default() as u64);
+            data["eventsRequest"] = db.route.request(events_request(
+                root.id(),
+                q.since.unwrap_or_default() as u64,
+            ));
             data["changesTruncated"] = json!(true);
         }
         if q.area.is_none() {

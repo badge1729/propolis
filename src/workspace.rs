@@ -29,6 +29,7 @@ struct State {
     stopping: bool,
     running: HashMap<String, Arc<AtomicBool>>,
     queue_errors: HashMap<Lane, String>,
+    publications: Vec<finalize::Publication>,
 }
 struct Shared {
     project: PathBuf,
@@ -93,6 +94,7 @@ impl Workspace {
                 stopping: false,
                 running: HashMap::new(),
                 queue_errors: HashMap::new(),
+                publications: Vec::new(),
             }),
         });
         let mut workspace = Self {
@@ -140,19 +142,29 @@ impl Workspace {
     /// Returns an error for malformed requests, ambiguous investigations,
     /// stale revisions, unavailable dependencies or storage failures.
     pub fn handle(&self, request: Value) -> Result<Value> {
-        self.handle_observed(request, || false)
+        self.handle_observed(request, Default::default(), || false)
     }
 
     // Disconnecting abandons a wait. Only an explicit cancellation can stop a durable job.
     pub(crate) fn handle_observed(
         &self,
         request: Value,
+        route: protocol::Route,
         cancelled: impl Fn() -> bool,
     ) -> Result<Value> {
+        let scoped = |mut q: protocol::Query| {
+            q.route = route;
+            q
+        };
         match protocol::decode(request)? {
-            Command::Answer(value) => Ok(value),
-            Command::Query(query) => self.query(query, &cancelled),
-            Command::Search(query, sources) => self.search(query, sources, &cancelled),
+            Command::Answer(mut value) => {
+                if let Some(next) = value.get_mut("next") {
+                    *next = route.request(next.take());
+                }
+                Ok(value)
+            }
+            Command::Query(query) => self.query(scoped(query), &cancelled),
+            Command::Search(query, sources) => self.search(scoped(query), sources, &cancelled),
             Command::Open {
                 agent,
                 seed,
@@ -164,10 +176,10 @@ impl Workspace {
                     resume.id = Some(root.clone());
                 }
                 resume.root = Some(root);
-                self.query(resume, &cancelled)
+                self.query(scoped(resume), &cancelled)
             }
-            Command::Change(change) => self.mutate(*change, &cancelled),
-            Command::Wait { query, timeout } => self.job_reply(&query, timeout, &cancelled),
+            Command::Change(change) => self.mutate(*change, route, &cancelled),
+            Command::Wait { query, timeout } => self.job_reply(&scoped(query), timeout, &cancelled),
             Command::Cancel { root, job } => self.cancel(root.as_deref(), &job),
         }
     }

@@ -66,6 +66,12 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
           node scripts/test-release.mjs "$exe"
           node scripts/test-install.mjs "$exe"
+          python3 scripts/package-plugin.py "$exe" target/plugin.zip
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            node scripts/test-mcp.mjs "$exe" target/plugin.zip --lean
+          else
+            node scripts/test-mcp.mjs "$exe" target/plugin.zip
+          fi
       - name: Check compatibility with the published v0.5.0 reader
         shell: bash
         run: |

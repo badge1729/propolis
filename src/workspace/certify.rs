@@ -191,7 +191,7 @@ impl Store {
     }
 }
 
-impl Workspace {
+impl super::Shared {
     pub(super) fn await_certificate(
         &self,
         proof: &Record,
@@ -230,7 +230,7 @@ impl Workspace {
             });
         }
 
-        let shared = &self.shared;
+        let shared = self;
         let env = shared.fingerprint(cancelled)?;
         (!cancelled()).then_some(()).context("Call cancelled")?;
         let check = done.take_result()?;
@@ -242,7 +242,9 @@ impl Workspace {
         proof.accepted_evidence(&state.db, &verified.identity)?;
         Ok(verified.identity.clone())
     }
+}
 
+impl Workspace {
     /// The caller owns a disposable snapshot. No publication or UI operation.
     pub(crate) fn replay(
         &self,
@@ -285,12 +287,13 @@ impl Workspace {
                     chain,
                 )
                 .map_err(ReplayFailure::Input)?;
-            let id = self.enqueue(&state, saved, &env, "verify", &spec)?;
+            let (id, _) = self.enqueue(&state, saved, &env, "verify", &spec)?;
             tx.commit().map_err(anyhow::Error::from)?;
             id
         };
         self.shared.ready.notify_all();
-        self.await_certificate(saved, &job, deadline.remaining_ms()?, &expired)
+        self.shared
+            .await_certificate(saved, &job, deadline.remaining_ms()?, &expired)
     }
 }
 

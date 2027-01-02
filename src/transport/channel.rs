@@ -451,8 +451,8 @@ pub(super) fn reply(stream: &Stream, bytes: &[u8]) -> Result<()> {
 // finish earlier with a pending job. Match the workspace wait contract.
 fn reply_budget(request: &Value) -> Duration {
     let wait_ms = match request["op"].as_str() {
-        Some("finalize") => {
-            crate::certification_wait_ms(request["timeoutMs"].as_u64()) + crate::PACKAGE_MS
+        Some("finalize") if request["wait"] != false && request.get("waitMs").is_none() => {
+            crate::publication_wait_ms(request["timeoutMs"].as_u64())
         }
         Some("events") => request["waitMs"].as_u64().unwrap_or(0).min(60_000),
         Some("job") if request["wait"] != true => 0,
@@ -520,8 +520,8 @@ pub(super) fn exchange(
     } else {
         drop(stream);
     }
-    if let Some(error) = response["error"].as_str() {
-        bail!("{error}")
+    if response.get("error").is_some() {
+        return Err(serde_json::from_value::<crate::Failure>(response)?.into());
     }
     ensure!(response.get("answer").is_some(), "Invalid service response");
     Ok(response["answer"].take())
@@ -564,7 +564,11 @@ fn reply_deadline_preserves_long_waits_and_bounds_ordinary_calls() {
         reply_budget(&json!({"op":"check","wait":false,"waitMs":u64::MAX})),
         allowance
     );
-    let normal = reply_budget(&json!({"op":"finalize","waitMs":0}));
+    assert_eq!(
+        reply_budget(&json!({"op":"finalize","waitMs":0})),
+        allowance
+    );
+    let normal = reply_budget(&json!({"op":"finalize"}));
     assert_eq!(
         normal,
         allowance + Duration::from_secs(3600) + Duration::from_millis(crate::PACKAGE_MS)

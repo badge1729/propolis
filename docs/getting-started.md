@@ -4,7 +4,7 @@ One executable runs the CLI, local service and optional MCP server. You can star
 
 ## Install and open a project
 
-If you received an executable, use its path wherever this guide says `propolis`. Otherwise check PATH and `~/.local/bin`, use the installer below or [download a release](https://github.com/badge1729/propolis/releases/latest). For an unreleased version, [build from source](../CONTRIBUTING.md#build-from-source). Run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
+If you received an executable, use its path wherever this guide says `propolis`. Otherwise check `~/.local/bin` and PATH, use the installer below or [download a release](https://github.com/badge1729/propolis/releases/latest). For an unreleased version, [build from source](../CONTRIBUTING.md#build-from-source). Run `propolis --version` and check the [upgrade instructions](operations.md#back-up-and-upgrade) before opening an older project.
 
 ### Published releases
 
@@ -29,6 +29,8 @@ $p = & $installer
 ```
 
 After installation, replace `propolis` in the commands below with `"$p"` on Linux and macOS or `& $p` in PowerShell.
+
+The default installer and native plugin share `~/.local/bin/propolis` (`propolis.exe` on Windows). New installations track published releases. Set `PROPOLIS_AUTO_UPDATE=0` in the launching environment for offline use, or [pin a version](operations.md#back-up-and-upgrade).
 
 The installer reuses an identical executable and preserves any different one. From v0.5.0 onward, use `propolis update`. If you have older projects, keep their original executable and [install separately](operations.md#back-up-and-upgrade) with `--install-dir DIR` or `-InstallDir DIR`.
 
@@ -85,7 +87,7 @@ To find a project, run `propolis sessions --recent`. List its investigation IDs 
 
 - **JSON Lines** · Start with a title as shown above. For an existing root, run `propolis agent --project DIR --root UUID --agent NAME` and keep the process open. Send one request per line, starting with `{}`.
 - **One request** · Pipe a JSON object to `propolis request --project DIR --root UUID --agent NAME -`.
-- **MCP** · Run `propolis config --project DIR --root UUID --agent reviewer` to print the configuration. The `propolis_run` tool takes the same JSON objects. Explicit request fields override client defaults.
-- **Optional skills** · Run `propolis setup codex` or `propolis setup claude` to install the [agent skill](../skills/propolis/SKILL.md) for the current user. Start a new session to discover it.
+- **MCP** · [Install the shared plugin](../plugins/propolis/README.md) or run `propolis config --project DIR --root UUID --agent reviewer` to print a pinned configuration. Named tools expose common fields from the CLI schema. Run programs with `propolis_experiment`. Send complete JSON requests through `propolis_run`.
+- **Optional skills** · Run `propolis setup codex` or `propolis setup claude` to install the [agent skill](../plugins/propolis/skills/propolis/SKILL.md) for the current user. Start a new session to discover it.
 
 [Verify a proof](operations.md#verify-a-result) · [Workspace viewer](../src/desktop/README.md) · [CLI reference](operations.md)

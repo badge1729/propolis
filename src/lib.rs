@@ -56,14 +56,102 @@ pub use protocol::{demo, guide, schema};
 pub use workspace::Workspace;
 
 /// Shared instruction for agents entering an investigation.
-pub const WORKSPACE_HINT: &str = "Work entirely in Propolis. Share one project and root with collaborators. Choose your methods. Save useful results. Scratch notes are optional.";
+pub const WORKSPACE_HINT: &str = "Work entirely in Propolis. Share the project and root with collaborators. Save useful results and report gaps.";
 
 /// Optional presentation guidance for agents starting an investigation.
 pub const WRITING_HINT: &str = "Use descriptive titles, Markdown, `$x$` and `$$x$$`. Revise existing documents and reuse work areas. Nest with `Area / Subarea`.";
 
+// Preserve recovery data across worker and service boundaries, including
+// contextual errors added after a revision check failed.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Failure {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum Recovery {
+    Revision(String, String, i64),
+    Search(String),
+    Schema(protocol::Op),
+}
+
+impl Failure {
+    fn missing(root: &str, id: &str) -> anyhow::Error {
+        Self {
+            error: format!("Unknown record {id:.64} in this investigation. Search for saved IDs or follow eventsRequest from context."),
+            recovery: Some(Recovery::Search(root.into())),
+        }.into()
+    }
+
+    fn invalid(op: protocol::Op, error: anyhow::Error) -> anyhow::Error {
+        Self {
+            error: error.to_string(),
+            recovery: Some(Recovery::Schema(op)),
+        }
+        .into()
+    }
+
+    fn revision(record: &Record) -> Self {
+        Self {
+            error: format!(
+                "Provide current revision {} for {}. Read it again before retrying.",
+                record.revision, record.id
+            ),
+            recovery: Some(Recovery::Revision(
+                record.root.clone(),
+                record.id.clone(),
+                record.revision,
+            )),
+        }
+    }
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(e: anyhow::Error) -> Self {
+        Self {
+            error: format!("{e:#}"),
+            recovery: e.downcast_ref::<Self>().and_then(|f| f.recovery.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 /// The command line, JSON Lines and MCP return the same actionable error chain.
 pub fn diagnostic(error: anyhow::Error) -> serde_json::Value {
-    serde_json::json!({"status":"error","error":format!("{error:#}")})
+    diagnostic_for(error, protocol::Route::default())
+}
+
+fn diagnostic_for(error: anyhow::Error, route: protocol::Route) -> serde_json::Value {
+    let failure = Failure::from(error);
+    let mut reply = serde_json::json!({"status":"error","error":failure.error});
+    if let Some(recovery) = failure.recovery {
+        let (code, next) = match recovery {
+            Recovery::Revision(root, id, revision) => (
+                "revision_conflict",
+                reading::read_pin(root, id, Some(revision), false),
+            ),
+            Recovery::Search(root) => (
+                "unknown_record",
+                serde_json::json!({"op":"search","root":root}),
+            ),
+            Recovery::Schema(op) => (
+                "invalid_request",
+                serde_json::json!({"op":"schema","for":op}),
+            ),
+        };
+        reply["code"] = code.into();
+        reply["next"] = route.request(next);
+    }
+    reply
 }
 
 // Execution and client deadlines share these budgets.
@@ -74,6 +162,10 @@ const PACKAGE_MS: u64 = 600_000;
 // Keep the normal hour for queueing and cold starts.
 fn certification_wait_ms(timeout_ms: Option<u64>) -> u64 {
     3_600_000 + timeout_ms.unwrap_or(0).min(lean::MAX_TIME)
+}
+
+fn publication_wait_ms(timeout_ms: Option<u64>) -> u64 {
+    certification_wait_ms(timeout_ms) + PACKAGE_MS
 }
 
 /// Content addresses and execution receipts use the same lowercase SHA-256 encoding.

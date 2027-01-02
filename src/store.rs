@@ -88,7 +88,7 @@ mod tests;
 use crate::{Kind, Record, digest};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
-use rusqlite::{Connection, OpenFlags, Row, config::DbConfig, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, config::DbConfig, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -424,7 +424,8 @@ impl Store {
                 [root, id],
                 |row| row.get(0),
             )
-            .with_context(|| format!("Unknown record {id} in this investigation"))
+            .optional()?
+            .ok_or_else(|| crate::Failure::missing(root, id))
     }
 
     // Decimal length and lexical order preserve the full u64 range without

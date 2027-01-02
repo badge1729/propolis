@@ -70,14 +70,21 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           mkdir dist
           cp "target/$TARGET/release/propolis$suffix" "dist/$ASSET"
+      - name: Bundle the native plugin
+        run: |
+          plugin="dist/propolis-plugin-${ASSET#propolis-}"
+          plugin="${plugin%.exe}.zip"
+          python3 scripts/package-plugin.py "dist/$ASSET" "$plugin"
+          echo "PLUGIN=$plugin" >> "$GITHUB_ENV"
       - name: Test the download and installer outside the checkout
         run: |
           node scripts/test-release.mjs "dist/$ASSET"
           node scripts/test-install.mjs "dist/$ASSET"
+          node scripts/test-mcp.mjs "dist/$ASSET" "$PLUGIN"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 7
 
@@ -117,7 +124,8 @@ jobs:
           cp scripts/install.sh scripts/install.ps1 LICENSE dist/
           cd dist
           assets=(propolis-windows-x86_64.exe propolis-linux-{x86_64,aarch64}
-                  propolis-macos-{x86_64,aarch64} install.sh install.ps1 LICENSE)
+                  propolis-macos-{x86_64,aarch64} install.sh install.ps1 LICENSE
+                  propolis-plugin-windows-x86_64.zip propolis-plugin-{linux,macos}-{x86_64,aarch64}.zip)
           test "$(find . -type f | wc -l)" -eq "${#assets[@]}"
           sha256sum "${assets[@]}" > SHA256SUMS
       - name: Attest the binaries, installers and checksums

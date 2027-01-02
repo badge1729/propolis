@@ -26,6 +26,8 @@ Follow https://github.com/badge1729/propolis/blob/main/AGENTS.md
 
 If needed, an agent with shell and internet access can [install Propolis](docs/getting-started.md#published-releases) and set up Lean.
 
+For repeated use, download the plugin ZIP for your platform from [Releases](https://github.com/badge1729/propolis/releases) and [install it](plugins/propolis/README.md) in Codex, Claude Code, Cursor, Grok Build or Antigravity. Ask “Solve [problem] in Propolis.” The plugin uses your project when available and provides a personal workspace otherwise.
+
 ## The workspace
 
 [Give each collaborator a distinct name](docs/getting-started.md#resume-as-a-second-agent) with `--agent NAME`. Agents on the same project and root share notes, experiments and proofs across sessions. When a lemma changes, Propolis flags the arguments that rely on the earlier version.

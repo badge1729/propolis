@@ -71,7 +71,11 @@ enum Command {
         /// Restore the previous local executable without downloading anything.
         #[arg(long, conflicts_with = "version")]
         rollback: bool,
+        #[arg(long, hide=true, conflicts_with_all=["version","rollback"])]
+        automatic: bool,
     },
+    #[command(hide = true)]
+    InstallChannel { channel: String },
     /// Show example requests and workspace conventions.
     Guide,
     #[command(hide = true)]
@@ -107,11 +111,11 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Print the JSON request schema used by MCP.
+    /// Print the request field overview. Use request with op=schema and for=OP for exact constraints.
     Schema,
     /// Read JSON Lines. A title returns context immediately. With --root, send {} to read context.
     Agent(Start),
-    /// Start an MCP stdio server exposing propolis_run.
+    /// Serve Propolis tools over MCP stdio. --project pins a single trusted directory.
     Mcp(Session),
     /// Print an MCP client configuration for this project and agent.
     Config(Session),
@@ -192,8 +196,41 @@ fn print_json(value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn default_project() -> Result<PathBuf> {
+// One persistent project per user. The existing root UUID and title index
+// already isolate investigations. Never put a .propolis marker in HOME.
+fn personal_project() -> Result<PathBuf> {
+    let home = env::home_dir()
+        .filter(|path| path.is_absolute())
+        .context("Cannot find a home directory. Set PROPOLIS_WORKSPACES to a project directory.")?;
+    let project = home.join(".local/share/propolis/workspace");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(&project)
+        .with_context(|| format!("Creating default project {}", project.display()))?;
+    Ok(project)
+}
+
+fn default_project(plugin: Option<&Path>) -> Result<PathBuf> {
     let cwd = env::current_dir()?;
+    if let Some(plugin) = plugin {
+        if let Some(host) = env::var_os("CLAUDE_PROJECT_DIR").filter(|v| !v.is_empty()) {
+            let host = PathBuf::from(host);
+            ensure!(host.is_absolute(), "CLAUDE_PROJECT_DIR must be absolute");
+            if !transport::project_path(&host)?.starts_with(plugin) {
+                return Ok(host);
+            }
+        }
+        // Do not walk past a plugin cache into its enclosing repository.
+        if transport::project_path(&cwd)?.starts_with(plugin) {
+            return personal_project();
+        }
+    }
     for dir in cwd.ancestors() {
         // A missing database may still have recoverable history. Never
         // redirect commands past that project to a parent investigation.
@@ -204,6 +241,12 @@ fn default_project() -> Result<PathBuf> {
         {
             return Ok(dir.to_path_buf());
         }
+    }
+    if plugin.is_some() {
+        return match cwd.ancestors().find(|p| p.join(".git").exists()) {
+            Some(dir) => Ok(dir.to_path_buf()),
+            None => personal_project(),
+        };
     }
     Ok(cwd)
 }
@@ -247,7 +290,7 @@ fn config(project: &Path, agent: Option<String>, memory: bool, session: Session)
     if let Some(root) = session.root {
         args.extend([json!("--root"), json!(root)]);
     }
-    let value = json!({"mcpServers":{"propolis-workspace":{
+    let value = json!({"mcpServers":{"propolis":{
         "command":json_path(&env::current_exe()?)?,"args":args
     }}});
     writeln!(
@@ -357,10 +400,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
         "This command requires a persistent project"
     );
     let explicit = cli.project.is_some();
-    let project = match cli.project {
-        Some(path) => path,
-        None if matches!(cli.command, Command::Init { .. }) => env::current_dir()?,
-        None => default_project()?,
+    let plugin = if matches!(cli.command, Command::Mcp(_)) {
+        env::var_os("PROPOLIS_PLUGIN_ROOT")
+            .map(|p| transport::project_path(Path::new(&p)))
+            .transpose()?
+    } else {
+        None
+    };
+    let projects = if !explicit && !cli.memory && matches!(cli.command, Command::Mcp(_)) {
+        env::var_os("PROPOLIS_WORKSPACES").map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+    } else {
+        None
+    };
+    let project = match (cli.project, &projects) {
+        (Some(path), _) => path,
+        (_, Some(paths)) => paths
+            .first()
+            .context("No trusted project configured")?
+            .clone(),
+        _ if matches!(cli.command, Command::Init { .. }) => env::current_dir()?,
+        _ if cli.memory => default_project(None)?,
+        _ => default_project(plugin.as_deref())?,
     };
     #[cfg(all(windows, target_arch = "x86_64"))]
     let research = matches!(
@@ -371,8 +431,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             | Command::Request { .. }
             | Command::Finalize { .. }
     );
-    let client = || -> Result<Client> {
-        let client = Client::new(&project, cli.memory, cli.agent.clone())?;
+    let connect = |path: &Path| -> Result<Client> {
+        let client = Client::new(path, cli.memory, cli.agent.clone())?;
+        if let Some(dir) = &plugin {
+            ensure!(
+                !transport::project_path(path)?.starts_with(dir),
+                "Choose a project outside the plugin directory"
+            );
+        }
         if cli.memory {
             Ok(client)
         } else {
@@ -386,6 +452,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(client)
         }
     };
+    let client = || connect(&project);
     let stream = matches!(cli.command, Command::Agent(_));
     match cli.command {
         Command::Agent(start) if start.objective.is_none() => {
@@ -452,10 +519,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(())
         }
+        Command::InstallChannel { channel } => setup::configure(&channel),
         Command::Setup { tool } => print_json(&setup::install(tool, &project)?),
-        Command::Update { version, rollback } => {
-            print_json(&setup::update(version, rollback, &project)?)
-        }
+        Command::Update {
+            version,
+            rollback,
+            automatic,
+        } => print_json(&setup::update(version, rollback, &project, automatic)?),
         Command::Sessions { recent } => print_json(&transport::sessions(recent)?),
         Command::Guide => print_json(&propolis::guide()),
         Command::Doctor { check, human } => return doctor(&project, check, human),
@@ -543,10 +613,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Stop => print_json(&transport::stop(&project)?),
         Command::Demo => print_json(&in_memory_demo(&project)?),
         Command::Mcp(session) => {
-            let client = Arc::new(client()?.with_root(session.root));
-            let result = transport::mcp_stdio(client.clone());
-            client.shutdown();
-            result
+            // The host chooses trusted directories. Never interpret tool input as a path.
+            if let Some(paths) = projects {
+                let clients = paths
+                    .into_iter()
+                    .map(|path| {
+                        ensure!(
+                            path.is_absolute(),
+                            "PROPOLIS_WORKSPACES requires absolute directories"
+                        );
+                        Ok(Arc::new(connect(&path)?.with_root(session.root)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ensure!(
+                    clients.len() == 1 || session.root.is_none(),
+                    "Use --project with --root for multiple workspaces"
+                );
+                transport::mcp_workspaces(&clients)
+            } else {
+                transport::mcp_stdio(Arc::new(client()?.with_root(session.root)))
+            }
         }
         Command::Request { json, session } => {
             let request = if json == "-" {
@@ -676,6 +762,35 @@ fn main() -> ExitCode {
     };
     #[cfg(not(windows))]
     let cli = Cli::parse();
+    if matches!(cli.command, Command::Mcp(_))
+        && !cli.memory
+        && let Some(result) = setup::managed::plugin()
+    {
+        return result.unwrap_or_else(|err| {
+            eprintln!("{err:#}");
+            ExitCode::FAILURE
+        });
+    }
+    let session = if !cli.memory
+        && matches!(
+            cli.command,
+            Command::Open(_)
+                | Command::Agent(_)
+                | Command::Mcp(_)
+                | Command::Request { .. }
+                | Command::Finalize { .. }
+                | Command::Ui { .. }
+        ) {
+        match setup::managed::Session::enter() {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("{err:#}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let startup = matches!(cli.command, Command::Serve { auto: true });
     // Protocol streams own stdout. Ordinary commands return structured errors.
     let shell = !matches!(
@@ -691,7 +806,14 @@ fn main() -> ExitCode {
             | Command::Schema
     );
     match run(cli) {
-        Ok(code) => code,
+        Ok(code) => {
+            if code == ExitCode::SUCCESS
+                && let Some(session) = session
+            {
+                session.finish();
+            }
+            code
+        }
         Err(err) => {
             if startup {
                 let _ = writeln!(

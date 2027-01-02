@@ -2,15 +2,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 const [current, baseline] = process.argv.slice(2);
 const dir = mkdtempSync(join(tmpdir(), 'propolis-compat-'));
-const exe = join(dir, basename(current));
-const previous = join(dir, '.propolis.previous');
-const receipt = join(dir, '.propolis.rollback');
+const bin = join(dir, '.local', 'bin');
+const exe = join(bin, basename(current));
+const previous = join(bin, '.propolis.previous');
+const receipt = join(bin, '.propolis.rollback');
+const plugin = join(dir, 'plugin');
+const launcher = join(plugin, 'bin', basename(current));
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const options = {
   cwd: tmpdir(), windowsHide: true, encoding: 'utf8', timeout: 90_000,
@@ -24,7 +27,16 @@ function run(project, args, status = 0) {
   return child.stdout.trim();
 }
 
+function connect() {
+  return spawnSync(launcher, ['mcp'], { ...options,
+    env: { ...options.env, PROPOLIS_PLUGIN_ROOT: plugin, PROPOLIS_AUTO_UPDATE: '0' },
+    input: JSON.stringify({ jsonrpc: '2.0', method: 'initialize', id: 1 }) + '\n' });
+}
+
 try {
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(join(plugin, 'bin'), { recursive: true });
+  copyFileSync(current, launcher);
   copyFileSync(current, exe);
   copyFileSync(baseline, previous);
   chmodSync(previous, 0o755);
@@ -36,10 +48,16 @@ try {
   assert.match(before, /^[a-f0-9]{64}$/);
   run(project, rollback);
   assert.equal(run(project, ['--version']), 'propolis 0.5.0');
+  assert.match(connect().stderr, /pinned to 0\.5\.0/);
   const archive = join(dir, 'old.prop');
   run(project, ['pack', '--output', archive]);
   run(project, rollback);
   assert.equal(hash(exe), hash(current));
+  // The older updater has no knowledge of the managed runtime's policy.
+  assert.equal(readFileSync(join(bin, '.propolis-channel'), 'utf8'), 'pinned');
+  const restoredHost = connect();
+  assert.equal(restoredHost.status, 0, restoredHost.stderr);
+  assert.equal(JSON.parse(restoredHost.stdout).result.serverInfo.name, 'propolis');
   const restored = join(dir, 'restored');
   run(restored, ['restore', archive, restored]);
   assert.equal(run(restored, ['history-digest']), before);

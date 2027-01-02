@@ -35,6 +35,8 @@ pub(crate) enum Command {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Query {
+    #[serde(skip)]
+    pub route: super::Route,
     pub op: Op,
     pub root: Option<String>,
     // Navigation can be handed to a different agent. Keep its reader's identity local.
@@ -56,6 +58,9 @@ pub(crate) struct Query {
     pub offset: Option<usize>,
     pub page_guard: Option<String>,
     pub budget: Option<usize>,
+    // Response-only overhead must not shrink the next page's requested budget.
+    #[serde(skip)]
+    pub reserved: usize,
     pub wait_ms: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub compact: bool,
@@ -155,6 +160,9 @@ impl Query {
     }
 
     pub fn budget(&self) -> usize {
+        self.requested_budget().saturating_sub(self.reserved)
+    }
+    pub fn requested_budget(&self) -> usize {
         self.budget.unwrap_or(crate::reading::DEFAULT_BUDGET)
     }
     pub fn id(&self) -> Result<&str> {
@@ -166,7 +174,7 @@ impl Query {
     pub fn request(&self) -> Value {
         let mut next = serde_json::json!(self);
         next.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-        next
+        self.route.request(next)
     }
     pub fn restart_if_changed(&self, guard: &str) -> Option<Value> {
         self.page_guard
@@ -262,7 +270,6 @@ impl Query {
             *kind = Kind::parse(kind)?.as_str().into();
         }
         if query.review {
-            ensure!(query.id.is_some(), "Review needs a specific id");
             ensure!(
                 !matches!(query.field.as_deref(), Some("source" | "stderr")),
                 "Review supports content, formal and output pages"
@@ -278,10 +285,6 @@ impl Query {
             Op::Open => {
                 query.op = if legacy_open { Op::Read } else { Op::Context };
                 if let Some(title) = wire["objective"].as_str() {
-                    ensure!(
-                        query.root.is_none(),
-                        "Choose either an objective or an existing root"
-                    );
                     ensure!(!title.trim().is_empty(), "Provide objective");
                     let seed = Draft {
                         title: Some(title.trim().into()),
@@ -297,41 +300,13 @@ impl Query {
                         resume: query,
                     });
                 }
-                ensure!(
-                    ["content", "formal", "modules", "distinct"]
-                        .iter()
-                        .all(|k| wire.get(k).is_none()),
-                    "Provide objective to initialize an investigation"
-                );
-            }
-            Op::Context => {
-                ensure!(
-                    query.revision.is_none() || query.id.is_some(),
-                    "Supply an id with the revision to focus context"
-                );
-                ensure!(
-                    !(paged || query.page_guard.is_some()) || query.id.is_some() && !query.review,
-                    "Use id with limit, offset or pageGuard to page dependents outside review"
-                );
-                ensure!(
-                    !matches!(
-                        query.context_mode(),
-                        ContextMode::Review | ContextMode::Dependents
-                    ) || query.kind.is_none() && query.area.is_none() && query.since.is_none(),
-                    "Use area, kind and since with a context summary, outside review and dependent pages"
-                );
             }
             Op::Read if query.job.is_some() => ensure!(
-                query.revision.is_some()
-                    && (matches!(query.field.as_deref(), Some("output" | "stderr" | "source"))
-                        || query.detail && query.field.is_none() && !paged),
+                matches!(query.field.as_deref(), Some("output" | "stderr" | "source"))
+                    || query.detail && query.field.is_none() && !paged,
                 "Use a job with a revision and detail:true or an output, stderr or source page"
             ),
             Op::Job => {
-                ensure!(
-                    !paged || query.field.is_some(),
-                    "Select output, stderr or source to page a job"
-                );
                 return Ok(Command::Wait {
                     timeout: if wire["wait"] == true {
                         query.wait_ms

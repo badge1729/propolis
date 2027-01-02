@@ -1,4 +1,4 @@
-//! Normal requests never install skills or update the client.
+//! Installation, managed runtime selection and release updates.
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
@@ -9,8 +9,9 @@ use std::{
     path::Path,
 };
 
+pub mod managed;
 mod update;
-pub use update::update;
+pub use update::{configure, update};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Tool {
@@ -33,7 +34,7 @@ pub fn install(tool: Tool, project: &Path) -> Result<Value> {
 }
 
 fn bundled() -> String {
-    include_str!("../skills/propolis/SKILL.md").replace("\r\n", "\n")
+    include_str!("../plugins/propolis/skills/propolis/SKILL.md").replace("\r\n", "\n")
 }
 
 fn read_text(input: impl Read, limit: u64) -> Result<String> {
@@ -100,7 +101,8 @@ fn skill(dir: &Path, text: &str) -> Result<Value> {
                 previous == bundled()
                     || matches!(
                         hex::encode(Sha256::digest(previous.as_bytes())).as_str(),
-                        "998382696019e053bf43db14f4d31bee9021266124992ecd7f9ab5810769da47"
+                        "9849248dbf89ba51d7e532b103c2b7e02f4bf911987fcfd1b40095c02de1b4e3"
+                            | "998382696019e053bf43db14f4d31bee9021266124992ecd7f9ab5810769da47"
                             | "880b1b350a79a9d488317ec1a8333a863a76eede1cc9a9673a4e0a4853ecea56"
                             | "3fdd6d645d050bc632433c3cd36e07fff6472c4d91efa0c4b672a6559fcaedc6"
                             | "bf3a77f691e20d64a0c54593652f2f91c0c4576835569c62b9872e31dcfc3069"

@@ -86,7 +86,7 @@ fn answer(stream: &Stream, result: Result<Value>) -> Result<()> {
     let mut payload = json!({});
     match result {
         Ok(value) => payload["answer"] = value,
-        Err(e) => payload["error"] = json!(format!("{e:#}")),
+        Err(e) => payload = serde_json::to_value(crate::Failure::from(e))?,
     }
     let mut reply = Reply {
         bytes: Vec::new(),
@@ -238,7 +238,8 @@ fn listen(
                     let _guards = (guard, request, reserved);
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let q = packet.get_mut("request").context("Invalid request")?.take();
-                        service.workspace.handle_observed(q, || {
+                        let route = serde_json::from_value(packet["route"].take())?;
+                        service.workspace.handle_observed(q, route, || {
                             service.cancel.load(Ordering::Acquire) || channel::closed(&target)
                         })
                     }))

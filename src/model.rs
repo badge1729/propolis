@@ -408,11 +408,6 @@ impl Graph {
 }
 
 pub fn require_revision(revision: i64, r: &Record) -> Result<()> {
-    ensure!(
-        revision == r.revision,
-        "Provide current revision {} for {}. Read it again before retrying.",
-        r.revision,
-        r.id
-    );
+    ensure!(revision == r.revision, crate::Failure::revision(r));
     Ok(())
 }

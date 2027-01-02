@@ -53,7 +53,12 @@ impl Workspace {
         Ok(root)
     }
 
-    pub(super) fn mutate(&self, change: Mutation, cancelled: &dyn Fn() -> bool) -> Result<Value> {
+    pub(super) fn mutate(
+        &self,
+        change: Mutation,
+        route: crate::protocol::Route,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value> {
         let shared = &self.shared;
         let env = if change.execution.uses_lean() {
             shared.fingerprint(cancelled)?
@@ -61,8 +66,12 @@ impl Workspace {
             String::new()
         };
 
-        let state = shared.lock();
+        let mut state = shared.lock();
         ensure!(!state.stopping, "Workspace closing");
+        let publishing = matches!(change.subject, Subject::FinalProof { .. });
+        if publishing {
+            state.check_publication_capacity()?;
+        }
         let db = &state.db;
         let root = db.select_root(change.root.as_deref())?.required()?;
         let tx = db.transaction()?;
@@ -105,7 +114,7 @@ impl Workspace {
         if job.is_none() && !metadata {
             draft = subject.draft_reply(db)?;
             if subject.kind() == Kind::Argument && subject.target().is_some_and(|l| l.id == root) {
-                draft["completion"] = json!(crate::protocol::COMPLETION);
+                draft["completion"] = json!(crate::protocol::GOAL);
             }
         }
         tx.commit()?;
@@ -114,10 +123,38 @@ impl Workspace {
         }
         let q = Query {
             op: Op::Write,
+            route,
             agent: Some(change.agent),
             detail: change.detail,
             ..Query::default()
         };
+        if publishing {
+            let wait = if change.wait {
+                change
+                    .wait_ms
+                    .unwrap_or_else(|| crate::publication_wait_ms(change.timeout_ms))
+            } else {
+                0
+            };
+            let id = self.start_publication(
+                &mut state,
+                subject,
+                job.context("Missing certification job")?.0,
+                manuscript,
+                change.timeout_ms,
+            )?;
+            drop(state);
+            shared.ready.notify_all();
+            return shared.publication_reply(
+                &Query {
+                    root: Some(root),
+                    ..q
+                },
+                &id,
+                Some(wait),
+                cancelled,
+            );
+        }
         let activity = if job.is_none() && !metadata {
             db.activity(&root, &q)
         } else {
@@ -139,22 +176,26 @@ impl Workspace {
                 );
             }
             None => (draft, activity),
-            Some(job) if matches!(change.subject, Subject::FinalProof { .. }) => {
-                return self.finalize(&subject, &job, manuscript, change.timeout_ms, cancelled);
-            }
-            Some(job) if change.scratch => {
+            Some((job, _)) if change.scratch => {
                 let timeout = if change.wait { change.wait_ms } else { Some(0) };
-                let job = self.wait(Some(&root), &job, timeout, false, cancelled)?;
+                let job = self
+                    .shared
+                    .wait(Some(&root), &job, timeout, false, cancelled)?;
                 return super::jobs::render_job(job, &q);
             }
-            Some(job) if !change.wait => (
-                json!({
-                    "id":subject.id,"kind":subject.kind(),"root":root,"revision":subject.revision,"version":subject.version,
-                    "status":"pending","job":{"id":job,"status":"pending"},"next":reading::next_job(&root, &job, &q)
-                }),
+            Some((job, phase)) if !change.wait => (
+                reading::pending(
+                    json!({
+                        "id":subject.id,"kind":subject.kind(),"root":root,"revision":subject.revision,"version":subject.version
+                    }),
+                    &root,
+                    &job,
+                    phase,
+                    &q,
+                ),
                 vec![],
             ),
-            Some(job) => self.completed(&subject, &job, change.wait_ms, &q, cancelled)?,
+            Some((job, _)) => self.completed(&subject, &job, change.wait_ms, &q, cancelled)?,
         };
         if !invalidated.is_empty() {
             row["invalidated"] = json!(invalidated);
@@ -178,7 +219,9 @@ impl Workspace {
         q: &Query,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Value, Vec<crate::store::Event>)> {
-        let outcome = self.wait(Some(&subject.root), job, timeout, false, cancelled)?;
+        let outcome = self
+            .shared
+            .wait(Some(&subject.root), job, timeout, false, cancelled)?;
         let shared = &self.shared;
         // A regular synchronous proof reply describes the exact job just completed.
         // Lean checked the fingerprint before and after elaboration. Future reads
@@ -198,7 +241,7 @@ impl Workspace {
         };
         let state = shared.lock();
         let graph = Graph::new(state.db.focused(&subject.root, &subject.id)?);
-        let pending = outcome.status.active();
+        let phase = outcome.status;
         let current = graph
             .current(&subject.id)
             .is_ok_and(|r| r.version == subject.version);
@@ -212,7 +255,7 @@ impl Workspace {
                 vec![],
             ));
         }
-        let mut row = graph
+        let row = graph
             .subject_row(
                 &state.db,
                 Some(model::Live {
@@ -223,9 +266,8 @@ impl Workspace {
                 Some(outcome),
             )?
             .render(subject)?;
-        if pending {
-            row["next"] = reading::next_job(&subject.root, job, q);
-            return Ok((row, vec![]));
+        if phase.active() {
+            return Ok((reading::pending(row, &subject.root, job, phase, q), vec![]));
         }
         Ok((row, state.db.activity(&subject.root, q)))
     }

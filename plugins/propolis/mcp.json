@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "propolis": {
+      "type": "stdio",
+      "command": "propolis",
+      "args": ["mcp"],
+      "env": { "PROPOLIS_PLUGIN_ROOT": "${PLUGIN_ROOT}" }
+    }
+  }
+}

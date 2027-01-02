@@ -136,12 +136,6 @@ pub(crate) struct Manuscript {
 impl Request {
     pub fn parse(wire: &Value) -> Result<Option<Box<Self>>> {
         if wire.get("paper").is_none() {
-            ensure!(
-                ["format", "metadata", "paperRevision"]
-                    .iter()
-                    .all(|k| wire.get(*k).is_none()),
-                "Provide paper with a saved document ID"
-            );
             return Ok(None);
         }
         let req: Self = serde::Deserialize::deserialize(wire)?;

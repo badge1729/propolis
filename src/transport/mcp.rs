@@ -1,5 +1,6 @@
 //! Newline-delimited JSON-RPC over stdio. Call cancellation abandons the
 //! caller's wait. Only an explicit workspace cancel can stop a durable job.
+mod tools;
 use super::{Client, RequestLine, request_lines};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -9,15 +10,22 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     thread,
 };
+use tools::Tools;
 
+const MODERN: &str = "2026-07-28";
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const NORMAL_CALLS: usize = 64;
-const INSTRUCTIONS: &str =
-    "Open by title or resume by root. Programs and Lean run with local privileges.";
+const INSTRUCTIONS: &str = "Open by title or resume by root. Reuse {root,id,revision} pins. Forward returned requests unchanged via propolis_run. Programs and Lean run with local privileges.";
 
 fn reply(mut payload: Value, id: &Value) -> io::Result<()> {
     payload["id"] = id.clone();
     payload["jsonrpc"] = "2.0".into();
+    emit(payload)
+}
+
+fn emit(payload: Value) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "{payload}")?;
     out.flush()
@@ -25,6 +33,37 @@ fn reply(mut payload: Value, id: &Value) -> io::Result<()> {
 
 fn error(id: &Value, code: i32, message: &str) -> io::Result<()> {
     reply(json!({"error":{"code":code,"message":message}}), id)
+}
+
+fn complete(id: &Value, modern: bool, mut result: Value) -> io::Result<()> {
+    if modern {
+        result["resultType"] = "complete".into();
+    }
+    let mut payload = Value::Null;
+    payload["result"] = result;
+    reply(payload, id)
+}
+
+fn identifier(v: &Value) -> bool {
+    v.is_i64() || v.is_u64() || v.is_string()
+}
+
+struct Call {
+    id: Value,
+    ticket: u64,
+    modern: bool,
+    progress: Option<Value>,
+    route: crate::protocol::Route,
+}
+
+impl Call {
+    fn progress(&self, step: u8, message: &str) -> io::Result<()> {
+        if let Some(token) = &self.progress {
+            emit(json!({"jsonrpc":"2.0","method":"notifications/progress",
+                "params":{"progressToken":token,"progress":step,"total":1,"message":message}}))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,14 +99,15 @@ impl Pending {
         state.disconnected || state.requests.get(id) != Some(&Phase::Running(number))
     }
 
-    fn finish(&self, id: &Value, number: u64, answer: Value) {
-        self.finish_with(id, number, || {
-            let mut payload = json!({"result":{
+    fn finish(&self, call: &Call, answer: Value) {
+        self.finish_with(&call.id, call.ticket, || {
+            call.progress(1, "Workspace reply ready")?;
+            let mut result = json!({
                 "content":[{"type":"text","text":answer.to_string()}],
                 "isError":answer["status"]=="error"
-            }});
-            payload["result"]["structuredContent"] = answer;
-            reply(payload, id)
+            });
+            result["structuredContent"] = answer;
+            complete(&call.id, call.modern, result)
         });
     }
 
@@ -91,42 +131,42 @@ impl Pending {
         self.changed.notify_all();
     }
 
-    fn call(
-        self: &Arc<Self>,
-        client: Arc<Client>,
-        id: Value,
-        ticket: u64,
-        args: Value,
-    ) -> Result<()> {
+    fn call(self: &Arc<Self>, client: Arc<Client>, call: Call, args: Value) -> Result<()> {
+        let id = &call.id;
         let mut state = self.state.lock().unwrap();
         if !super::has_capacity(state.active, NORMAL_CALLS, &args) {
             drop(state);
-            error(&id, -32000, "Too many active calls")?;
+            error(id, -32000, "Too many active calls")?;
             return Ok(());
         }
-        state.requests.insert(id.clone(), Phase::Running(ticket));
+        state
+            .requests
+            .insert(id.clone(), Phase::Running(call.ticket));
         state.active += 1;
         drop(state);
 
         let pending = self.clone();
-        let request_id = id.clone();
+        call.progress(0, "Dispatching workspace request")?;
+        let call = Arc::new(call);
+        let task = call.clone();
         let worker = thread::Builder::new()
             .name("propolis-mcp".into())
             .spawn(move || {
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    client.call_observed(args, || pending.cancelled(&request_id, ticket))
+                    client.call_observed(args, task.route, || {
+                        pending.cancelled(&task.id, task.ticket)
+                    })
                 }));
                 let answer = match run {
                     Ok(Ok(answer)) => answer,
-                    Ok(Err(e)) => crate::diagnostic(e),
+                    Ok(Err(e)) => crate::diagnostic_for(e, task.route),
                     Err(_) => json!({"status":"error","error":"Workspace call failed"}),
                 };
-                pending.finish(&request_id, ticket, answer);
+                pending.finish(&task, answer);
             });
         if let Err(err) = worker {
             self.finish(
-                &id,
-                ticket,
+                &call,
                 json!({"status":"error","error":format!("Starting MCP call: {err}")}),
             );
         }
@@ -135,15 +175,24 @@ impl Pending {
 }
 
 pub fn mcp_stdio(client: Arc<Client>) -> Result<()> {
+    mcp_workspaces(&[client])
+}
+
+/// Serve an immutable set of host-authorized projects on one connection.
+pub fn mcp_workspaces(clients: &[Arc<Client>]) -> Result<()> {
+    let tools = Tools::new(clients)?;
     let pending = Arc::new(Pending::default());
-    let result = serve(&client, &pending);
+    let result = serve(&tools, &pending);
     // Read errors and synchronous replies can also terminate the session.
     // Release outstanding waits even when no tool worker observed the failure.
     pending.state.lock().unwrap().disconnected = true;
+    for client in clients {
+        client.shutdown();
+    }
     result
 }
 
-fn serve(client: &Arc<Client>, pending: &Arc<Pending>) -> Result<()> {
+fn serve(tools: &Tools<'_>, pending: &Arc<Pending>) -> Result<()> {
     let mut initialized = false;
     for (ticket, line) in request_lines(io::stdin().lock()).enumerate() {
         let mut req = match line? {
@@ -159,9 +208,7 @@ fn serve(client: &Arc<Client>, pending: &Arc<Pending>) -> Result<()> {
         };
         if req["jsonrpc"] != "2.0"
             || !req["method"].is_string()
-            || req
-                .get("id")
-                .is_some_and(|v| !(v.is_i64() || v.is_u64() || v.is_string()))
+            || req.get("id").is_some_and(|v| !identifier(v))
         {
             error(&Value::Null, -32600, "Invalid JSON-RPC request")?;
             continue;
@@ -184,47 +231,92 @@ fn serve(client: &Arc<Client>, pending: &Arc<Pending>) -> Result<()> {
             continue;
         }
         drop(state);
-        match method {
-            "ping" => reply(json!({"result":{}}), &id)?,
-            "initialize" => {
-                initialized = true;
-                let version = req["params"]["protocolVersion"]
-                    .as_str()
-                    .filter(|v| VERSIONS.contains(v))
-                    .unwrap_or(VERSIONS[0]);
+        if req.get("params").is_some_and(|p| !p.is_object()) {
+            error(&id, -32602, "Expected object parameters")?;
+            continue;
+        }
+        // New clients send metadata on each request. Discovery never
+        // changes the state of the legacy handshake.
+        let meta = &req["params"]["_meta"];
+        if req["params"].get("_meta").is_some_and(|m| !m.is_object()) {
+            error(&id, -32602, "Expected object metadata")?;
+            continue;
+        }
+        let modern = meta.get(VERSION_KEY).is_some()
+            || method == "server/discover"
+            || meta.get(CAPABILITIES).is_some();
+        if modern {
+            let Some(version) = meta[VERSION_KEY].as_str() else {
+                error(&id, -32602, "Missing MCP protocol version")?;
+                continue;
+            };
+            if version != MODERN {
                 reply(
-                    json!({"result":{
-                        "protocolVersion":version, "capabilities":{"tools":{}},
-                        "serverInfo":{"name":"propolis-workspace","version":env!("CARGO_PKG_VERSION")},
-                        "instructions":format!("{} {INSTRUCTIONS} {} {}", crate::WORKSPACE_HINT, crate::protocol::COMPLETION, crate::WRITING_HINT)
-                    }}),
+                    json!({"error":{"code":-32022,"message":"Unsupported protocol version",
+                    "data":{"supported":[MODERN],"requested":version}}}),
                     &id,
                 )?;
+                continue;
             }
-            _ if !initialized => error(&id, -32002, "Initialize the session first")?,
-            "tools/list" => reply(
-                json!({"result":{"tools":[{
-                    "name":"propolis_run",
-                    "description":"Investigate a question in Propolis, run experiments, verify Lean proofs and publish the result.",
-                    "inputSchema":crate::schema()
-                }]}}),
-                &id,
-            )?,
-            "tools/call" => {
-                if req["params"]["name"] != "propolis_run" {
-                    error(&id, -32602, "Unknown tool")?;
-                    continue;
-                }
-                let args = if let Some(args) = req["params"].get_mut("arguments") {
-                    args.take()
+            if !meta[CAPABILITIES].is_object() {
+                error(&id, -32602, "Missing MCP client capabilities")?;
+                continue;
+            }
+        }
+        match method {
+            "ping" => complete(&id, modern, json!({}))?,
+            "server/discover" | "initialize" => {
+                let info = json!({"name":"propolis","version":env!("CARGO_PKG_VERSION")});
+                let mut result =
+                    json!({"capabilities":{"tools":{}},"instructions":tools.instructions()});
+                if method == "server/discover" {
+                    result["supportedVersions"] = json!([MODERN]);
+                    result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":info});
                 } else {
-                    json!({})
-                };
-                if !args.is_object() {
-                    error(&id, -32602, "Tool arguments must be a JSON object")?;
+                    if initialized || modern {
+                        error(&id, -32600, "Unexpected initialize")?;
+                        continue;
+                    }
+                    initialized = true;
+                    let version = req["params"]["protocolVersion"]
+                        .as_str()
+                        .filter(|v| VERSIONS.contains(v))
+                        .unwrap_or(VERSIONS[0]);
+                    result["protocolVersion"] = version.into();
+                    result["serverInfo"] = info;
+                }
+                complete(&id, modern, result)?;
+            }
+            _ if !modern && !initialized => error(
+                &id,
+                if req["params"].get("_meta").is_some() {
+                    -32602
+                } else {
+                    -32002
+                },
+                "Initialize first or send MCP request metadata",
+            )?,
+            "tools/list" => complete(&id, modern, json!({"tools":tools.list()}))?,
+            "tools/call" => {
+                let progress = meta.get("progressToken").cloned();
+                if progress.as_ref().is_some_and(|token| !identifier(token)) {
+                    error(&id, -32602, "Invalid progress token")?;
                     continue;
                 }
-                pending.call(client.clone(), id, ticket as u64, args)?;
+                match tools.resolve(&mut req["params"]) {
+                    Ok((client, route, args)) => pending.call(
+                        client,
+                        Call {
+                            id,
+                            ticket: ticket as u64,
+                            modern,
+                            progress,
+                            route,
+                        },
+                        args,
+                    )?,
+                    Err(message) => error(&id, -32602, message)?,
+                }
             }
             _ => error(&id, -32601, "Unknown method")?,
         }
@@ -302,7 +394,7 @@ mod tests {
         assert!(pending.cancelled(&id, 1));
         reserve(2);
         assert!(pending.cancelled(&id, 1));
-        pending.finish(&id, 1, json!({}));
+        pending.finish_with(&id, 1, || panic!("stale response sent"));
         let state = pending.state.lock().unwrap();
         assert_eq!(state.requests[&id], Phase::Running(2));
         assert_eq!(state.active, 1);

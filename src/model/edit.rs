@@ -137,9 +137,7 @@ impl Graph {
             let r = self.get(&pin.id)?;
             ensure!(
                 pin.accepts(r.revision, r.version),
-                "{} changed. Read revision {} and pass its {{root,id,revision}} before retrying.",
-                r.id,
-                r.revision
+                crate::Failure::revision(r)
             );
             out.push(Link {
                 id: r.id.clone(),

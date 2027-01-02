@@ -1,6 +1,6 @@
 // Run with the host's release binary. Only the HTTP calls are replaced.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,8 @@ const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
 const exe = windows ? 'propolis.exe' : 'propolis';
 const asset = `propolis-${platform}-${arch}${windows ? '.exe' : ''}`;
 const source = readFileSync(process.argv[2]);
+const releaseVersion = execFileSync(process.argv[2], ['--version'], { encoding: 'utf8' }).trim().split(' ')[1];
+assert.match(releaseVersion, /^\d+\.\d+\.\d+$/);
 const hash = data => createHash('sha256').update(data).digest('hex');
 const release = 'https://github.com/badge1729/propolis/releases';
 const directory = realpathSync(mkdtempSync(join(tmpdir(), 'propolis-test-')));
@@ -47,9 +49,9 @@ function install(version) {
       function Invoke-WebRequest([switch] $UseBasicParsing, $Method, $Uri, $OutFile, $TimeoutSec) {
           if (!$TimeoutSec) { throw 'Expected a download timeout' }
           if ($Method -eq 'Head' -and $Uri -eq '${release}/latest') {
-              return @{BaseResponse=@{ResponseUri=[uri]'${release}/tag/v1.2.3'}}
+              return @{BaseResponse=@{ResponseUri=[uri]'${release}/tag/v${releaseVersion}'}}
           }
-          if ($Uri -notlike '${release}/download/v1.2.3/*') { throw "Unexpected URL $Uri" }
+          if ($Uri -notlike '${release}/download/v${releaseVersion}/*') { throw "Unexpected URL $Uri" }
           [IO.File]::Copy((Join-Path $PWD (Split-Path -Leaf $Uri)), $OutFile, $true)
           if ($Uri -like '*/${asset}') {
               $target = Join-Path $env:PROPOLIS_INSTALL_DIR '${exe}'
@@ -76,10 +78,10 @@ set -eu
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -o) shift; output=$1 ;;
-        ${release}/latest) echo ${release}/tag/v1.2.3; exit ;;
-        ${release}/download/v1.2.3/*)
+        ${release}/latest) echo ${release}/tag/v${releaseVersion}; exit ;;
+        ${release}/download/v${releaseVersion}/*)
             cp "\${1##*/}" "$output"
-            if [ "$1" = "${release}/download/v1.2.3/${asset}" ]; then
+            if [ "$1" = "${release}/download/v${releaseVersion}/${asset}" ]; then
                 case "\${PROPOLIS_TEST_RACE:-}" in
                     file) printf concurrent > "$PROPOLIS_INSTALL_DIR/${exe}" ;;
                     directory) mkdir "$PROPOLIS_INSTALL_DIR/${exe}" ;;
@@ -95,16 +97,17 @@ exit 1
   env.PROPOLIS_RESOLVE_ONLY = '1';
   const latest = install();
   assert.equal(latest.status, 0, latest.stderr);
-  assert.equal(latest.stdout.trim(), '1.2.3');
+  assert.equal(latest.stdout.trim(), releaseVersion);
   env.PROPOLIS_RESOLVE_ONLY = '0';
   const entry = hash('other') + '  ' + asset + '.zip\n' + hash(source) + '  ' + asset + '\n';
   writeFileSync(payload, source);
   writeFileSync(manifest, entry);
-  checkInstall('v1.2.3');
+  checkInstall('v' + releaseVersion);
+  assert.equal(readFileSync(join(bin, '.propolis-channel'), 'utf8'), 'pinned');
   assert.equal(run(binary, ['--version']).status, 0);
   env.PROPOLIS_INSTALL_DIR = bin;
   writeFileSync(payload, 'corrupt download');
-  checkInstall('1.2.3'); // The matching installation must skip the binary download.
+  checkInstall(releaseVersion); // The matching installation must skip the binary download.
   const fresh = join(directory, 'fresh');
   env.PROPOLIS_INSTALL_DIR = fresh;
   const corrupt = install();
@@ -134,8 +137,21 @@ exit 1
   assert.notEqual(existing.status, 0);
   assert.match(existing.stderr, /propolis update/);
   assert.equal(readFileSync(binary, 'utf8'), 'prior version');
-  assert.deepEqual(readdirSync(bin), [exe]);
-  console.log('Verified initial install, reuse, integrity checks and no replacement on races.');
+  assert.equal(readFileSync(join(bin, '.propolis-channel'), 'utf8'), 'pinned');
+  env.PROPOLIS_INSTALL_DIR = join(directory, 'automatic');
+  const policy = join(env.PROPOLIS_INSTALL_DIR, '.propolis-channel');
+  assert.equal(install().status, 0);
+  assert.equal(readFileSync(policy, 'utf8'), 'latest');
+  assert.equal(install('v' + releaseVersion).status, 0);
+  assert.equal(readFileSync(policy, 'utf8'), 'pinned');
+  rmSync(policy);
+  assert.equal(install().status, 0);
+  assert.equal(readFileSync(policy, 'utf8'), 'latest');
+  rmSync(join(env.PROPOLIS_INSTALL_DIR, exe));
+  writeFileSync(policy, '0.5.1');
+  assert.equal(install().status, 0);
+  assert.equal(readFileSync(policy, 'utf8'), 'latest');
+  console.log('Verified install, reuse, pin changes, policy repair, integrity and concurrent installation.');
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }

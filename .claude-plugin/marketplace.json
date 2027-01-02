@@ -1,0 +1,14 @@
+{
+  "name": "propolis",
+  "metadata": {"description": "Propolis for mathematical research and Lean verification."},
+  "owner": {
+    "name": "badge1729"
+  },
+  "plugins": [
+    {
+      "name": "propolis",
+      "source": "./plugins/propolis",
+      "description": "A mathematical workspace for agents to investigate conjectures, check Lean proofs and publish results."
+    }
+  ]
+}
